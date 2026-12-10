@@ -40,6 +40,18 @@ Metadata, explicit selection vectors, variable-length values, native codecs and 
 
 Custom attributes without a native equivalent can survive a round trip through the two formats. Zarr JSON values that cannot be represented as homogeneous HDF5 attributes are saved as JSON in the scalar HDF5 attribute `kira-matrix:zarr-attrs:v1`. HDF5 primitives that JSON cannot represent losslessly, such as nonfinite floats or arrays with dimensions after an empty axis, use the Zarr JSON attribute `kira-matrix:hdf5-attrs:v1`. The corresponding native attributes are restored on reverse conversion. The envelope keys are reserved and malformed or conflicting envelopes fail. AnnData's own readers expose the envelope as a custom storage attribute. Standard AnnData encoding metadata uses its native attrs.
 
-AnnData 0.14.0 and Zarr-Python 3.4.2 can open structured Zarr arrays but lack a readable native subarray-field representation. In Zarr output, affected fields carry fixed-width byte values. The `kira-matrix:record-fields:v1` attribute records their field paths, data types and shapes. Numeric subarrays use little-endian values in C order. Fixed-width UTF-8 fields use the same mechanism to avoid AnnData's ASCII decoding of fixed byte strings. When converting back, the HDF5 writer restores shaped fields and the fixed string widths. AnnData exposes those Zarr fields as bytes. Use the schema to interpret them before converting back. AnnData's HDF5 reader has upstream limitations with fixed-width UTF-8 and some nested HDF5 string fields. Use h5py to inspect the native HDF5 representation for those cases.
+AnnData 0.14.0 and Zarr-Python 3.4.2 can open structured Zarr arrays but lack a readable native subarray-field representation. In Zarr output, affected fields carry fixed-width byte values. The `kira-matrix:record-fields:v1` attribute records their field paths, data types and shapes. Numeric subarrays use little-endian values in C order. Fixed-width UTF-8 fields use the same mechanism to avoid AnnData's ASCII decoding of fixed byte strings. When converting back, the HDF5 writer restores shaped fields and the fixed string widths. AnnData exposes those Zarr fields as bytes. Use the schema to interpret them before converting back. AnnData's HDF5 reader has upstream limitations with fixed-width UTF-8 and some nested HDF5 string fields. Use h5py to inspect those native HDF5 fields, or select the compatible writer described below.
 
 Unsupported custom data types fail with the affected object path. Unsupported encodings on aligned annotations also produce an error during axis selection. See the [AnnData on-disk format](https://anndata.scverse.org/en/stable/fileformat-prose.html).
+
+
+### AnnData-compatible compound UTF-8
+
+Pass `--anndata-compatible` to `convert`, `slice` or `select` with H5AD output. The writer converts fixed-width UTF-8 in top-level compound fields to HDF5 variable-length UTF-8. Other fields retain their types and the record keeps its field order. The flag also allows a whole-file H5AD-to-H5AD rewrite.
+
+```sh
+kira-matrix convert --input records.h5ad --output readable.h5ad --anndata-compatible
+kira-matrix convert --input records.zarr --output readable.h5ad --anndata-compatible
+```
+
+`anndata.read_h5ad` returns scalar field values as Python strings. Its compound subarray fields retain their shape and expose individual values as UTF-8 bytes. Removing fixed-width NUL padding preserves the original text, including empty strings and trailing spaces. The writer rejects embedded NULs, invalid UTF-8 and fixed UTF-8 inside nested compound records. AnnData 0.14.0 also rejects variable-length text inside those nested records. The previous destination is preserved on error. The default writer preserves fixed widths and remains available for physical round trips.

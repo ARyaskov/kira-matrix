@@ -68,6 +68,24 @@ pub enum AnnDataFormat {
     Zarr,
 }
 
+/// Controls whole-dataset AnnData writes.
+#[derive(Clone, Copy, Debug)]
+pub struct WriteOptions {
+    /// Maximum values or records per rectangular transfer block.
+    pub block_entries: NonZeroUsize,
+    /// Write fixed-width UTF-8 compound fields using variable-length HDF5 text.
+    pub anndata_compatible: bool,
+}
+
+impl Default for WriteOptions {
+    fn default() -> Self {
+        Self {
+            block_entries: NonZeroUsize::new(65_536).unwrap(),
+            anndata_compatible: false,
+        }
+    }
+}
+
 /// Transfers all supported dataset components through their AnnData encodings.
 /// A failed transfer leaves the destination untouched.
 pub fn transcode(
@@ -76,12 +94,12 @@ pub fn transcode(
     destination: &Path,
     destination_format: AnnDataFormat,
 ) -> Result<(), TransferError> {
-    transcode_with_block(
+    transcode_with_options(
         source,
         source_format,
         destination,
         destination_format,
-        NonZeroUsize::new(65_536).unwrap(),
+        WriteOptions::default(),
     )
 }
 
@@ -95,6 +113,27 @@ pub fn transcode_with_block(
     destination_format: AnnDataFormat,
     block_entries: NonZeroUsize,
 ) -> Result<(), TransferError> {
+    transcode_with_options(
+        source,
+        source_format,
+        destination,
+        destination_format,
+        WriteOptions {
+            block_entries,
+            ..WriteOptions::default()
+        },
+    )
+}
+
+/// Transfers an AnnData dataset with the requested writer options.
+pub fn transcode_with_options(
+    source: &Path,
+    source_format: AnnDataFormat,
+    destination: &Path,
+    destination_format: AnnDataFormat,
+    options: WriteOptions,
+) -> Result<(), TransferError> {
+    check_write_options(destination_format, options)?;
     with_codec_pool([source_format, destination_format], || {
         let root = open_stream(source, source_format)?;
         publish_staged(
@@ -102,7 +141,7 @@ pub fn transcode_with_block(
             source_format,
             destination,
             destination_format,
-            |path| transfer(root, path, destination_format, block_entries),
+            |path| transfer(root, path, destination_format, options),
         )
     })
 }
@@ -117,14 +156,14 @@ pub fn select_axes(
     cols: AxisSelection<'_>,
     limits: SelectionLimits,
 ) -> Result<(), TransferError> {
-    select_axes_with_block(
+    select_axes_with_options(
         source,
         source_format,
         destination,
         destination_format,
         (rows, cols),
         limits,
-        NonZeroUsize::new(65_536).unwrap(),
+        WriteOptions::default(),
     )
 }
 
@@ -140,6 +179,31 @@ pub fn select_axes_with_block(
     limits: SelectionLimits,
     block_entries: NonZeroUsize,
 ) -> Result<(), TransferError> {
+    select_axes_with_options(
+        source,
+        source_format,
+        destination,
+        destination_format,
+        axes,
+        limits,
+        WriteOptions {
+            block_entries,
+            ..WriteOptions::default()
+        },
+    )
+}
+
+/// Projects both axes using the requested AnnData writer options.
+pub fn select_axes_with_options(
+    source: &Path,
+    source_format: AnnDataFormat,
+    destination: &Path,
+    destination_format: AnnDataFormat,
+    axes: (AxisSelection<'_>, AxisSelection<'_>),
+    limits: SelectionLimits,
+    options: WriteOptions,
+) -> Result<(), TransferError> {
+    check_write_options(destination_format, options)?;
     with_codec_pool([source_format, destination_format], || {
         let mut root = open_stream(source, source_format)?;
         publish_staged(
@@ -156,11 +220,11 @@ pub fn select_axes_with_block(
                     limits.max_segments,
                     &select::SelectionContext {
                         max_entries: limits.max_entries,
-                        block: block_entries.get(),
+                        block: options.block_entries.get(),
                         scratch: parent,
                     },
                 )?;
-                transfer(root, path, destination_format, block_entries)
+                transfer(root, path, destination_format, options)
             },
         )
     })
@@ -194,21 +258,28 @@ fn open_stream(path: &Path, format: AnnDataFormat) -> Result<stream::InputNode, 
     }
 }
 
+fn check_write_options(format: AnnDataFormat, options: WriteOptions) -> Result<(), TransferError> {
+    if options.anndata_compatible && format != AnnDataFormat::H5ad {
+        return Err("AnnData-compatible string storage requires H5AD output".into());
+    }
+    Ok(())
+}
+
 fn transfer(
     root: stream::InputNode,
     path: &Path,
     format: AnnDataFormat,
-    block_entries: NonZeroUsize,
+    options: WriteOptions,
 ) -> Result<(), TransferError> {
     let output = match format {
         #[cfg(feature = "hdf5")]
-        AnnDataFormat::H5ad => hdf5::create_stream(path)?,
+        AnnDataFormat::H5ad => hdf5::create_stream(path, options.anndata_compatible)?,
         #[cfg(feature = "zarr")]
         AnnDataFormat::Zarr => zarr::create_stream(path)?,
         #[allow(unreachable_patterns)]
         _ => return Err("AnnData output requires its corresponding build feature".into()),
     };
-    stream::copy(root, output.as_ref(), block_entries)?;
+    stream::copy(root, output.as_ref(), options.block_entries)?;
     output.finish()
 }
 

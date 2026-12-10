@@ -370,6 +370,9 @@ struct Output {
     /// Write the result to a named AnnData layer while retaining the input layers.
     #[arg(long)]
     output_layer: Option<String>,
+    /// Write fixed-width UTF-8 compound fields as AnnData-readable HDF5 strings.
+    #[arg(long)]
+    anndata_compatible: bool,
     #[arg(long)]
     reject_duplicates: bool,
 }
@@ -657,6 +660,17 @@ fn run(cli: &Cli, stdout: &mut impl Write) -> CliResult {
         let extension = output.output.extension().and_then(|ext| ext.to_str());
         let h5ad = extension == Some("h5ad");
         let zarr = extension == Some("zarr");
+        if output.anndata_compatible
+            && (!h5ad
+                || !matches!(
+                    cli.command,
+                    Command::Convert(_) | Command::Slice { .. } | Command::Select { .. }
+                ))
+        {
+            return Err(
+                "--anndata-compatible requires convert, slice or select with H5AD output".into(),
+            );
+        }
         if !h5ad && !zarr && output.output_layer.is_some() {
             return Err("--output-layer requires AnnData H5AD or Zarr output".into());
         }
@@ -674,7 +688,7 @@ fn run(cli: &Cli, stdout: &mut impl Write) -> CliResult {
             let changes_container = h5ad != matches!(format, InputFormat::H5ad);
             let selects_axes =
                 matches!(cli.command, Command::Slice { .. } | Command::Select { .. });
-            if changes_container || selects_axes {
+            if changes_container || selects_axes || output.anndata_compatible {
                 #[cfg(any(feature = "hdf5", feature = "zarr"))]
                 return transfer_anndata(cli, input, format, output, h5ad);
                 #[cfg(not(any(feature = "hdf5", feature = "zarr")))]
@@ -1212,7 +1226,7 @@ fn transfer_anndata(
     output: &Output,
     h5ad: bool,
 ) -> CliResult {
-    use kira_matrix::anndata::{self, AnnDataFormat, AxisSelection, SelectionLimits};
+    use kira_matrix::anndata::{self, AnnDataFormat, AxisSelection, SelectionLimits, WriteOptions};
 
     if input.layer.is_some()
         || output.output_layer.is_some()
@@ -1231,20 +1245,22 @@ fn transfer_anndata(
     } else {
         AnnDataFormat::Zarr
     };
+    let options = WriteOptions {
+        block_entries: cli
+            .block_entries
+            .unwrap_or(WriteOptions::default().block_entries),
+        anndata_compatible: output.anndata_compatible,
+    };
     let (rows, cols) = match &cli.command {
         Command::Convert(_) => {
-            let transfer = if let Some(block_entries) = cli.block_entries {
-                anndata::transcode_with_block(
-                    &input.input,
-                    source,
-                    &output.output,
-                    destination,
-                    block_entries,
-                )
-            } else {
-                anndata::transcode(&input.input, source, &output.output, destination)
-            };
-            return transfer.map_err(backed_error);
+            return anndata::transcode_with_options(
+                &input.input,
+                source,
+                &output.output,
+                destination,
+                options,
+            )
+            .map_err(backed_error);
         }
         Command::Slice { rows, cols, .. } => (
             rows.clone()
@@ -1261,28 +1277,16 @@ fn transfer_anndata(
         max_entries: cli.max_entries,
         max_segments: cli.max_segments,
     };
-    let selection = if let Some(block_entries) = cli.block_entries {
-        anndata::select_axes_with_block(
-            &input.input,
-            source,
-            &output.output,
-            destination,
-            (rows, cols),
-            limits,
-            block_entries,
-        )
-    } else {
-        anndata::select_axes(
-            &input.input,
-            source,
-            &output.output,
-            destination,
-            rows,
-            cols,
-            limits,
-        )
-    };
-    selection.map_err(backed_error)
+    anndata::select_axes_with_options(
+        &input.input,
+        source,
+        &output.output,
+        destination,
+        (rows, cols),
+        limits,
+        options,
+    )
+    .map_err(backed_error)
 }
 
 fn open_coordinate(path: &Path) -> Result<Box<dyn BufRead>, Box<dyn Error>> {

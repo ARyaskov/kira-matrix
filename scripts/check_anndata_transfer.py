@@ -446,6 +446,125 @@ def verify_standalone_fixed(binary, directory):
             assert array[...].tobytes() == values.astype(f"S{width}").tobytes()
 
 
+def assert_anndata_compatible_h5ad(path, expected):
+    actual = anndata.read_h5ad(path)
+    np.testing.assert_array_equal(actual.X, [[7]])
+    with h5py.File(path, "r") as store:
+        for name in ("records", "empty-records"):
+            values = actual.uns[name]
+            reference = expected[name]
+            assert values.shape == reference.shape
+            assert values.dtype.names == reference.dtype.names
+            labels = np.char.decode(reference["label"], "utf-8")
+            np.testing.assert_array_equal(values["label"], labels)
+            dtype = store["uns"][name].dtype
+            info = h5py.check_string_dtype(dtype.fields["label"][0])
+            assert (info.encoding, info.length) == ("utf-8", None)
+            for field in values.dtype.names:
+                if field == "label":
+                    continue
+                input_type = reference.dtype.fields[field][0]
+                storage_type = dtype.fields[field][0]
+                assert (storage_type.kind, storage_type.itemsize) == (input_type.kind, input_type.itemsize)
+                if input_type.kind == "S":
+                    np.testing.assert_array_equal(values[field].astype(str), reference[field].astype(str))
+                    np.testing.assert_array_equal(store["uns"][name][field], reference[field])
+                else:
+                    assert (values[field].dtype.kind, values[field].dtype.itemsize) == (
+                        input_type.kind, input_type.itemsize
+                    )
+                    np.testing.assert_array_equal(values[field], reference[field])
+
+
+def verify_anndata_compatible_records(binary, h5ad_source, zarr_source, expected, directory):
+    for source in (h5ad_source, zarr_source):
+        before = snapshot(source)
+        target = directory / f"compat-{source.suffix[1:]}.h5ad"
+        invoke(binary, "convert", "--input", source, "--output", target,
+               "--anndata-compatible", "--block-entries", "1")
+        assert_anndata_compatible_h5ad(target, expected)
+        assert snapshot(source) == before
+
+    rejected = directory / "rejected.zarr"
+    error = invoke(binary, "convert", "--input", h5ad_source, "--output", rejected,
+                   "--anndata-compatible", succeeds=False)
+    assert "--anndata-compatible" in error and "H5AD output" in error, error
+    assert not rejected.exists()
+
+    # Updating an existing target must remain atomic if a fixed field cannot
+    # be promoted without changing its values or weakening AnnData readability.
+    existing = directory / "compat-h5ad.h5ad"
+    before = snapshot(existing)
+    bad_cases = {
+        "nested": np.array([
+            ((b"\xce\xb1",), 17),
+        ], dtype=[("nested", [("label", h5py.string_dtype("utf-8", 9))]), ("group", "i2")]),
+        "embedded-nul": np.array([
+            (b"valid", 16), (b"before\0x", 17),
+        ], dtype=[("label", h5py.string_dtype("utf-8", 9)), ("group", "i2")]),
+    }
+    for reason, records in bad_cases.items():
+        source = directory / f"incompatible-{reason}.h5ad"
+        input_data = anndata.AnnData(np.array([[7]], dtype=np.int16))
+        input_data.uns["records"] = records
+        input_data.write_h5ad(source)
+        if reason == "embedded-nul":
+            with h5py.File(source, "r") as store:
+                assert b"before\0x" in store["uns/records"]["label"].tobytes()
+        error = invoke(binary, "convert", "--input", source, "--output", existing,
+                       "--anndata-compatible", "--block-entries", "1", succeeds=False)
+        assert "/uns/records" in error, error
+        message = "nested fixed UTF-8" if reason == "nested" else "embedded NUL"
+        assert message in error, error
+        assert snapshot(existing) == before
+
+
+def verify_anndata_compatible_subarray(binary, directory):
+    records = np.zeros(2, dtype=[
+        ("labels", h5py.string_dtype("utf-8", 9), (2, 3)),
+        ("nested", [("group", "i2"), ("count", "u8")]),
+    ])
+    records["labels"] = [
+        [[b"\xce\xb1", b"\xe6\x9d\xb1\xe4\xba\xac", b""], [b"A", b"B", b"C"]],
+        [[b"D", b"E", b"F"], [b"\xc3\xa9", b"", b"\xce\xb2"]],
+    ]
+    records["nested"]["group"] = [-7, 31]
+    records["nested"]["count"] = [LARGE_ID, LARGE_ID + 4]
+    dataset = anndata.AnnData(np.array([[7], [9]], dtype=np.int16))
+    dataset.obs_names = ["first", "second"]
+    dataset.uns["records"] = records
+    source = directory / "compat-subarray-source.h5ad"
+    store = directory / "compat-subarray.zarr"
+    output = directory / "compat-subarray.h5ad"
+    dataset.write_h5ad(source)
+    invoke(binary, "convert", "--input", source, "--output", store, "--block-entries", "1")
+    invoke(binary, "slice", "--input", store, "--rows", "1:2", "--output", output,
+           "--anndata-compatible", "--block-entries", "1")
+
+    result = anndata.read_h5ad(output)
+    np.testing.assert_array_equal(result.X, [[9]])
+    assert result.obs_names.tolist() == ["second"]
+    observed = result.uns["records"]
+    assert observed.shape == records.shape
+    assert observed.dtype.names == records.dtype.names
+    assert observed["labels"].shape == records["labels"].shape
+    labels = [
+        value.decode("utf-8") if isinstance(value, bytes) else value
+        for value in observed["labels"].flat
+    ]
+    np.testing.assert_array_equal(
+        np.asarray(labels, dtype=str).reshape(observed["labels"].shape),
+        np.char.decode(records["labels"], "utf-8"),
+    )
+    assert_record_values(observed["nested"], records["nested"])
+    with h5py.File(output, "r") as h5:
+        field_type = h5["uns/records"].dtype.fields["labels"][0]
+        base, shape = field_type.subdtype
+        assert shape == (2, 3)
+        info = h5py.check_string_dtype(base)
+        assert (info.encoding, info.length) == ("utf-8", None)
+
+
 def verify_compound(binary, directory):
     directory.mkdir()
     native = attach_records(compound_records(extended=False))
@@ -506,8 +625,11 @@ def verify_compound(binary, directory):
     # AnnData's H5AD reader cannot decode non-ASCII fixed-width byte fields.
     # Corroborate the native HDF5 width and charset independently with h5py.
     text = attach_records(np.array([
-        (b"\xce\xb1", 41), (b"\xe6\x9d\xb1\xe4\xba\xac", -7), (b"", 0),
-    ], dtype=[("label", h5py.string_dtype("utf-8", 9)), ("group", "i2")]))
+        (b"\xce\xb1", 41, b"a", LARGE_ID),
+        (b"\xe6\x9d\xb1\xe4\xba\xac  ", -7, b"b", LARGE_ID + 2),
+        (b"", 0, b"", LARGE_ID + 3),
+    ], dtype=[("label", h5py.string_dtype("utf-8", 9)), ("group", "i2"),
+              ("ascii", "S3"), ("count", "u8")]))
     source = directory / "utf8.h5ad"
     text.write_h5ad(source)
     assert_record_file(source, text.uns, hdf5_storage=True)
@@ -521,6 +643,8 @@ def verify_compound(binary, directory):
     restored = directory / "utf8-restored.h5ad"
     invoke(binary, "convert", "--input", target, "--output", restored, "--block-entries", "2")
     assert_record_file(restored, text.uns, hdf5_storage=True)
+    verify_anndata_compatible_records(binary, source, target, text.uns, directory)
+    verify_anndata_compatible_subarray(binary, directory)
 
     verify_standalone_fixed(binary, directory)
 

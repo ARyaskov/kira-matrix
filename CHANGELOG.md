@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Add an AnnData-compatible H5AD write mode for fixed UTF-8 compound fields.
 - Preserve nested records, shaped compound fields and fixed-width HDF5 strings across AnnData transfers.
 - Stream AnnData dataset conversions and axis projections with block sizing and sparse scratch runs.
 - Preserve supported compound records and restore custom attributes carried in reversible envelopes.

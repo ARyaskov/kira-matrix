@@ -20,6 +20,7 @@ use super::{
 };
 
 mod attributes;
+mod compat;
 mod records;
 mod stream;
 pub(super) use stream::{create_stream, open_stream};

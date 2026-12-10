@@ -5,7 +5,7 @@ use ndarray::{ArrayViewD, IxDyn};
 
 use super::{
     ArrayData, Attrs, Dataset, Extents, File, Group, H5Type, Path, TransferError, TypeDescriptor,
-    VarLenUnicode, dataset_attrs, is_null_encoding, read_attrs, read_members, read_payload,
+    VarLenUnicode, compat, dataset_attrs, is_null_encoding, read_attrs, read_members, read_payload,
     records, validate_name, write_attrs,
 };
 use crate::anndata::{
@@ -95,18 +95,27 @@ impl InputArray for Hdf5InputArray {
     }
 }
 
-pub(in crate::anndata) fn create_stream(path: &Path) -> Result<Box<dyn Output>, TransferError> {
-    Ok(Box::new(Hdf5Output(File::create(path)?)))
+pub(in crate::anndata) fn create_stream(
+    path: &Path,
+    anndata_compatible: bool,
+) -> Result<Box<dyn Output>, TransferError> {
+    Ok(Box::new(Hdf5Output {
+        file: File::create(path)?,
+        anndata_compatible,
+    }))
 }
 
-struct Hdf5Output(File);
+struct Hdf5Output {
+    file: File,
+    anndata_compatible: bool,
+}
 
 impl Output for Hdf5Output {
     fn group(&self, key: &str, attrs: &Attrs) -> Result<(), TransferError> {
         let group = if key == "/" {
-            self.0.group("/")?
+            self.file.group("/")?
         } else {
-            let (parent, name) = parent_group(&self.0, key)?;
+            let (parent, name) = parent_group(&self.file, key)?;
             parent.create_group(name)?
         };
         write_attrs(&group, attrs)
@@ -117,10 +126,11 @@ impl Output for Hdf5Output {
         key: &str,
         attrs: &Attrs,
         shape: &[usize],
-        dtype: Dtype,
+        mut dtype: Dtype,
         chunks: &[usize],
     ) -> Result<Box<dyn OutputArray>, TransferError> {
-        let (parent, name) = parent_group(&self.0, key)?;
+        let rewrite_records = self.anndata_compatible && compat::prepare(&mut dtype)?;
+        let (parent, name) = parent_group(&self.file, key)?;
         let is_null = is_null_encoding(attrs);
         let (dataset, dynamic_layout) = if is_null {
             if !shape.is_empty() || dtype != Dtype::Bool {
@@ -147,12 +157,13 @@ impl Output for Hdf5Output {
             dataset,
             is_null,
             dynamic_layout,
+            rewrite_records,
         }))
     }
 
     fn finish(self: Box<Self>) -> Result<(), TransferError> {
-        self.0.flush()?;
-        self.0.close()?;
+        self.file.flush()?;
+        self.file.close()?;
         Ok(())
     }
 }
@@ -212,10 +223,11 @@ struct Hdf5OutputArray {
     dataset: Dataset,
     is_null: bool,
     dynamic_layout: Option<records::Layout>,
+    rewrite_records: bool,
 }
 
 impl OutputArray for Hdf5OutputArray {
-    fn write(&self, ranges: &[Range<usize>], data: ArrayData) -> Result<(), TransferError> {
+    fn write(&self, ranges: &[Range<usize>], mut data: ArrayData) -> Result<(), TransferError> {
         if self.is_null {
             return match data {
                 ArrayData::Bool(values) if ranges.is_empty() && values == [false] => Ok(()),
@@ -223,6 +235,9 @@ impl OutputArray for Hdf5OutputArray {
             };
         }
         if let Some(layout) = &self.dynamic_layout {
+            if self.rewrite_records {
+                compat::rewrite(&mut data)?;
+            }
             return layout.write(&self.dataset, ranges, &data);
         }
         let shape = ranges.iter().map(Range::len).collect::<Vec<_>>();
