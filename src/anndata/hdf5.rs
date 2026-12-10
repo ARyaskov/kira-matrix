@@ -6,7 +6,7 @@ use std::{
 };
 
 use hdf5_metno::{
-    Container, Dataset, Extents, File, Group, H5Type, LinkType, Location, LocationType,
+    Attribute, Container, Dataset, Extents, File, Group, H5Type, LinkType, Location, LocationType,
     dataset::Layout,
     filters::Filter,
     types::{FloatSize, IntSize, TypeDescriptor, VarLenAscii, VarLenUnicode},
@@ -103,7 +103,7 @@ fn checked_count(shape: &[usize]) -> Result<usize, TransferError> {
         .ok_or_else(|| "HDF5 array extent overflow".into())
 }
 
-fn read_array(container: &Container) -> Result<Array, TransferError> {
+fn read_attribute(container: &Attribute) -> Result<Array, TransferError> {
     let space = container.space()?;
     if space.is_null() {
         return Err("HDF5 null dataspace has no portable array shape".into());
@@ -123,7 +123,12 @@ fn read_array(container: &Container) -> Result<Array, TransferError> {
     if matches!(descriptor, TypeDescriptor::Compound(_)) {
         return Err("compound HDF5 attributes are unsupported".into());
     }
-    let data = read_payload(container, &descriptor, None, count)?;
+    let data = match descriptor {
+        TypeDescriptor::FixedAscii(_) | TypeDescriptor::FixedUnicode(_) => {
+            records::read_fixed_attribute(container, &descriptor, count)?
+        }
+        _ => read_payload(container, &descriptor, None)?,
+    };
     Ok(Array { shape, data })
 }
 
@@ -131,7 +136,6 @@ fn read_payload(
     container: &Container,
     descriptor: &TypeDescriptor,
     selection: Option<&hdf5_metno::Hyperslab>,
-    len: usize,
 ) -> Result<ArrayData, TransferError> {
     fn read<T: H5Type>(
         selection: Option<&hdf5_metno::Hyperslab>,
@@ -171,7 +175,6 @@ fn read_payload(
                 .map(|value| decode_text(value.as_bytes()))
                 .collect::<Result<_, _>>()?,
         ),
-        TypeDescriptor::Compound(record) => records::read(container, record, selection, len)?,
         _ => return Err(format!("unsupported HDF5 datatype {descriptor}").into()),
     })
 }
@@ -198,7 +201,7 @@ fn read_attrs(location: &Location) -> Result<Attrs, TransferError> {
                 return Err("reserved native HDF5 attribute envelope name".into());
             }
             let attribute = location.attr(&name)?;
-            let array = read_array(&attribute)?;
+            let array = read_attribute(&attribute)?;
             if attributes::needs_envelope(&array) {
                 packed.push(attributes::encode(&name, array)?);
                 packed_names.push(name.clone());
@@ -249,7 +252,7 @@ fn attribute_to_json(array: Array) -> Result<Value, TransferError> {
         ArrayData::F32(values) => float_attr(values.into_iter().map(f64::from))?,
         ArrayData::F64(values) => float_attr(values.into_iter())?,
         ArrayData::Text(values) => values.into_iter().map(Value::from).collect(),
-        ArrayData::Record { .. } => {
+        _ => {
             return Err("compound HDF5 attributes cannot be stored as JSON".into());
         }
     };
@@ -395,7 +398,7 @@ fn write_attr(location: &Location, name: &str, array: &Array) -> Result<(), Tran
         ([]; $(($variant:ident, $ty:ty, $zarr:ident)),+) => {
             match data {
                 $(ArrayData::$variant(values) => write_prepared!($variant, values)),+,
-                ArrayData::Record { .. } => Err("compound HDF5 attributes are unsupported".into()),
+                _ => Err("compound HDF5 attributes are unsupported".into()),
             }
         };
     }

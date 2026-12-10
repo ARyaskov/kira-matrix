@@ -219,6 +219,14 @@ pub(super) fn empty(dtype: &Dtype, len: usize) -> Result<ArrayData, TransferErro
         ([]; $(($variant:ident, $ty:ty, $zarr:ident)),+) => {
             match dtype {
                 $(Dtype::$variant => Ok(ArrayData::$variant(capacity::<$ty>(len)?))),+,
+                Dtype::Subarray { shape, dtype } => {
+                    let capacity = element_count(shape)?.checked_mul(len).ok_or("subarray capacity overflow")?;
+                    Ok(ArrayData::Subarray { shape: shape.clone(), values: Box::new(empty(dtype, capacity)?), len: 0 })
+                }
+                Dtype::FixedText { width, utf8 } => {
+                    let capacity = width.checked_mul(len).ok_or("fixed text capacity overflow")?;
+                    Ok(ArrayData::FixedText { width: *width, utf8: *utf8, bytes: crate::capacity(capacity)? })
+                }
                 Dtype::Record(fields) => {
                     let fields = fields.iter().map(|field| {
                         Ok((field.name.clone(), empty(&field.dtype, len)?))
@@ -250,6 +258,20 @@ pub(super) fn append(target: &mut ArrayData, payload: ArrayData) -> Result<(), T
                         append(target, payload)?;
                     }
                     *total = total.checked_add(len).ok_or("array record length overflow")?;
+                }
+                (
+                    ArrayData::Subarray { shape: target_shape, values: target, len: total },
+                    ArrayData::Subarray { shape, values, len },
+                ) if *target_shape == shape => {
+                    append(target, *values)?;
+                    *total = total.checked_add(len).ok_or("subarray length overflow")?;
+                }
+                (
+                    ArrayData::FixedText { width: target_width, utf8: target_utf8, bytes: target },
+                    ArrayData::FixedText { width, utf8, mut bytes },
+                ) if *target_width == width && *target_utf8 == utf8 => {
+                    target.try_reserve(bytes.len())?;
+                    target.append(&mut bytes);
                 }
                 _ => return Err("array block does not match its declared type".into()),
             }
@@ -284,12 +306,38 @@ pub(super) fn append_range(
                     }
                     *total = total.checked_add(range.len()).ok_or("array record length overflow")?;
                 }
+                (
+                    ArrayData::Subarray { shape: target_shape, values: target, len: total },
+                    ArrayData::Subarray { shape, values, len },
+                ) if target_shape == shape && range.end <= *len && range.start <= range.end => {
+                    let flat = scaled_range(&range, element_count(shape)?)?;
+                    append_range(target, values, flat)?;
+                    *total = total.checked_add(range.len()).ok_or("subarray length overflow")?;
+                }
+                (
+                    ArrayData::FixedText { width: target_width, utf8: target_utf8, bytes: target },
+                    ArrayData::FixedText { width, utf8, bytes },
+                ) if target_width == width && target_utf8 == utf8 => {
+                    let values = bytes.get(scaled_range(&range, *width)?)
+                        .ok_or("fixed text range is outside its payload")?;
+                    target.try_reserve(values.len())?;
+                    target.extend_from_slice(values);
+                }
                 _ => return Err("array block does not match its declared type".into()),
             }
         };
     }
     array_types!(extend);
     Ok(())
+}
+
+fn scaled_range(range: &Range<usize>, width: usize) -> Result<Range<usize>, TransferError> {
+    let start = range
+        .start
+        .checked_mul(width)
+        .ok_or("field range overflow")?;
+    let end = range.end.checked_mul(width).ok_or("field range overflow")?;
+    Ok(start..end)
 }
 
 #[cfg(test)]
@@ -367,6 +415,46 @@ mod tests {
             if matches!(fields.as_slice(), [(key, ArrayData::I16(values))]
                 if key == "key" && values.is_empty()))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn projects_fixed_width_and_subarray_record_fields() -> Result<(), TransferError> {
+        let source = memory(
+            vec![3],
+            ArrayData::Record {
+                fields: vec![
+                    (
+                        "quad".to_owned(),
+                        ArrayData::Subarray {
+                            shape: vec![2, 2],
+                            values: Box::new(ArrayData::I32((0..12).collect())),
+                            len: 3,
+                        },
+                    ),
+                    (
+                        "label".to_owned(),
+                        ArrayData::FixedText {
+                            width: 2,
+                            utf8: false,
+                            bytes: b"a\0bcde".to_vec(),
+                        },
+                    ),
+                ],
+                len: 3,
+            },
+        );
+        let rows = Positions::new(3, AxisSelection::Indices(&[2, 2, 0]), 3)?;
+        let result = read_full(project(source, &rows, None, 3, "/records")?.as_ref())?;
+        let ArrayData::Record { fields, len: 3 } = result else {
+            panic!("expected three projected records");
+        };
+        assert!(matches!(&fields[0].1,
+            ArrayData::Subarray { shape, values, len: 3 }
+            if shape == &[2, 2] && matches!(values.as_ref(),
+                ArrayData::I32(values) if values == &[8, 9, 10, 11, 8, 9, 10, 11, 0, 1, 2, 3])));
+        assert!(matches!(&fields[1].1,
+            ArrayData::FixedText { width: 2, utf8: false, bytes } if bytes == b"dedea\0"));
         Ok(())
     }
 }

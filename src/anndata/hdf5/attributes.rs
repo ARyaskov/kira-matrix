@@ -33,7 +33,7 @@ pub(super) fn encode(name: &str, array: Array) -> Result<Value, TransferError> {
         ([]; $(($variant:ident, $ty:ty, $zarr:ident)),+) => {
             match data {
                 $(ArrayData::$variant(values) => (stringify!($zarr), encode_values!($variant, values))),+,
-                ArrayData::Record { .. } => return Err("compound HDF5 attributes cannot be wrapped".into()),
+                _ => return Err("compound HDF5 attributes cannot be wrapped".into()),
             }
         };
     }

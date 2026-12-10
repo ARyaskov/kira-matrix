@@ -43,13 +43,16 @@ macro_rules! declare_arrays {
         enum ArrayData {
             $($variant(Vec<$ty>)),+,
             Record { fields: Vec<(String, ArrayData)>, len: usize },
+            Subarray { shape: Vec<usize>, values: Box<ArrayData>, len: usize },
+            FixedText { width: usize, utf8: bool, bytes: Vec<u8> },
         }
 
         impl ArrayData {
             fn len(&self) -> usize {
                 match self {
                     $(Self::$variant(values) => values.len()),+,
-                    Self::Record { len, .. } => *len,
+                    Self::Record { len, .. } | Self::Subarray { len, .. } => *len,
+                    Self::FixedText { width, bytes, .. } => bytes.len().checked_div(*width).unwrap_or(0),
                 }
             }
         }

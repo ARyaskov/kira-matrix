@@ -1,6 +1,7 @@
 """Verify native whole-dataset transfer and annotated selection with AnnData."""
 
 import argparse
+from base64 import b64encode
 from decimal import Decimal
 import json
 from collections.abc import Mapping
@@ -291,20 +292,254 @@ def verify_failure(binary, directory):
     assert snapshot(out) == original
 
 
+def compound_records(*, extended):
+    fields = [
+        ("group", ">i2"),
+        ("nested", [("wide", ">u8"), ("flag", "?")]),
+        ("ascii", "S5"),
+        ("score", "<f4"),
+    ]
+    if extended:
+        fields[1][1].append(("tensor", ">i4", (2, 3)))
+        fields.append(("vector", "<u2", (3,)))
+    records = np.zeros((2, 3), dtype=fields)
+    records["group"] = np.arange(-3, 3, dtype=np.int16).reshape(2, 3)
+    records["nested"]["wide"] = LARGE_ID + np.arange(6, dtype=np.uint64).reshape(2, 3)
+    records["nested"]["flag"] = [[True, False, False], [False, True, True]]
+    records["ascii"] = [[b"alpha", b"b", b""], [b"xy", b"12345", b"z"]]
+    records["score"] = [[1.25, -0.0625, -0.0], [np.inf, -np.inf, np.nan]]
+    if extended:
+        records["nested"]["tensor"] = np.arange(-18, 18, dtype=np.int32).reshape(2, 3, 2, 3)
+        records["vector"] = np.arange(18, dtype=np.uint16).reshape(2, 3, 3) * 101
+    return records
+
+
+def attach_records(records):
+    data = anndata.AnnData(np.array([[7]], dtype=np.int16))
+    data.uns["records"] = records
+    data.uns["empty-records"] = np.empty((0, 2), dtype=records.dtype)
+    return data
+
+
+def assert_record_values(actual, expected, *, bridged=False):
+    assert actual.shape == expected.shape
+    assert actual.dtype.names == expected.dtype.names
+    for name in expected.dtype.names:
+        dtype = expected.dtype.fields[name][0]
+        values = actual[name]
+        reference = expected[name]
+        if dtype.subdtype is not None:
+            element, shape = dtype.subdtype
+            if bridged:
+                assert values.dtype.kind == "V"
+                assert values.dtype.itemsize == dtype.itemsize
+                values = np.frombuffer(values.tobytes(), dtype=element.newbyteorder("<")).reshape(
+                    expected.shape + shape
+                )
+            else:
+                base, extents = actual.dtype.fields[name][0].subdtype
+                assert (base.kind, base.itemsize, extents) == (element.kind, element.itemsize, shape)
+            np.testing.assert_array_equal(values, reference)
+        elif dtype.names is not None:
+            assert_record_values(values, reference, bridged=bridged)
+        elif dtype.kind == "S" and h5py.check_string_dtype(dtype).encoding == "utf-8":
+            assert values.dtype.kind == ("V" if bridged else "S")
+            assert values.dtype.itemsize == dtype.itemsize
+            assert values.tobytes() == reference.tobytes()
+        elif dtype.kind == "S":
+            assert values.dtype.kind in {"S", "U"}
+            width = values.dtype.itemsize // (4 if values.dtype.kind == "U" else 1)
+            assert width == dtype.itemsize
+            np.testing.assert_array_equal(values.astype(str), reference.astype(str))
+        else:
+            assert (values.dtype.kind, values.dtype.itemsize) == (dtype.kind, dtype.itemsize)
+            np.testing.assert_array_equal(values, reference)
+            if dtype.kind == "f":
+                np.testing.assert_array_equal(np.signbit(values), np.signbit(reference))
+
+
+def assert_record_file(path, expected, *, bridged=False, hdf5_storage=False):
+    if hdf5_storage:
+        with h5py.File(path, "r") as store:
+            for name in ("records", "empty-records"):
+                actual = store["uns"][name][...]
+                assert_record_values(actual, expected[name])
+                for field in actual.dtype.names:
+                    physical = h5py.check_string_dtype(actual.dtype.fields[field][0])
+                    original = h5py.check_string_dtype(expected[name].dtype.fields[field][0])
+                    assert physical == original
+    else:
+        actual = read(path)
+        for name in ("records", "empty-records"):
+            assert_record_values(actual.uns[name], expected[name], bridged=bridged)
+        np.testing.assert_array_equal(actual.X, [[7]])
+
+
+def write_legacy_subarrays(path, source):
+    with zarr.config.set({"default_zarr_format": 2}):
+        anndata.AnnData(source.X).write_zarr(path, consolidate_metadata=False)
+    for name in ("records", "empty-records"):
+        records = source.uns[name]
+        array = path / "uns" / name
+        array.mkdir()
+        chunk = [max(1, length) for length in records.shape]
+        metadata = {
+            "zarr_format": 2,
+            "dtype": records.dtype.descr,
+            "shape": records.shape,
+            "chunks": chunk,
+            "order": "C",
+            "compressor": None,
+            "filters": None,
+            "fill_value": b64encode(np.zeros((), dtype=records.dtype).tobytes()).decode("ascii"),
+        }
+        (array / ".zarray").write_text(json.dumps(metadata), encoding="utf-8")
+        (array / ".zattrs").write_text(json.dumps({
+            "encoding-type": "rec-array", "encoding-version": "0.2.0",
+        }), encoding="utf-8")
+        if records.size:
+            (array / ".".join("0" for _ in chunk)).write_bytes(records.tobytes())
+
+
+def verify_standalone_fixed(binary, directory):
+    source = directory / "fixed-strings.h5ad"
+    anndata.AnnData(np.array([[7]], dtype=np.int16)).write_h5ad(source)
+    fixtures = {
+        "ascii": (np.array([[b"alpha", b""], [b"12345", b"q"]]), "ascii", 5),
+        "utf8": (np.array([[b"\xce\xb1", b"\xe6\x9d\xb1\xe4\xba\xac"], [b"", b"x"]]), "utf-8", 9),
+        "empty": (np.empty((0, 2), dtype="S3"), "utf-8", 3),
+    }
+    with h5py.File(source, "r+") as store:
+        for name, (values, encoding, width) in fixtures.items():
+            dtype = h5py.string_dtype(encoding, width)
+            array = store["uns"].create_dataset(name, data=values.astype(dtype), dtype=dtype)
+            array.attrs.update({"encoding-type": "string-array", "encoding-version": "0.2.0"})
+    expected = anndata.read_h5ad(source).uns
+
+    target = directory / "fixed-strings.zarr"
+    invoke(binary, "convert", "--input", source, "--output", target, "--block-entries", "1")
+    actual = anndata.read_zarr(target).uns
+    node = zarr.open_group(target, mode="r")["uns"]
+    for name, (values, encoding, width) in fixtures.items():
+        if encoding == "utf-8":
+            assert node[name].attrs["kira-matrix:record-fields:v1"]["fields"] == [
+                {"path": [], "type": {"name": "fixed-text", "width": width, "utf8": True}},
+            ]
+        observed = actual[name]
+        if observed.dtype.kind in {"S", "V"}:
+            assert observed.dtype.itemsize == width
+            raw = observed.view(f"S{width}")
+            assert raw.tobytes() == values.astype(f"S{width}").tobytes()
+            observed = np.char.decode(raw, encoding)
+        np.testing.assert_array_equal(observed, expected[name])
+
+    restored = directory / "fixed-strings-restored.h5ad"
+    invoke(binary, "convert", "--input", target, "--output", restored, "--block-entries", "2")
+    actual = anndata.read_h5ad(restored).uns
+    with h5py.File(restored, "r") as store:
+        for name, (values, encoding, width) in fixtures.items():
+            np.testing.assert_array_equal(actual[name], expected[name])
+            array = store["uns"][name]
+            info = h5py.check_string_dtype(array.dtype)
+            assert (info.encoding, info.length) == (encoding, width)
+            assert array.shape == values.shape
+            assert array[...].tobytes() == values.astype(f"S{width}").tobytes()
+
+
+def verify_compound(binary, directory):
+    directory.mkdir()
+    native = attach_records(compound_records(extended=False))
+    for zarr_version in (2, 3):
+        source = directory / f"native-v{zarr_version}.zarr"
+        with zarr.config.set({"default_zarr_format": zarr_version}):
+            native.write_zarr(source, consolidate_metadata=False)
+        before = snapshot(source)
+        assert_record_file(source, native.uns)
+        target = directory / f"native-v{zarr_version}.h5ad"
+        invoke(binary, "convert", "--input", source, "--output", target, "--block-entries", "2")
+        assert_record_file(target, native.uns)
+        assert_record_file(target, native.uns, hdf5_storage=True)
+        assert snapshot(source) == before
+
+    extended = attach_records(compound_records(extended=True))
+    source = directory / "extended.h5ad"
+    extended.write_h5ad(source, compression="gzip")
+    before = snapshot(source)
+    assert_record_file(source, extended.uns)
+    target = directory / "extended.zarr"
+    invoke(binary, "convert", "--input", source, "--output", target, "--block-entries", "2")
+    assert_record_file(target, extended.uns, bridged=True)
+    attrs = zarr.open_group(target, mode="r")["uns/records"].attrs
+    fields = attrs["kira-matrix:record-fields:v1"]["fields"]
+    assert fields == [
+        {"path": ["nested", "tensor"], "type": {
+            "name": "subarray", "shape": [2, 3], "element": "int32"}},
+        {"path": ["vector"], "type": {
+            "name": "subarray", "shape": [3], "element": "uint16"}},
+    ]
+    restored = directory / "extended-restored.h5ad"
+    invoke(binary, "convert", "--input", target, "--output", restored, "--block-entries", "2")
+    assert_record_file(restored, extended.uns)
+    assert_record_file(restored, extended.uns, hdf5_storage=True)
+    assert snapshot(source) == before
+
+    # A bridge shape must agree with the opaque field's physical width.
+    writable = zarr.open_group(target, mode="r+")["uns/records"]
+    marker = writable.attrs["kira-matrix:record-fields:v1"]
+    marker["fields"][0]["type"]["shape"] = [2, 2]
+    writable.attrs["kira-matrix:record-fields:v1"] = marker
+    restored_before = snapshot(restored)
+    error = invoke(binary, "convert", "--input", target, "--output", restored, succeeds=False)
+    assert "/uns/records" in error, error
+    assert snapshot(restored) == restored_before
+
+    # The Zarr v2 specification permits field shape triples. The installed
+    # Python reader rejects them, so create the independent reference bytes
+    # directly and compare the resulting H5AD with AnnData.
+    legacy = directory / "subarray-v2.zarr"
+    write_legacy_subarrays(legacy, extended)
+    restored_legacy = directory / "subarray-v2.h5ad"
+    invoke(binary, "convert", "--input", legacy, "--output", restored_legacy, "--block-entries", "2")
+    assert_record_file(restored_legacy, extended.uns)
+    assert_record_file(restored_legacy, extended.uns, hdf5_storage=True)
+
+    # AnnData's H5AD reader cannot decode non-ASCII fixed-width byte fields.
+    # Corroborate the native HDF5 width and charset independently with h5py.
+    text = attach_records(np.array([
+        (b"\xce\xb1", 41), (b"\xe6\x9d\xb1\xe4\xba\xac", -7), (b"", 0),
+    ], dtype=[("label", h5py.string_dtype("utf-8", 9)), ("group", "i2")]))
+    source = directory / "utf8.h5ad"
+    text.write_h5ad(source)
+    assert_record_file(source, text.uns, hdf5_storage=True)
+    target = directory / "utf8.zarr"
+    invoke(binary, "convert", "--input", source, "--output", target, "--block-entries", "1")
+    assert_record_file(target, text.uns, bridged=True)
+    attrs = zarr.open_group(target, mode="r")["uns/records"].attrs
+    assert attrs["kira-matrix:record-fields:v1"]["fields"] == [
+        {"path": ["label"], "type": {"name": "fixed-text", "width": 9, "utf8": True}},
+    ]
+    restored = directory / "utf8-restored.h5ad"
+    invoke(binary, "convert", "--input", target, "--output", restored, "--block-entries", "2")
+    assert_record_file(restored, text.uns, hdf5_storage=True)
+
+    verify_standalone_fixed(binary, directory)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
-    parser.add_argument("--phase", choices=("transfer", "axes", "all"), default="all")
+    parser.add_argument("--phase", choices=("transfer", "axes", "compound", "all"), default="all")
     args = parser.parse_args()
     binary = args.binary.resolve()
     with tempfile.TemporaryDirectory() as directory, warnings.catch_warnings():
         warnings.filterwarnings("ignore", r"(Observation|Variable) names are not unique\.")
         directory = Path(directory)
         sources = []
-        for compat in ("0.13", "0.14"):
-            path = directory / compat
-            path.mkdir()
-            sources.extend(write_fixtures(path, compat))
+        if args.phase != "compound":
+            for compat in ("0.13", "0.14"):
+                path = directory / compat
+                path.mkdir()
+                sources.extend(write_fixtures(path, compat))
         if args.phase in ("transfer", "all"):
             for source in sources:
                 verify_conversion(binary, source)
@@ -314,6 +549,10 @@ def main():
             for source in sources:
                 verify_axes(binary, source)
             print(f"AnnData {version('anndata')}: annotated axis selection passed", flush=True)
+        if args.phase in ("compound", "all"):
+            warnings.filterwarnings("ignore", r"The data type .* does not have a Zarr V3 specification")
+            verify_compound(binary, directory / "compound")
+            print(f"AnnData {version('anndata')}: recursive compound records passed", flush=True)
 
 
 if __name__ == "__main__":

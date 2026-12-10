@@ -8,7 +8,7 @@ The Rust SIMD unsafe blocks operate only after context-specific feature detectio
 
 Sparse and archived input lengths, offsets and indexes are validated. NPZ reads cap compressed and uncompressed sizes, check storage categories, and reject object arrays. Parsed records are never treated as executable code. CLI matrix outputs are staged in the destination directory before publication.
 
-The optional HDF5 record adapter passes transparent typed field wrappers to synchronous HDF5 reads and writes. The memory datatype describes one field at offset zero inside its exact Rust value size. Field names are validated against the source descriptor, the active name is scoped to each HDF5 call, and staged writes publish only after every field succeeds.
+The optional HDF5 record adapter checks field names, subarray extents and buffer lengths before synchronous HDF5 reads and writes under the HDF5 lock. The native memory layout uses aligned initialized buffers and a call-scoped owner for variable-length strings. The Zarr compound adapter checks field paths and payload widths before applying extension metadata. Outputs publish only after all blocks succeed.
 
 ## Scoped build dependency exception
 

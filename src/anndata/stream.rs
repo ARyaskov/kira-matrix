@@ -7,20 +7,25 @@ use super::{ArrayData, Attrs, TransferError, array_types, element_count, sparse_
 macro_rules! declare_dtype {
     ([]; $(($variant:ident, $ty:ty, $zarr:ident)),+) => {
         #[derive(Clone, Debug, Eq, PartialEq)]
-        pub(super) enum Dtype { $($variant),+, Record(Vec<RecordField>) }
+        pub(super) enum Dtype {
+            $($variant),+,
+            Record(Vec<RecordField>),
+            Subarray { shape: Vec<usize>, dtype: Box<Dtype> },
+            FixedText { width: usize, utf8: bool },
+        }
 
         impl ArrayData {
             pub(super) fn dtype(&self) -> Dtype {
                 match self {
                     $(Self::$variant(_) => Dtype::$variant),+,
                     Self::Record { fields, .. } => Dtype::Record(fields.iter().map(|(name, values)| {
-                        let text_width = if let Self::Text(values) = values {
-                            Some(values.iter().map(|value| value.chars().count()).max().unwrap_or(0).max(1))
-                        } else {
-                            None
-                        };
-                        RecordField { name: name.clone(), dtype: values.dtype(), text_width }
+                        RecordField { name: name.clone(), dtype: values.dtype(), text_width: values.max_text_width() }
                     }).collect()),
+                    Self::Subarray { shape, values, .. } => Dtype::Subarray {
+                        shape: shape.clone(),
+                        dtype: Box::new(values.dtype()),
+                    },
+                    Self::FixedText { width, utf8, .. } => Dtype::FixedText { width: *width, utf8: *utf8 },
                 }
             }
 
@@ -33,6 +38,13 @@ macro_rules! declare_dtype {
                                 name == &descriptor.name && values.len() == *len
                                     && values.matches_dtype(&descriptor.dtype)
                             })
+                    }
+                    (Self::Subarray { shape, values, len }, Dtype::Subarray { shape: expected, dtype }) => {
+                        shape == expected && element_count(shape).ok().and_then(|size| size.checked_mul(*len))
+                            == Some(values.len()) && values.matches_dtype(dtype)
+                    }
+                    (Self::FixedText { width, utf8, bytes }, Dtype::FixedText { width: expected, utf8: charset }) => {
+                        *width != 0 && width == expected && utf8 == charset && bytes.len().is_multiple_of(*width)
                     }
                     _ => false,
                 }
@@ -50,7 +62,41 @@ pub(super) struct RecordField {
     pub text_width: Option<usize>,
 }
 
+impl ArrayData {
+    fn max_text_width(&self) -> Option<usize> {
+        match self {
+            Self::Text(values) => Some(
+                values
+                    .iter()
+                    .map(|value| value.chars().count())
+                    .max()
+                    .unwrap_or(0)
+                    .max(1),
+            ),
+            Self::Subarray { values, .. } => values.max_text_width(),
+            _ => None,
+        }
+    }
+}
+
 impl Dtype {
+    pub(super) fn numeric(&self) -> bool {
+        matches!(
+            self,
+            Self::Bool
+                | Self::F32
+                | Self::F64
+                | Self::I8
+                | Self::I16
+                | Self::I32
+                | Self::I64
+                | Self::U8
+                | Self::U16
+                | Self::U32
+                | Self::U64
+        )
+    }
+
     pub(super) fn integer(self) -> bool {
         matches!(
             self,
@@ -83,6 +129,10 @@ pub(super) trait InputArray {
 }
 
 pub(super) trait Output {
+    fn uses_fixed_record_text(&self) -> bool {
+        false
+    }
+
     fn group(&self, key: &str, attrs: &Attrs) -> Result<(), TransferError>;
 
     fn array(
@@ -165,7 +215,9 @@ fn copy_array(
     let shape = source.shape();
     let chunks = block_shape(shape, limit);
     let mut dtype = source.dtype();
-    resolve_text_widths(source, &chunks, &mut dtype)?;
+    if target.uses_fixed_record_text() {
+        resolve_text_widths(source, &chunks, &mut dtype)?;
+    }
     let sink = target.array(key, attrs, shape, dtype.clone(), &chunks)?;
     for ranges in Tiles::new(shape, &chunks) {
         let data = source.read(&ranges)?;
@@ -191,37 +243,78 @@ fn resolve_text_widths(
     chunks: &[usize],
     dtype: &mut Dtype,
 ) -> Result<(), TransferError> {
-    let Dtype::Record(fields) = dtype else {
-        return Ok(());
-    };
-    let text_fields = fields
-        .iter()
-        .enumerate()
-        .filter(|(_, field)| field.dtype == Dtype::Text && field.text_width.is_none())
-        .map(|(position, _)| position)
-        .collect::<Vec<_>>();
-    if text_fields.is_empty() {
-        return Ok(());
-    }
-
-    let mut widths = vec![1; text_fields.len()];
-    for ranges in Tiles::new(source.shape(), chunks) {
-        let ArrayData::Record { fields, .. } = source.read(&ranges)? else {
-            return Err("expected record block".into());
-        };
-        for (width, &position) in widths.iter_mut().zip(&text_fields) {
-            let Some((_, ArrayData::Text(strings))) = fields.get(position) else {
-                return Err("expected text in record field".into());
-            };
-            for text in strings {
-                *width = (*width).max(text.chars().count());
+    fn initialize(dtype: &mut Dtype) -> bool {
+        match dtype {
+            Dtype::Record(fields) => {
+                let mut pending = false;
+                for field in fields {
+                    if field.dtype.is_text_leaf() && field.text_width.is_none() {
+                        field.text_width = Some(1);
+                        pending = true;
+                    }
+                    pending |= initialize(&mut field.dtype);
+                }
+                pending
             }
+            Dtype::Subarray { dtype, .. } => initialize(dtype),
+            _ => false,
         }
     }
-    for (&position, width) in text_fields.iter().zip(widths) {
-        fields[position].text_width = Some(width);
+
+    fn observe(
+        actual: &ArrayData,
+        original: &Dtype,
+        resolved: &mut Dtype,
+    ) -> Result<(), TransferError> {
+        match (actual, original, resolved) {
+            (
+                ArrayData::Record { fields: values, .. },
+                Dtype::Record(source),
+                Dtype::Record(target),
+            ) => {
+                for (((_, data), source), target) in values.iter().zip(source).zip(target) {
+                    if source.dtype.is_text_leaf() && source.text_width.is_none() {
+                        let actual_width = data
+                            .max_text_width()
+                            .ok_or("expected text in record field")?;
+                        target.text_width = target.text_width.map(|width| width.max(actual_width));
+                    }
+                    observe(data, &source.dtype, &mut target.dtype)?;
+                }
+            }
+            (
+                ArrayData::Subarray { values, .. },
+                Dtype::Subarray { dtype: source, .. },
+                Dtype::Subarray { dtype: target, .. },
+            ) => {
+                observe(values, source, target)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    let original = dtype.clone();
+    if initialize(dtype) {
+        for ranges in Tiles::new(source.shape(), chunks) {
+            let data = source.read(&ranges)?;
+            if !data.matches_dtype(&original) {
+                return Err("array block does not match its declared record schema".into());
+            }
+            observe(&data, &original, dtype)?;
+        }
     }
     Ok(())
+}
+
+impl Dtype {
+    fn is_text_leaf(&self) -> bool {
+        match self {
+            Self::Text => true,
+            Self::Subarray { dtype, .. } => dtype.is_text_leaf(),
+            _ => false,
+        }
+    }
 }
 
 fn sparse_checks(
@@ -242,10 +335,7 @@ fn sparse_checks(
     let data = array("data")?;
     let offsets = array("indptr")?;
     let indices = array("indices")?;
-    if !offsets.dtype().integer()
-        || !indices.dtype().integer()
-        || matches!(data.dtype(), Dtype::Text | Dtype::Record(_))
-    {
+    if !offsets.dtype().integer() || !indices.dtype().integer() || !data.dtype().numeric() {
         return Err("sparse storage requires numeric data and integer indexes".into());
     }
     let nnz = data.shape()[0] as u64;

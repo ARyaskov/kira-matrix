@@ -209,7 +209,7 @@ impl InputArray for SourceArray {
                         };
                         Ok(ArrayData::$variant(values))
                     }),+,
-                    Dtype::Record(_) => Err("Zarr records require a structured reader".into()),
+                    _ => Err("Zarr extended dtypes require a structured reader".into()),
                 }
             };
         }
@@ -227,6 +227,10 @@ struct ZarrOutput {
 }
 
 impl Output for ZarrOutput {
+    fn uses_fixed_record_text(&self) -> bool {
+        true
+    }
+
     fn group(&self, key: &str, attrs: &Attrs) -> Result<(), TransferError> {
         let mut group = GroupBuilder::new().build(self.store.clone(), key)?;
         *group.attributes_mut() = attrs.clone();
@@ -243,15 +247,17 @@ impl Output for ZarrOutput {
         chunks: &[usize],
     ) -> Result<Box<dyn OutputArray>, TransferError> {
         match dtype {
-            Dtype::Record(fields) => Ok(Box::new(records::create(
-                &self.store,
-                &self.root,
-                key,
-                attrs,
-                shape,
-                fields,
-                chunks,
-            )?)),
+            dtype @ (Dtype::Record(_) | Dtype::Subarray { .. } | Dtype::FixedText { .. }) => {
+                Ok(Box::new(records::create(
+                    &self.store,
+                    &self.root,
+                    key,
+                    attrs,
+                    shape,
+                    dtype,
+                    chunks,
+                )?))
+            }
             dtype => Ok(Box::new(
                 self.create_array(key, attrs, shape, dtype, chunks)?,
             )),
@@ -283,7 +289,7 @@ impl ZarrOutput {
             ([]; $(($variant:ident, $ty:ty, $zarr:ident)),+) => {
                 match dtype {
                     $(Dtype::$variant => (data_type::$zarr(), FillValue::from(<$ty>::default()))),+,
-                    Dtype::Record(_) => return Err("Zarr records require a structured writer".into()),
+                    _ => return Err("Zarr extended dtypes require a structured writer".into()),
                 }
             };
         }
@@ -325,7 +331,7 @@ fn write_subset(
         ([]; $(($variant:ident, $ty:ty, $zarr:ident)),+) => {
             match data {
                 $(ArrayData::$variant(values) => store_values(array, &subset, values)),+,
-                ArrayData::Record { .. } => Err("Zarr records require a structured writer".into()),
+                _ => Err("Zarr extended dtypes require a structured writer".into()),
             }
         };
     }

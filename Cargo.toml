@@ -15,16 +15,18 @@ codegen-units = 1
 [features]
 default = ["kira", "linalg", "npz"]
 kira = ["dep:kira-scio", "dep:kira-shared-sc-cache"]
-hdf5 = ["kira", "kira-scio/h5ad", "kira-scio/tenx-h5", "dep:hdf5-metno", "dep:ndarray", "dep:serde_json"]
+hdf5 = ["kira", "kira-scio/h5ad", "kira-scio/tenx-h5", "dep:hdf5-metno", "dep:hdf5-metno-sys", "dep:ndarray", "dep:serde_json"]
 linalg = ["dep:nalgebra"]
 npz = ["dep:zip"]
-zarr = ["dep:zarrs", "dep:serde_json", "dep:rayon"]
+zarr = ["dep:zarrs", "dep:serde_json", "dep:rayon", "dep:base64"]
 
 [dependencies]
+base64 = { version = "0.23.1", optional = true }
 clap = { version = "4.6.10", features = ["derive"] }
 tempfile = "3.27.0"
 kira-scio = { version = "0.3.0", optional = true }
 hdf5-metno = { version = "0.15.4", default-features = false, features = ["static", "zlib"], optional = true }
+hdf5-metno-sys = { version = "0.12.8", optional = true }
 kira-shared-sc-cache = { version = "0.2.1", optional = true }
 ndarray = { version = "0.17.2", default-features = false, optional = true }
 nalgebra = { version = "0.35.0", default-features = false, features = ["std"], optional = true }

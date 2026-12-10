@@ -44,7 +44,7 @@ pub(super) fn project(
         || keys.shape() != data.shape()
         || !offsets.dtype().integer()
         || !keys.dtype().integer()
-        || matches!(data.dtype(), Dtype::Text | Dtype::Record(_))
+        || !data.dtype().numeric()
     {
         return Err(invalid(path, "invalid sparse storage shapes or dtypes"));
     }
