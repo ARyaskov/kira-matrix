@@ -2,7 +2,7 @@
 kira = "Default; upstream KIRA ingestion and memory mappings"
 linalg = "Default; lazy matrix operators with PCA, SVD and LSI"
 npz = "Default; SciPy sparse archives"
-hdf5 = "Optional; exact sparse H5AD input and upstream HDF5 ingestion"
+hdf5 = "Optional; sparse H5AD interchange and upstream HDF5 ingestion"
 
 [cli]
 inspection = ["inspect", "shape", "validate"]
@@ -17,6 +17,6 @@ metadata = ["obs", "var", "layers", "select-layer"]
 pipeline = ["run", "explain"]
 
 [limits]
-h5ad = "Read-only canonical sparse matrix slots and text axis indexes"
+h5ad = "Canonical sparse matrix slots, text indexes and metadata-preserving edits with unchanged axes"
 out_of_core = "Read-only KIRA mappings, borrowed compressed blocks, ordered Matrix Market total and bounded external canonicalization"
 metadata = "Independent same-dtype Rust layers, typed axis annotations and sparse missing mask"

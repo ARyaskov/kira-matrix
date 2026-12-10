@@ -3,7 +3,11 @@
 //! Biological axis metadata remains in the H5AD source. For metadata and
 //! f32 ingestion together, use the upstream `kira_scio` reader.
 
-use std::{fmt, path::Path};
+mod write;
+
+pub use write::{H5adValue, copy_h5ad, write_sparse_copy};
+
+use std::{fmt, io, path::Path};
 
 use hdf5_metno::{
     Dataset, File, Group,
@@ -15,6 +19,7 @@ use crate::{Error, Layout, Shape, SparseMatrix, TypedSparseMatrix};
 
 #[derive(Debug)]
 pub enum H5adError {
+    Io(io::Error),
     Hdf5(hdf5_metno::Error),
     Matrix(Error),
     Unsupported(&'static str),
@@ -23,14 +28,21 @@ pub enum H5adError {
 impl fmt::Display for H5adError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Io(error) => write!(f, "{error}"),
             Self::Hdf5(error) => write!(f, "{error}"),
             Self::Matrix(error) => write!(f, "{error}"),
-            Self::Unsupported(reason) => write!(f, "H5AD sparse reader: {reason}"),
+            Self::Unsupported(reason) => write!(f, "H5AD: {reason}"),
         }
     }
 }
 
 impl std::error::Error for H5adError {}
+
+impl From<io::Error> for H5adError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
 
 impl From<hdf5_metno::Error> for H5adError {
     fn from(error: hdf5_metno::Error) -> Self {
@@ -169,6 +181,10 @@ fn open_sparse(
             "selected slot must be a CSR/CSC group; use scio-f32 for a supported dense encoding",
         )
     })?;
+    sparse_group(group, limits)
+}
+
+fn sparse_group(group: Group, limits: H5adLimits) -> Result<SparseGroup, H5adError> {
     let layout = match string_attribute(&group, "encoding-type")?.as_str() {
         "csr_matrix" => Layout::Csr,
         "csc_matrix" => Layout::Csc,

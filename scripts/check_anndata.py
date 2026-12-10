@@ -1,15 +1,44 @@
 """Build an independent AnnData fixture and compare Rust-selected sparse slots."""
 
 import argparse
+from collections.abc import Mapping
+import hashlib
 from importlib.metadata import version
 from pathlib import Path
 import subprocess
 import tempfile
 
 import anndata
+import h5py
 import numpy as np
 import pandas as pd
 from scipy import sparse
+
+
+def assert_value(actual, expected):
+    if sparse.issparse(expected):
+        assert sparse.issparse(actual)
+        assert actual.dtype == expected.dtype
+        assert actual.nnz == expected.nnz
+        np.testing.assert_array_equal(actual.toarray(), expected.toarray())
+    elif isinstance(expected, pd.DataFrame):
+        pd.testing.assert_frame_equal(actual, expected)
+    elif isinstance(expected, Mapping):
+        assert set(actual) == set(expected)
+        for key in expected:
+            assert_value(actual[key], expected[key])
+    else:
+        np.testing.assert_array_equal(actual, expected)
+        if isinstance(expected, np.ndarray):
+            assert actual.dtype == expected.dtype
+
+
+def assert_metadata(actual, expected):
+    for name in ("obs", "var", "obsm", "varm", "obsp", "varp", "uns"):
+        assert_value(getattr(actual, name), getattr(expected, name))
+    assert_value(actual.raw.X, expected.raw.X)
+    assert_value(actual.raw.var, expected.raw.var)
+    assert_value(actual.raw.varm, expected.raw.varm)
 
 
 def main():
@@ -33,15 +62,29 @@ def main():
             (np.array([2**53 + 1, 2**63 + 5], dtype=np.uint64), ([0, 1], [0, 2])),
             shape=(2, 3),
         )
-        obs = pd.DataFrame({"sample": ["one", "two"]}, index=["cell-A", "cell-B"])
-        var = pd.DataFrame(index=["feature-a", "feature-b", "feature-c"])
+        obs = pd.DataFrame({
+            "sample": pd.Categorical(["one", "two"], categories=["two", "one"], ordered=True),
+            "batch": pd.array([7, None], dtype="Int64"),
+            "keep": pd.array([True, None], dtype="boolean"),
+        }, index=pd.Index(["cell-A", "cell-B"], name="barcode"))
+        var = pd.DataFrame({
+            "kind": pd.Categorical(["gene", "peak", "gene"]),
+            "weight": np.array([1.5, np.nan, 2.5], dtype=np.float32),
+        }, index=pd.Index(["feature-a", "feature-b", "feature-c"], name="feature"))
         adata = anndata.AnnData(primary, obs=obs, var=var)
         adata.layers["counts"] = counts
+        adata.obsm["embedding"] = np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float32)
+        adata.varm["loadings"] = pd.DataFrame({"pc1": [0.5, -0.5, 2.0]}, index=var.index)
+        adata.obsp["graph"] = sparse.csr_matrix([[0, 1], [1, 0]], dtype=np.int32)
+        adata.varp["graph"] = sparse.csc_matrix(np.eye(3, dtype=np.float32))
+        adata.uns["nested"] = {"weights": np.array([1, 3], dtype=np.int16), "enabled": True}
+        adata.uns["labels"] = np.array(["alpha", "beta"], dtype=object)
         raw = anndata.AnnData(
             sparse.csr_matrix([[1, 0, 0, 3], [0, 2, 0, 0]], dtype=np.int64),
             obs=obs,
             var=pd.DataFrame(index=["raw-a", "raw-b", "raw-c", "raw-d"]),
         )
+        raw.varm["raw_embedding"] = np.array([[1], [2], [3], [4]], dtype=np.int16)
         adata.raw = raw
         adata.write_h5ad(input_path, compression="gzip")
 
@@ -62,7 +105,55 @@ def main():
             assert actual.nnz == expected.nnz
             np.testing.assert_array_equal(actual.toarray(), expected.toarray())
 
-    print(f"AnnData {version('anndata')}: sparse X, independent counts, raw/X, axis labels and dtype passed")
+        rewritten = directory / "rewritten.h5ad"
+        copied = directory / "copied.h5ad"
+        with h5py.File(input_path, "r+") as h5:
+            h5.attrs["producer"] = "external-fixture"
+            h5["X"].attrs["matrix-author"] = "fixture"
+        before = hashlib.sha256(input_path.read_bytes()).digest()
+        source = anndata.read_h5ad(input_path)
+        invoke("convert", "--input", input_path, "--output", copied)
+        assert hashlib.sha256(copied.read_bytes()).digest() == before
+        invoke("convert", "--input", input_path, "--output", rewritten, "--storage", "csc")
+        reread = anndata.read_h5ad(rewritten)
+        assert sparse.isspmatrix_csc(reread.X)
+        assert_value(reread.X, source.X)
+        assert_value(reread.layers, source.layers)
+        assert_metadata(reread, source)
+        with h5py.File(rewritten) as h5:
+            assert h5.attrs["producer"] == "external-fixture"
+            assert h5["X"].attrs["matrix-author"] == "fixture"
+
+        invoke("eliminate-zeros", "--input", input_path, "--output", rewritten, "--output-layer", "nonzero")
+        reread = anndata.read_h5ad(rewritten)
+        assert_value(reread.X, source.X)
+        assert_value(reread.layers["counts"], source.layers["counts"])
+        expected_nonzero = source.X.copy()
+        expected_nonzero.eliminate_zeros()
+        assert_value(reread.layers["nonzero"], expected_nonzero)
+        assert_metadata(reread, source)
+        invoke("convert", "--input", input_path, "--layer", "raw/X", "--output", rewritten, "--storage", "csc")
+        reread = anndata.read_h5ad(rewritten)
+        assert sparse.isspmatrix_csc(reread.raw.X)
+        assert_metadata(reread, source)
+        assert_value(reread.X, source.X)
+        assert_value(reread.layers, source.layers)
+
+        with h5py.File(input_path, "r+") as h5:
+            h5["X/data"].attrs["unit"] = "custom"
+        saved = hashlib.sha256(rewritten.read_bytes()).digest()
+        failure = subprocess.run([binary, "scale", "--input", input_path, "--output", rewritten, "--factor", "2"],
+                                 text=True, capture_output=True)
+        assert failure.returncode != 0 and "custom attributes" in failure.stderr
+        assert hashlib.sha256(rewritten.read_bytes()).digest() == saved
+        with h5py.File(input_path, "r+") as h5:
+            del h5["X/data"].attrs["unit"]
+        unchanged = anndata.read_h5ad(input_path)
+        assert_metadata(unchanged, source)
+        assert_value(unchanged.X, source.X)
+        assert_value(unchanged.layers, source.layers)
+
+    print(f"AnnData {version('anndata')}: sparse slot round trips, full dataset annotations, and atomic failure passed")
 
 
 if __name__ == "__main__":

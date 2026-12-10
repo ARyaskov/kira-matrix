@@ -14,14 +14,25 @@ use kira_matrix::{
 
 type CliResult = Result<(), Box<dyn Error>>;
 #[cfg(feature = "npz")]
-trait CliValue: MarketValue + kira_matrix::npz::NpyValue {}
+trait NpzCliValue: kira_matrix::npz::NpyValue {}
 #[cfg(feature = "npz")]
-impl<T: MarketValue + kira_matrix::npz::NpyValue> CliValue for T {}
+impl<T: kira_matrix::npz::NpyValue> NpzCliValue for T {}
+#[cfg(not(feature = "npz"))]
+trait NpzCliValue {}
+#[cfg(not(feature = "npz"))]
+impl<T> NpzCliValue for T {}
 
-#[cfg(not(feature = "npz"))]
-trait CliValue: MarketValue {}
-#[cfg(not(feature = "npz"))]
-impl<T: MarketValue> CliValue for T {}
+#[cfg(feature = "hdf5")]
+trait H5adCliValue: kira_matrix::h5ad::H5adValue {}
+#[cfg(feature = "hdf5")]
+impl<T: kira_matrix::h5ad::H5adValue> H5adCliValue for T {}
+#[cfg(not(feature = "hdf5"))]
+trait H5adCliValue {}
+#[cfg(not(feature = "hdf5"))]
+impl<T> H5adCliValue for T {}
+
+trait CliValue: MarketValue + NpzCliValue + H5adCliValue {}
+impl<T: MarketValue + NpzCliValue + H5adCliValue> CliValue for T {}
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -341,9 +352,12 @@ struct Output {
     source: Input,
     #[arg(long)]
     output: PathBuf,
-    /// Traversal order in the Matrix Market output.
+    /// Physical layout, or output traversal order for Matrix Market.
     #[arg(long, value_enum)]
     storage: Option<Storage>,
+    /// Write the result to a named AnnData layer while retaining the input layers.
+    #[arg(long)]
+    output_layer: Option<String>,
     #[arg(long)]
     reject_duplicates: bool,
 }
@@ -484,8 +498,12 @@ impl Command {
     }
 
     fn reject_duplicates(&self) -> bool {
+        matches!(self, Self::Validate(_))
+            || self.output().is_some_and(|output| output.reject_duplicates)
+    }
+
+    fn output(&self) -> Option<&Output> {
         match self {
-            Self::Validate(_) => true,
             Self::Convert(output)
             | Self::Canonicalize { output, .. }
             | Self::SelectLayer(output)
@@ -513,8 +531,8 @@ impl Command {
                 ..
             })
             | Self::Crossprod(Product { output, .. })
-            | Self::Tcrossprod(Product { output, .. }) => output.reject_duplicates,
-            _ => false,
+            | Self::Tcrossprod(Product { output, .. }) => Some(output),
+            _ => None,
         }
     }
 }
@@ -599,6 +617,53 @@ fn run(cli: &Cli, stdout: &mut impl Write) -> CliResult {
         requested => requested,
     };
 
+    if let Some(output) = cli.command.output() {
+        let h5ad = output.output.extension().is_some_and(|ext| ext == "h5ad");
+        if !h5ad && output.output_layer.is_some() {
+            return Err("--output-layer requires AnnData H5AD output".into());
+        }
+        if h5ad {
+            if !cfg!(feature = "hdf5") {
+                return Err("AnnData H5AD output requires the hdf5 build feature".into());
+            }
+            if !matches!(format, InputFormat::H5ad) {
+                return Err("metadata-preserving H5AD output requires an H5AD source".into());
+            }
+            if !matches!(
+                cli.command,
+                Command::Convert(_)
+                    | Command::Canonicalize { .. }
+                    | Command::SelectLayer(_)
+                    | Command::Cast { .. }
+                    | Command::Scale { .. }
+                    | Command::Clip { .. }
+                    | Command::Run { .. }
+                    | Command::EliminateZeros(_)
+                    | Command::Binarize(_)
+                    | Command::Normalize { .. }
+                    | Command::Tfidf { .. }
+                    | Command::Log1p(_)
+                    | Command::Sqrt(_)
+                    | Command::Add(_)
+                    | Command::Subtract(_)
+                    | Command::Multiply(_)
+            ) {
+                return Err("this operation changes the axes of the dataset; export to a matrix-only format".into());
+            }
+            if matches!(output.storage, Some(Storage::Coo)) {
+                return Err("sparse H5AD supports CSR and CSC storage".into());
+            }
+            #[cfg(feature = "hdf5")]
+            if matches!(cli.command, Command::Convert(_))
+                && output.storage.is_none()
+                && !output.reject_duplicates
+                && input.layer.is_none()
+                && output.output_layer.is_none()
+            {
+                return Ok(kira_matrix::h5ad::copy_h5ad(&input.input, &output.output)?);
+            }
+        }
+    }
     if input.layer.is_some() && !matches!(format, InputFormat::H5ad | InputFormat::ScioF32) {
         return Err("layer selection requires an AnnData input".into());
     }
@@ -713,9 +778,7 @@ fn run(cli: &Cli, stdout: &mut impl Write) -> CliResult {
         }
         #[cfg(feature = "hdf5")]
         InputFormat::H5ad => {
-            use kira_matrix::h5ad::{
-                H5adLimits, MatrixSlot, axis_labels, inspect_sparse, layers, read_sparse,
-            };
+            use kira_matrix::h5ad::{H5adLimits, axis_labels, inspect_sparse, layers, read_sparse};
             let limits = H5adLimits {
                 max_entries: cli.max_entries,
                 max_segments: cli.max_segments,
@@ -726,11 +789,7 @@ fn run(cli: &Cli, stdout: &mut impl Write) -> CliResult {
                 }
                 return Ok(());
             }
-            let slot = match input.layer.as_deref() {
-                None | Some("X") => MatrixSlot::X,
-                Some("raw/X") => MatrixSlot::RawX,
-                Some(layer) => MatrixSlot::Layer(layer),
-            };
+            let slot = h5ad_slot(input.layer.as_deref());
             if matches!(cli.command, Command::Obs(_) | Command::Var(_)) {
                 let axis = if matches!(cli.command, Command::Obs(_)) {
                     Axis::Rows
@@ -1260,6 +1319,10 @@ fn save<T: CliValue, I: kira_matrix::Index>(
     max_segments: usize,
 ) -> CliResult {
     let extension = output.output.extension().and_then(|ext| ext.to_str());
+    #[cfg(feature = "hdf5")]
+    if extension == Some("h5ad") {
+        return save_h5ad(output, matrix, max_segments);
+    }
     let npz = match extension {
         Some("mtx") => false,
         Some("npz") if cfg!(feature = "npz") => true,
@@ -1292,6 +1355,65 @@ fn save<T: CliValue, I: kira_matrix::Index>(
         }
         Ok(())
     })
+}
+
+#[cfg(feature = "hdf5")]
+fn h5ad_slot(name: Option<&str>) -> kira_matrix::h5ad::MatrixSlot<'_> {
+    use kira_matrix::h5ad::MatrixSlot;
+    match name {
+        None | Some("X") => MatrixSlot::X,
+        Some("raw/X") => MatrixSlot::RawX,
+        Some(layer) => MatrixSlot::Layer(layer),
+    }
+}
+
+#[cfg(feature = "hdf5")]
+fn save_h5ad<T: CliValue, I: kira_matrix::Index>(
+    output: &Output,
+    matrix: SparseView<'_, T, I>,
+    max_segments: usize,
+) -> CliResult {
+    use kira_matrix::h5ad::{H5adLimits, MatrixSlot, write_sparse_copy};
+    let source = h5ad_slot(output.source.layer.as_deref());
+    let target = output
+        .output_layer
+        .as_deref()
+        .map_or(source, MatrixSlot::Layer);
+    let layout = output
+        .storage
+        .and_then(Storage::layout)
+        .unwrap_or(matrix.layout());
+    let limits = H5adLimits {
+        max_entries: usize::MAX,
+        max_segments,
+    };
+    if layout == matrix.layout() {
+        write_sparse_copy(
+            &output.source.input,
+            &output.output,
+            source,
+            target,
+            matrix,
+            limits,
+        )?;
+    } else {
+        let axis = if layout == Layout::Csr {
+            Direction::Rows
+        } else {
+            Direction::Columns
+        };
+        check_axis_length(matrix.shape(), axis, max_segments)?;
+        let converted = matrix.to_layout::<u64, u64>(layout)?;
+        write_sparse_copy(
+            &output.source.input,
+            &output.output,
+            source,
+            target,
+            converted.view(),
+            limits,
+        )?;
+    }
+    Ok(())
 }
 
 fn atomic_output(
