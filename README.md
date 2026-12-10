@@ -2,7 +2,7 @@
 
 Sparse numerical computing in Rust for count matrices, scientific data, and the KIRA ecosystem.
 
-The library provides typed COO, CSR and CSC storage, borrowed views, exact integer reductions, sparse algebra, transforms, and matrix-free decompositions. The CLI works directly with Matrix Market, SciPy NPZ and existing KIRA cache files. An optional feature adds lossless sparse H5AD reads and metadata-preserving writes for operations that keep the original axes.
+The library provides typed COO, CSR and CSC storage, borrowed views, exact integer reductions, sparse algebra, transforms, and matrix-free decompositions. The CLI works directly with Matrix Market, SciPy NPZ and existing KIRA cache files. Optional H5AD and Zarr features support exact sparse reads, whole-dataset conversion for supported AnnData encodings, and metadata-aware axis selection.
 
 ## Build and use
 
@@ -26,6 +26,8 @@ kira-matrix pca --input transformed.npz --rank 10 --memory-bytes 1073741824
 kira-matrix select-layer --input experiment.h5ad --layer counts --output layer.npz
 kira-matrix log1p --input experiment.h5ad --output logged.h5ad --output-layer logged
 kira-matrix sum --input experiment.zarr --layer counts --block-entries 65536
+kira-matrix convert --input experiment.h5ad --output experiment.zarr
+kira-matrix slice --input experiment.h5ad --rows 0:100 --output subset.h5ad
 ```
 
 Use `kira-matrix --help` for commands and option defaults. Matrix Market coordinates are one-based in the file. Rust coordinates, CLI selections and grouping IDs are zero-based. KIRA cache rows are features and its columns are cells. Direct AnnData input has observations on rows and variables on columns.

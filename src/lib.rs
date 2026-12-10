@@ -15,6 +15,8 @@
 
 mod algebra;
 #[cfg(any(feature = "hdf5", feature = "zarr"))]
+pub mod anndata;
+#[cfg(any(feature = "hdf5", feature = "zarr"))]
 mod backed;
 #[cfg(any(feature = "hdf5", feature = "zarr"))]
 pub use backed::{

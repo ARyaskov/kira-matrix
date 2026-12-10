@@ -667,13 +667,18 @@ fn run(cli: &Cli, stdout: &mut impl Write) -> CliResult {
             if zarr && !cfg!(feature = "zarr") {
                 return Err("AnnData Zarr output requires the zarr build feature".into());
             }
-            if (h5ad && !matches!(format, InputFormat::H5ad))
-                || (zarr && !matches!(format, InputFormat::Zarr))
-            {
-                return Err(
-                    "metadata-preserving AnnData output requires a source in the same format"
-                        .into(),
-                );
+            let source_is_anndata = matches!(format, InputFormat::H5ad | InputFormat::Zarr);
+            if !source_is_anndata {
+                return Err("annotated output requires AnnData H5AD or Zarr input".into());
+            }
+            let changes_container = h5ad != matches!(format, InputFormat::H5ad);
+            let selects_axes =
+                matches!(cli.command, Command::Slice { .. } | Command::Select { .. });
+            if changes_container || selects_axes {
+                #[cfg(any(feature = "hdf5", feature = "zarr"))]
+                return transfer_anndata(cli, input, format, output, h5ad);
+                #[cfg(not(any(feature = "hdf5", feature = "zarr")))]
+                return Err("AnnData transfer requires the corresponding build features".into());
             }
             if !matches!(
                 cli.command,
@@ -1197,6 +1202,65 @@ fn run(cli: &Cli, stdout: &mut impl Write) -> CliResult {
         }
         InputFormat::Auto => unreachable!("format inference is complete"),
     }
+}
+
+#[cfg(any(feature = "hdf5", feature = "zarr"))]
+fn transfer_anndata(
+    cli: &Cli,
+    input: &Input,
+    format: InputFormat,
+    output: &Output,
+    h5ad: bool,
+) -> CliResult {
+    use kira_matrix::anndata::{self, AnnDataFormat, AxisSelection, SelectionLimits};
+
+    if input.layer.is_some()
+        || output.output_layer.is_some()
+        || output.storage.is_some()
+        || output.reject_duplicates
+        || cli.block_entries.is_some()
+    {
+        return Err("whole-dataset AnnData transfer requires input and output without slot, storage or block options".into());
+    }
+    let source = match format {
+        InputFormat::H5ad => AnnDataFormat::H5ad,
+        InputFormat::Zarr => AnnDataFormat::Zarr,
+        _ => return Err("expected an AnnData source".into()),
+    };
+    let destination = if h5ad {
+        AnnDataFormat::H5ad
+    } else {
+        AnnDataFormat::Zarr
+    };
+    let (rows, cols) = match &cli.command {
+        Command::Convert(_) => {
+            return anndata::transcode(&input.input, source, &output.output, destination)
+                .map_err(backed_error);
+        }
+        Command::Slice { rows, cols, .. } => (
+            rows.clone()
+                .map_or(AxisSelection::All, AxisSelection::Range),
+            cols.clone()
+                .map_or(AxisSelection::All, AxisSelection::Range),
+        ),
+        Command::Select { rows, cols, .. } => {
+            (AxisSelection::Indices(rows), AxisSelection::Indices(cols))
+        }
+        _ => return Err("cross-format AnnData output supports convert, slice and select".into()),
+    };
+    anndata::select_axes(
+        &input.input,
+        source,
+        &output.output,
+        destination,
+        rows,
+        cols,
+        SelectionLimits {
+            max_entries: cli.max_entries,
+            max_segments: cli.max_segments,
+        },
+    )
+    .map_err(backed_error)
 }
 
 fn open_coordinate(path: &Path) -> Result<Box<dyn BufRead>, Box<dyn Error>> {

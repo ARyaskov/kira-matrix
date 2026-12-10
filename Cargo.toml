@@ -15,7 +15,7 @@ codegen-units = 1
 [features]
 default = ["kira", "linalg", "npz"]
 kira = ["dep:kira-scio", "dep:kira-shared-sc-cache"]
-hdf5 = ["kira", "kira-scio/h5ad", "kira-scio/tenx-h5", "dep:hdf5-metno"]
+hdf5 = ["kira", "kira-scio/h5ad", "kira-scio/tenx-h5", "dep:hdf5-metno", "dep:serde_json"]
 linalg = ["dep:nalgebra"]
 npz = ["dep:zip"]
 zarr = ["dep:zarrs", "dep:serde_json"]

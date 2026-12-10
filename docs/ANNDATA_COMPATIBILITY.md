@@ -11,10 +11,29 @@ kira-matrix normalize --input source.h5ad --layer counts --target-sum 10000 \
   --output normalized.h5ad --output-layer normalized
 ```
 
-The writer copies the full file before changing the selected sparse arrays. It preserves `obs`, `var`, `obsm`, `varm`, `obsp`, `varp`, `uns`, unrelated layers and the other raw objects with their stored encodings. It validates the unchanged mathematical shape, preserves the edited matrix group's attributes, and atomically publishes the staged file. Sparse dataset attributes on arrays that would be replaced are rejected. The supported input is a standalone file using AnnData encodings. Axis-changing operations require metadata-aware projection and currently export only to matrix formats.
+The writer copies the full file before changing the selected sparse arrays. It preserves `obs`, `var`, `obsm`, `varm`, `obsp`, `varp`, `uns`, unrelated layers and the other raw objects with their stored encodings. It validates the unchanged mathematical shape, preserves the edited matrix group's attributes, and atomically publishes the staged file. Sparse dataset attributes on arrays that would be replaced are rejected. The supported input is a standalone file using AnnData encodings.
 
 `obs` and `var` read text indices and `layers` lists layer names. A selected sparse slot can also be exported to NPZ or Matrix Market. These formats carry the numerical matrix. `AnnotatedMatrix` provides in-memory alignment for its typed Rust annotations.
 
 The AnnData compatibility fixture includes ordered categoricals, nullable integers and booleans, nested `uns`, dense and structured embeddings, sparse graphs, independent layers and raw variables. It verifies byte-for-byte copying, CSR-to-CSC rewriting, a new layer, raw rewriting, dtype and zero preservation, and unchanged destination bytes after a failed edit.
 
 For local Zarr stores, see [AnnData Zarr compatibility](ZARR_COMPATIBILITY.md). For bounded scans over either format, see [out-of-core operations](OUT_OF_CORE.md).
+
+## Whole-dataset conversion and axis selection
+
+Enable both `hdf5` and `zarr` to transfer a dataset between the two formats. Zarr input can be v2 or v3. Newly written stores use Zarr v3.
+
+```sh
+kira-matrix convert --input cells.h5ad --output cells.zarr
+kira-matrix convert --input cells.zarr --output cells.h5ad
+kira-matrix slice --input cells.h5ad --rows 0:100 --cols 10:20 --output subset.h5ad
+kira-matrix select --input cells.zarr --rows 4,1,4 --cols 2,0 --output selected.h5ad
+```
+
+Whole-dataset transfer moves `X`, `obs`, `var`, `layers`, `obsm`, `varm`, `obsp`, `varp`, `raw` and `uns` as a hierarchy of typed arrays. It preserves primitive array widths and values, stored sparse zeros and the independent sparse index and offset arrays. Strings are transcoded between the formats' UTF-8 encodings. The writer preserves shared attribute values representable as JSON and HDF5 homogeneous scalar or rectangular attributes. Chunking, compression and HDF5 attribute storage widths are properties of the destination encoding.
+
+Slice ranges are zero-based and half-open. Selection accepts ordered zero-based positions, including repeats. `X` and all layers follow both axes. `obs`, `var` and the first dimensions of `obsm` and `varm` follow their respective axes. `obsp` and `varp` apply the selection to both matrix axes. `raw/X` follows the observation axis and keeps its own variable axis, `raw/var` and `raw/varm`. Categorical dictionaries and `uns` are retained, corresponding to AnnData with `remove_unused_categories=False`. AnnData 0.14.0 omits `raw` when opening a zero-observation Zarr dataset with `read_zarr`, including stores it writes itself. The raw group remains present and can be read with `anndata.io.read_elem`.
+
+Whole-dataset operations validate before publishing staged output and require exclusive use of the destination path. Zarr output requires an absent destination. These operations materialize the supported object tree in memory. Use the backed matrix-only commands for bounded scans.
+
+Compound record arrays, arbitrary binary or custom dtypes and attributes without a portable representation produce an error identifying the affected object. Unsupported encodings on aligned annotations also produce an error during axis selection. See the [AnnData on-disk format](https://anndata.scverse.org/en/stable/fileformat-prose.html).

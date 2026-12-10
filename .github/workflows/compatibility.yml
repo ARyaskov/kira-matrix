@@ -27,3 +27,4 @@ jobs:
       - run: python scripts/check_scipy.py target/release/kira-matrix
       - run: python scripts/check_anndata.py target/release/kira-matrix
       - run: python scripts/check_zarr.py target/release/kira-matrix
+      - run: python scripts/check_anndata_transfer.py target/release/kira-matrix
