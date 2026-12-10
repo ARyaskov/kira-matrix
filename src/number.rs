@@ -14,7 +14,7 @@ mod sealed {
 }
 
 /// Independently selectable width of a sparse coordinate or offset.
-pub trait Index: sealed::Sealed + Copy + Ord + Default {
+pub trait Index: sealed::Sealed + Copy + Ord + Default + std::hash::Hash {
     fn to_u64(self) -> u64;
     fn from_u64(value: u64) -> Result<Self, Error>;
 }

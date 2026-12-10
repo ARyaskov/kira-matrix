@@ -13,11 +13,19 @@
 //! # Ok::<(), kira_matrix::Error>(())
 //! ```
 
+mod algebra;
 mod matrix;
 mod number;
+mod operations;
+mod spmm;
+mod statistics;
 
+pub use algebra::{Arithmetic, Elementwise, ProductLimits, elementwise, matvec, spgemm};
 pub use matrix::{CooMatrix, DuplicatePolicy, Layout, Shape, SparseMatrix, SparseView, ZeroPolicy};
 pub use number::{DType, Index, Value};
+pub use operations::{Axis, concatenate};
+pub use spmm::spmm;
+pub use statistics::{ExactFloat, Moments};
 
 /// Errors returned by matrix constructors and numerical operations.
 #[derive(Clone, Debug, Eq, PartialEq)]
