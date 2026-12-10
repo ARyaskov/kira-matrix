@@ -31,8 +31,17 @@ trait H5adCliValue {}
 #[cfg(not(feature = "hdf5"))]
 impl<T> H5adCliValue for T {}
 
-trait CliValue: MarketValue + NpzCliValue + H5adCliValue {}
-impl<T: MarketValue + NpzCliValue + H5adCliValue> CliValue for T {}
+#[cfg(feature = "zarr")]
+trait ZarrCliValue: kira_matrix::zarr::ZarrValue {}
+#[cfg(feature = "zarr")]
+impl<T: kira_matrix::zarr::ZarrValue> ZarrCliValue for T {}
+#[cfg(not(feature = "zarr"))]
+trait ZarrCliValue {}
+#[cfg(not(feature = "zarr"))]
+impl<T> ZarrCliValue for T {}
+
+trait CliValue: MarketValue + NpzCliValue + H5adCliValue + ZarrCliValue {}
+impl<T: MarketValue + NpzCliValue + H5adCliValue + ZarrCliValue> CliValue for T {}
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -41,6 +50,9 @@ struct Cli {
     max_entries: usize,
     #[arg(long, global = true, default_value_t = 10_000_000)]
     max_segments: usize,
+    /// Maximum records per read for backed H5AD and Zarr operations.
+    #[arg(long, global = true)]
+    block_entries: Option<std::num::NonZeroUsize>,
     #[command(subcommand)]
     command: Command,
 }
@@ -389,6 +401,7 @@ enum InputFormat {
     MatrixMarket,
     ScipyNpz,
     H5ad,
+    Zarr,
     KiraCache,
     ExprBin,
     ScioF32,
@@ -593,6 +606,9 @@ fn run(cli: &Cli, stdout: &mut impl Write) -> CliResult {
         InputFormat::Auto if input.input.extension().is_some_and(|ext| ext == "h5ad") => {
             InputFormat::H5ad
         }
+        InputFormat::Auto if input.input.extension().is_some_and(|ext| ext == "zarr") => {
+            InputFormat::Zarr
+        }
         InputFormat::Auto
             if input
                 .input
@@ -617,17 +633,42 @@ fn run(cli: &Cli, stdout: &mut impl Write) -> CliResult {
         requested => requested,
     };
 
+    if cli.block_entries.is_some()
+        && (!matches!(format, InputFormat::H5ad | InputFormat::Zarr)
+            || !matches!(
+                cli.command,
+                Command::Sum(_)
+                    | Command::Slice { .. }
+                    | Command::Stats { .. }
+                    | Command::Convert(_)
+                    | Command::Transpose(_)
+                    | Command::Matvec { .. }
+                    | Command::Normalize { .. }
+            ))
+    {
+        return Err("--block-entries requires sum, stats, slice, convert, transpose, matvec or normalize with H5AD or Zarr input".into());
+    }
     if let Some(output) = cli.command.output() {
-        let h5ad = output.output.extension().is_some_and(|ext| ext == "h5ad");
-        if !h5ad && output.output_layer.is_some() {
-            return Err("--output-layer requires AnnData H5AD output".into());
+        let extension = output.output.extension().and_then(|ext| ext.to_str());
+        let h5ad = extension == Some("h5ad");
+        let zarr = extension == Some("zarr");
+        if !h5ad && !zarr && output.output_layer.is_some() {
+            return Err("--output-layer requires AnnData H5AD or Zarr output".into());
         }
-        if h5ad {
-            if !cfg!(feature = "hdf5") {
+        if h5ad || zarr {
+            if h5ad && !cfg!(feature = "hdf5") {
                 return Err("AnnData H5AD output requires the hdf5 build feature".into());
             }
-            if !matches!(format, InputFormat::H5ad) {
-                return Err("metadata-preserving H5AD output requires an H5AD source".into());
+            if zarr && !cfg!(feature = "zarr") {
+                return Err("AnnData Zarr output requires the zarr build feature".into());
+            }
+            if (h5ad && !matches!(format, InputFormat::H5ad))
+                || (zarr && !matches!(format, InputFormat::Zarr))
+            {
+                return Err(
+                    "metadata-preserving AnnData output requires a source in the same format"
+                        .into(),
+                );
             }
             if !matches!(
                 cli.command,
@@ -651,20 +692,32 @@ fn run(cli: &Cli, stdout: &mut impl Write) -> CliResult {
                 return Err("this operation changes the axes of the dataset; export to a matrix-only format".into());
             }
             if matches!(output.storage, Some(Storage::Coo)) {
-                return Err("sparse H5AD supports CSR and CSC storage".into());
+                return Err("sparse AnnData supports CSR and CSC storage".into());
             }
-            #[cfg(feature = "hdf5")]
             if matches!(cli.command, Command::Convert(_))
                 && output.storage.is_none()
                 && !output.reject_duplicates
                 && input.layer.is_none()
                 && output.output_layer.is_none()
             {
-                return Ok(kira_matrix::h5ad::copy_h5ad(&input.input, &output.output)?);
+                #[cfg(feature = "hdf5")]
+                if h5ad {
+                    return Ok(kira_matrix::h5ad::copy_h5ad(&input.input, &output.output)?);
+                }
+                #[cfg(feature = "zarr")]
+                if zarr {
+                    return kira_matrix::zarr::copy_zarr(&input.input, &output.output)
+                        .map_err(zarr_error);
+                }
             }
         }
     }
-    if input.layer.is_some() && !matches!(format, InputFormat::H5ad | InputFormat::ScioF32) {
+    if input.layer.is_some()
+        && !matches!(
+            format,
+            InputFormat::H5ad | InputFormat::Zarr | InputFormat::ScioF32
+        )
+    {
         return Err("layer selection requires an AnnData input".into());
     }
     if matches!(cli.command, Command::SelectLayer(_)) && input.layer.is_none() {
@@ -673,9 +726,9 @@ fn run(cli: &Cli, stdout: &mut impl Write) -> CliResult {
     if matches!(
         cli.command,
         Command::Layers(_) | Command::Obs(_) | Command::Var(_)
-    ) && !matches!(format, InputFormat::H5ad)
+    ) && !matches!(format, InputFormat::H5ad | InputFormat::Zarr)
     {
-        return Err("this metadata command requires AnnData H5AD input".into());
+        return Err("this metadata command requires AnnData H5AD or Zarr input".into());
     }
     if let Command::Sum(Reduction {
         stream_order: Some(order),
@@ -789,7 +842,7 @@ fn run(cli: &Cli, stdout: &mut impl Write) -> CliResult {
                 }
                 return Ok(());
             }
-            let slot = h5ad_slot(input.layer.as_deref());
+            let slot = anndata_slot(input.layer.as_deref());
             if matches!(cli.command, Command::Obs(_) | Command::Var(_)) {
                 let axis = if matches!(cli.command, Command::Obs(_)) {
                     Axis::Rows
@@ -806,9 +859,164 @@ fn run(cli: &Cli, stdout: &mut impl Write) -> CliResult {
                 writeln!(stdout, "{}\t{}", shape.rows, shape.cols)?;
                 return Ok(());
             }
+            if let Some(block) = cli.block_entries {
+                if let Command::Matvec { vector, .. } = &cli.command {
+                    let shape = inspect_sparse(&input.input, slot, limits)?.shape;
+                    let vector = read_backed_vector(vector, shape, cli.max_segments)?;
+                    let result = kira_matrix::h5ad::matvec_backed(
+                        &input.input,
+                        slot,
+                        limits,
+                        &vector,
+                        block,
+                    )
+                    .map_err(backed_error)?;
+                    for value in result {
+                        writeln!(stdout, "{value}")?;
+                    }
+                    return Ok(());
+                }
+                if let Command::Normalize { output, target_sum } = &cli.command {
+                    return normalize_backed(output, |writer, layout| {
+                        kira_matrix::h5ad::normalize_backed(
+                            &input.input,
+                            slot,
+                            limits,
+                            writer,
+                            *target_sum,
+                            block,
+                            layout,
+                        )
+                    });
+                }
+                return execute_backed(
+                    cli,
+                    block,
+                    stdout,
+                    |axis, entries| {
+                        kira_matrix::h5ad::sum_backed(&input.input, slot, limits, axis, entries)
+                    },
+                    |options| kira_matrix::h5ad::slice_backed(&input.input, slot, limits, options),
+                    |axis, ddof, entries| {
+                        kira_matrix::h5ad::moments_backed(
+                            &input.input,
+                            slot,
+                            limits,
+                            axis,
+                            ddof,
+                            entries,
+                        )
+                    },
+                    |writer, options| {
+                        kira_matrix::h5ad::write_market_backed(
+                            &input.input,
+                            slot,
+                            limits,
+                            writer,
+                            options,
+                        )
+                    },
+                );
+            }
             let matrix = read_sparse(&input.input, slot, limits)?;
             execute_typed(cli, matrix, "observations-by-variables", stdout)
         }
+        #[cfg(feature = "zarr")]
+        InputFormat::Zarr => {
+            use kira_matrix::zarr::{ZarrLimits, axis_labels, layers, read_sparse, sparse_shape};
+            let limits = ZarrLimits {
+                max_entries: cli.max_entries,
+                max_segments: cli.max_segments,
+            };
+            if matches!(cli.command, Command::Layers(_)) {
+                for name in layers(&input.input).map_err(zarr_error)? {
+                    writeln!(stdout, "{name}")?;
+                }
+                return Ok(());
+            }
+            let slot = anndata_slot(input.layer.as_deref());
+            if matches!(cli.command, Command::Obs(_) | Command::Var(_)) {
+                let axis = if matches!(cli.command, Command::Obs(_)) {
+                    Axis::Rows
+                } else {
+                    Axis::Columns
+                };
+                for label in
+                    axis_labels(&input.input, slot, axis, cli.max_segments).map_err(zarr_error)?
+                {
+                    writeln!(stdout, "{label:?}")?;
+                }
+                return Ok(());
+            }
+            if matches!(cli.command, Command::Shape(_)) {
+                let shape = sparse_shape(&input.input, slot, limits).map_err(zarr_error)?;
+                writeln!(stdout, "{}\t{}", shape.rows, shape.cols)?;
+                return Ok(());
+            }
+            if let Some(block) = cli.block_entries {
+                if let Command::Matvec { vector, .. } = &cli.command {
+                    let shape = sparse_shape(&input.input, slot, limits).map_err(zarr_error)?;
+                    let vector = read_backed_vector(vector, shape, cli.max_segments)?;
+                    let result = kira_matrix::zarr::matvec_backed(
+                        &input.input,
+                        slot,
+                        limits,
+                        &vector,
+                        block,
+                    )
+                    .map_err(backed_error)?;
+                    for value in result {
+                        writeln!(stdout, "{value}")?;
+                    }
+                    return Ok(());
+                }
+                if let Command::Normalize { output, target_sum } = &cli.command {
+                    return normalize_backed(output, |writer, layout| {
+                        kira_matrix::zarr::normalize_backed(
+                            &input.input,
+                            slot,
+                            limits,
+                            writer,
+                            *target_sum,
+                            block,
+                            layout,
+                        )
+                    });
+                }
+                return execute_backed(
+                    cli,
+                    block,
+                    stdout,
+                    |axis, entries| {
+                        kira_matrix::zarr::sum_backed(&input.input, slot, limits, axis, entries)
+                    },
+                    |options| kira_matrix::zarr::slice_backed(&input.input, slot, limits, options),
+                    |axis, ddof, entries| {
+                        kira_matrix::zarr::moments_backed(
+                            &input.input,
+                            slot,
+                            limits,
+                            axis,
+                            ddof,
+                            entries,
+                        )
+                    },
+                    |writer, options| {
+                        kira_matrix::zarr::write_market_backed(
+                            &input.input,
+                            slot,
+                            limits,
+                            writer,
+                            options,
+                        )
+                    },
+                );
+            }
+            let matrix = read_sparse(&input.input, slot, limits).map_err(zarr_error)?;
+            execute_typed(cli, matrix, "observations-by-variables", stdout)
+        }
+        #[cfg(not(feature = "zarr"))]
+        InputFormat::Zarr => Err("AnnData Zarr input requires the zarr build feature".into()),
         #[cfg(not(feature = "hdf5"))]
         InputFormat::H5ad => Err("AnnData H5AD input requires the hdf5 build feature".into()),
         #[cfg(not(feature = "npz"))]
@@ -873,25 +1081,139 @@ fn open_coordinate(path: &Path) -> Result<Box<dyn BufRead>, Box<dyn Error>> {
     Ok(Box::new(BufReader::new(File::open(path)?)))
 }
 
-#[cfg(any(feature = "npz", feature = "hdf5"))]
+#[cfg(any(feature = "npz", feature = "hdf5", feature = "zarr"))]
+macro_rules! with_matrix {
+    ($value:expr, $matrix:ident => $call:expr) => {
+        match $value {
+            kira_matrix::TypedSparseMatrix::Bool($matrix) => $call,
+            kira_matrix::TypedSparseMatrix::U8($matrix) => $call,
+            kira_matrix::TypedSparseMatrix::U16($matrix) => $call,
+            kira_matrix::TypedSparseMatrix::U32($matrix) => $call,
+            kira_matrix::TypedSparseMatrix::U64($matrix) => $call,
+            kira_matrix::TypedSparseMatrix::I32($matrix) => $call,
+            kira_matrix::TypedSparseMatrix::I64($matrix) => $call,
+            kira_matrix::TypedSparseMatrix::F32($matrix) => $call,
+            kira_matrix::TypedSparseMatrix::F64($matrix) => $call,
+        }
+    };
+}
+
+#[cfg(any(feature = "npz", feature = "hdf5", feature = "zarr"))]
 fn execute_typed(
     cli: &Cli,
     matrix: kira_matrix::TypedSparseMatrix,
     orientation: &str,
     stdout: &mut impl Write,
 ) -> CliResult {
-    use kira_matrix::TypedSparseMatrix;
-    match matrix {
-        TypedSparseMatrix::Bool(matrix) => execute(cli, matrix.view(), orientation, stdout),
-        TypedSparseMatrix::U8(matrix) => execute(cli, matrix.view(), orientation, stdout),
-        TypedSparseMatrix::U16(matrix) => execute(cli, matrix.view(), orientation, stdout),
-        TypedSparseMatrix::U32(matrix) => execute(cli, matrix.view(), orientation, stdout),
-        TypedSparseMatrix::U64(matrix) => execute(cli, matrix.view(), orientation, stdout),
-        TypedSparseMatrix::I32(matrix) => execute(cli, matrix.view(), orientation, stdout),
-        TypedSparseMatrix::I64(matrix) => execute(cli, matrix.view(), orientation, stdout),
-        TypedSparseMatrix::F32(matrix) => execute(cli, matrix.view(), orientation, stdout),
-        TypedSparseMatrix::F64(matrix) => execute(cli, matrix.view(), orientation, stdout),
+    with_matrix!(matrix, matrix => execute(cli, matrix.view(), orientation, stdout))
+}
+
+#[cfg(any(feature = "hdf5", feature = "zarr"))]
+fn read_backed_vector(
+    path: &Path,
+    shape: kira_matrix::Shape,
+    max_segments: usize,
+) -> Result<Vec<kira_matrix::Numeric>, Box<dyn Error>> {
+    struct VectorValue(kira_matrix::Numeric);
+    impl std::str::FromStr for VectorValue {
+        type Err = std::num::ParseFloatError;
+        fn from_str(text: &str) -> Result<Self, Self::Err> {
+            if let Ok(value) = text.parse::<i128>() {
+                Ok(Self(kira_matrix::Numeric::Integer(value)))
+            } else {
+                Ok(Self(kira_matrix::Numeric::Float(text.parse()?)))
+            }
+        }
     }
+    check_axis_length(shape, Direction::Rows, max_segments)?;
+    check_axis_length(shape, Direction::Columns, max_segments)?;
+    Ok(read_lines::<VectorValue>(path, shape.cols)?
+        .into_iter()
+        .map(|value| value.0)
+        .collect())
+}
+
+#[cfg(any(feature = "hdf5", feature = "zarr"))]
+fn backed_error(error: kira_matrix::BackedError) -> Box<dyn Error> {
+    error
+}
+
+#[cfg(any(feature = "hdf5", feature = "zarr"))]
+fn normalize_backed(
+    output: &Output,
+    write: impl FnOnce(&mut dyn Write, Option<Layout>) -> Result<(), kira_matrix::BackedError>,
+) -> CliResult {
+    if output.output.extension().is_none_or(|ext| ext != "mtx") {
+        return Err("backed normalization requires .mtx output".into());
+    }
+    atomic_output(&output.output, |writer| {
+        write(writer, output.storage.and_then(Storage::layout)).map_err(backed_error)
+    })
+}
+
+#[cfg(any(feature = "hdf5", feature = "zarr"))]
+fn execute_backed(
+    cli: &Cli,
+    block: std::num::NonZeroUsize,
+    stdout: &mut impl Write,
+    sum: impl FnOnce(
+        Option<Axis>,
+        std::num::NonZeroUsize,
+    ) -> Result<kira_matrix::BackedSums, kira_matrix::BackedError>,
+    slice: impl FnOnce(
+        kira_matrix::SliceOptions,
+    ) -> Result<kira_matrix::TypedSparseMatrix, kira_matrix::BackedError>,
+    stats: impl FnOnce(
+        Axis,
+        u64,
+        std::num::NonZeroUsize,
+    ) -> Result<Vec<kira_matrix::Moments>, kira_matrix::BackedError>,
+    export: impl FnOnce(
+        &mut dyn Write,
+        kira_matrix::MarketExport,
+    ) -> Result<(), kira_matrix::BackedError>,
+) -> CliResult {
+    match &cli.command {
+        Command::Sum(reduction) => {
+            match sum(reduction.axis.map(Axis::from), block).map_err(backed_error)? {
+                kira_matrix::BackedSums::Total(total) => writeln!(stdout, "{total}")?,
+                kira_matrix::BackedSums::Axis(values) => {
+                    for value in values {
+                        writeln!(stdout, "{value}")?;
+                    }
+                }
+            }
+        }
+        Command::Slice { output, rows, cols } => {
+            let matrix = slice(kira_matrix::SliceOptions {
+                rows: rows.clone(),
+                cols: cols.clone(),
+                block_entries: block,
+                max_output_entries: cli.max_entries,
+            })
+            .map_err(backed_error)?;
+            with_matrix!(matrix, matrix => save(output, matrix.view(), cli.max_segments))?;
+        }
+        Command::Stats { axis, ddof, .. } => write_stats(
+            stdout,
+            stats((*axis).into(), *ddof, block).map_err(backed_error)?,
+        )?,
+        Command::Convert(output) | Command::Transpose(output) => {
+            if output.output.extension().is_none_or(|ext| ext != "mtx") {
+                return Err("backed conversion and transpose currently require .mtx output".into());
+            }
+            let options = kira_matrix::MarketExport {
+                block_entries: block,
+                transpose: matches!(cli.command, Command::Transpose(_)),
+                layout: output.storage.and_then(Storage::layout),
+            };
+            atomic_output(&output.output, |writer| {
+                export(writer, options).map_err(backed_error)
+            })?;
+        }
+        _ => return Err("unsupported backed execution command".into()),
+    }
+    Ok(())
 }
 
 fn execute<T, I>(
@@ -1014,31 +1336,9 @@ where
         Command::CountNonzero(_) => writeln!(stdout, "{}", matrix.count_nonzero())?,
         Command::Stats { axis, ddof, .. } => {
             check_axis_length(shape, *axis, cli.max_segments)?;
-            writeln!(
-                stdout,
-                "index\tcount\tstored\tnonzero\tmean\tvariance\tmin\tmax"
-            )?;
-            for (index, item) in matrix
-                .moments((*axis).into(), *ddof)?
-                .into_iter()
-                .enumerate()
-            {
-                let nullable = |value: Option<f64>| {
-                    value.map_or_else(|| "NA".to_owned(), |value| value.to_string())
-                };
-                writeln!(
-                    stdout,
-                    "{index}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-                    item.count,
-                    item.stored,
-                    item.nonzero,
-                    nullable(item.mean),
-                    nullable(item.variance),
-                    nullable(item.min),
-                    nullable(item.max)
-                )?;
-            }
+            write_stats(stdout, matrix.moments((*axis).into(), *ddof)?)?;
         }
+
         Command::Mean(query)
         | Command::Variance(query)
         | Command::Std(query)
@@ -1234,6 +1534,29 @@ where
     Ok(())
 }
 
+fn write_stats(output: &mut impl Write, items: Vec<kira_matrix::Moments>) -> io::Result<()> {
+    writeln!(
+        output,
+        "index\tcount\tstored\tnonzero\tmean\tvariance\tmin\tmax"
+    )?;
+    for (index, item) in items.into_iter().enumerate() {
+        let nullable =
+            |value: Option<f64>| value.map_or_else(|| "NA".to_owned(), |value| value.to_string());
+        writeln!(
+            output,
+            "{index}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            item.count,
+            item.stored,
+            item.nonzero,
+            nullable(item.mean),
+            nullable(item.variance),
+            nullable(item.min),
+            nullable(item.max)
+        )?;
+    }
+    Ok(())
+}
+
 fn write_optional_value(output: &mut impl Write, value: Option<f64>) -> io::Result<()> {
     match value {
         Some(observed) => writeln!(output, "{observed}"),
@@ -1323,6 +1646,10 @@ fn save<T: CliValue, I: kira_matrix::Index>(
     if extension == Some("h5ad") {
         return save_h5ad(output, matrix, max_segments);
     }
+    #[cfg(feature = "zarr")]
+    if extension == Some("zarr") {
+        return save_zarr(output, matrix, max_segments);
+    }
     let npz = match extension {
         Some("mtx") => false,
         Some("npz") if cfg!(feature = "npz") => true,
@@ -1357,9 +1684,9 @@ fn save<T: CliValue, I: kira_matrix::Index>(
     })
 }
 
-#[cfg(feature = "hdf5")]
-fn h5ad_slot(name: Option<&str>) -> kira_matrix::h5ad::MatrixSlot<'_> {
-    use kira_matrix::h5ad::MatrixSlot;
+#[cfg(any(feature = "hdf5", feature = "zarr"))]
+fn anndata_slot(name: Option<&str>) -> kira_matrix::MatrixSlot<'_> {
+    use kira_matrix::MatrixSlot;
     match name {
         None | Some("X") => MatrixSlot::X,
         Some("raw/X") => MatrixSlot::RawX,
@@ -1374,7 +1701,7 @@ fn save_h5ad<T: CliValue, I: kira_matrix::Index>(
     max_segments: usize,
 ) -> CliResult {
     use kira_matrix::h5ad::{H5adLimits, MatrixSlot, write_sparse_copy};
-    let source = h5ad_slot(output.source.layer.as_deref());
+    let source = anndata_slot(output.source.layer.as_deref());
     let target = output
         .output_layer
         .as_deref()
@@ -1414,6 +1741,65 @@ fn save_h5ad<T: CliValue, I: kira_matrix::Index>(
         )?;
     }
     Ok(())
+}
+
+#[cfg(feature = "zarr")]
+fn save_zarr<T: CliValue, I: kira_matrix::Index>(
+    output: &Output,
+    matrix: SparseView<'_, T, I>,
+    max_segments: usize,
+) -> CliResult {
+    use kira_matrix::{
+        MatrixSlot,
+        zarr::{ZarrLimits, write_sparse_copy},
+    };
+    let source = anndata_slot(output.source.layer.as_deref());
+    let target = output
+        .output_layer
+        .as_deref()
+        .map_or(source, MatrixSlot::Layer);
+    let layout = output
+        .storage
+        .and_then(Storage::layout)
+        .unwrap_or(matrix.layout());
+    let limits = ZarrLimits {
+        max_entries: usize::MAX,
+        max_segments,
+    };
+    if layout == matrix.layout() {
+        write_sparse_copy(
+            &output.source.input,
+            &output.output,
+            source,
+            target,
+            matrix,
+            limits,
+        )
+        .map_err(zarr_error)?;
+    } else {
+        let axis = if layout == Layout::Csr {
+            Direction::Rows
+        } else {
+            Direction::Columns
+        };
+        check_axis_length(matrix.shape(), axis, max_segments)?;
+        let converted = matrix.to_layout::<u64, u64>(layout)?;
+        write_sparse_copy(
+            &output.source.input,
+            &output.output,
+            source,
+            target,
+            converted.view(),
+            limits,
+        )
+        .map_err(zarr_error)?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "zarr")]
+fn zarr_error(error: kira_matrix::zarr::ZarrError) -> Box<dyn Error> {
+    error
 }
 
 fn atomic_output(

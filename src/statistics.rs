@@ -51,7 +51,7 @@ pub struct Moments {
 }
 
 #[derive(Clone, Copy, Default)]
-struct Running {
+pub(crate) struct Running {
     stored: u64,
     nonzero: u64,
     mean: f64,
@@ -61,7 +61,7 @@ struct Running {
 }
 
 impl Running {
-    fn observe(&mut self, value: f64) {
+    pub(crate) fn observe(&mut self, value: f64) {
         self.stored += 1;
         self.nonzero += u64::from(value != 0.0);
         if self.stored == 1 {
@@ -77,7 +77,7 @@ impl Running {
         }
     }
 
-    fn finish(self, count: u64, ddof: u64) -> Result<Moments, Error> {
+    pub(crate) fn finish(self, count: u64, ddof: u64) -> Result<Moments, Error> {
         let mut result = Moments {
             count,
             stored: self.stored,

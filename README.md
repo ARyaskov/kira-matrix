@@ -10,7 +10,7 @@ The toolchain is pinned to Rust 1.100.1 and uses Edition 2024. Run on 64-bit x86
 
 ```sh
 cargo install --path . --locked
-cargo install --path . --locked --features hdf5
+cargo install --path . --locked --features hdf5,zarr
 ```
 
 ```sh
@@ -25,6 +25,7 @@ kira-matrix run --input counts.npz --operations scale:0.01,log1p --output transf
 kira-matrix pca --input transformed.npz --rank 10 --memory-bytes 1073741824
 kira-matrix select-layer --input experiment.h5ad --layer counts --output layer.npz
 kira-matrix log1p --input experiment.h5ad --output logged.h5ad --output-layer logged
+kira-matrix sum --input experiment.zarr --layer counts --block-entries 65536
 ```
 
 Use `kira-matrix --help` for commands and option defaults. Matrix Market coordinates are one-based in the file. Rust coordinates, CLI selections and grouping IDs are zero-based. KIRA cache rows are features and its columns are cells. Direct AnnData input has observations on rows and variables on columns.

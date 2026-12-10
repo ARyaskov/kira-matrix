@@ -41,6 +41,74 @@ def assert_metadata(actual, expected):
     assert_value(actual.raw.varm, expected.raw.varm)
 
 
+def assert_backed(invoke, source, expected, directory):
+    layer = expected.layers["counts"]
+    total = invoke("sum", "--input", source, "--layer", "counts", "--block-entries", "1")
+    assert int(total) == sum(map(int, layer.data))
+    columns = invoke("sum", "--input", source, "--layer", "counts", "--axis", "columns", "--block-entries", "1")
+    assert list(map(int, columns.splitlines())) == list(map(int, layer.toarray().sum(axis=0)))
+    stats = invoke("stats", "--input", source, "--axis", "columns", "--ddof", "1", "--block-entries", "1")
+    rows = [line.split("\t") for line in stats.splitlines()[1:]]
+    np.testing.assert_allclose([float(row[4]) for row in rows], expected.X.toarray().mean(axis=0))
+    np.testing.assert_allclose([float(row[5]) for row in rows], expected.X.toarray().var(axis=0, ddof=1))
+    output = directory / "backed-slice.npz"
+    invoke("slice", "--input", source, "--layer", "raw/X", "--rows", "0:1", "--cols", "2:4",
+           "--block-entries", "1", "--output", output)
+    assert_value(sparse.load_npz(output), expected.raw.X[:1, 2:4])
+    transpose = directory / "backed-transpose.mtx"
+    invoke("transpose", "--input", source, "--layer", "raw/X", "--block-entries", "1",
+           "--output", transpose)
+    from scipy.io import mmread
+    assert_value(mmread(transpose, spmatrix=True).tocsc(), expected.raw.X.T)
+
+    vector = directory / "vector.txt"
+    vector.write_text("1\n-2\n3\n4\n", encoding="ascii")
+    observed = invoke("matvec", "--input", source, "--layer", "raw/X", "--block-entries", "1", "--vector", vector)
+    assert list(map(int, observed.splitlines())) == [13, -4]
+    normalized = directory / "backed-normalized.mtx"
+    invoke("normalize", "--input", source, "--layer", "raw/X", "--block-entries", "1",
+           "--target-sum", "12", "--output", normalized)
+    result = mmread(normalized, spmatrix=True).tocsr()
+    assert result.nnz == expected.raw.X.nnz
+    np.testing.assert_array_equal(result.toarray(), [[3.0, 0.0, 0.0, 9.0], [0.0, 12.0, 0.0, 0.0]])
+
+
+def fixture():
+    primary = sparse.csr_matrix(
+        (np.array([0.0, 1.5], dtype=np.float32), ([0, 1], [1, 2])),
+        shape=(2, 3),
+    )
+    counts = sparse.csc_matrix(
+        (np.array([2**53 + 1, 2**63 + 5], dtype=np.uint64), ([0, 1], [0, 2])),
+        shape=(2, 3),
+    )
+    obs = pd.DataFrame({
+        "sample": pd.Categorical(["one", "two"], categories=["two", "one"], ordered=True),
+        "batch": pd.array([7, None], dtype="Int64"),
+        "keep": pd.array([True, None], dtype="boolean"),
+    }, index=pd.Index(["cell-A", "cell-B"], name="barcode"))
+    var = pd.DataFrame({
+        "kind": pd.Categorical(["gene", "peak", "gene"]),
+        "weight": np.array([1.5, np.nan, 2.5], dtype=np.float32),
+    }, index=pd.Index(["feature-a", "feature-b", "feature-c"], name="feature"))
+    adata = anndata.AnnData(primary, obs=obs, var=var)
+    adata.layers["counts"] = counts
+    adata.obsm["embedding"] = np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float32)
+    adata.varm["loadings"] = pd.DataFrame({"pc1": [0.5, -0.5, 2.0]}, index=var.index)
+    adata.obsp["graph"] = sparse.csr_matrix([[0, 1], [1, 0]], dtype=np.int32)
+    adata.varp["graph"] = sparse.csc_matrix(np.eye(3, dtype=np.float32))
+    adata.uns["nested"] = {"weights": np.array([1, 3], dtype=np.int16), "enabled": True}
+    adata.uns["labels"] = np.array(["alpha", "beta"], dtype=object)
+    raw = anndata.AnnData(
+        sparse.csr_matrix([[1, 0, 0, 3], [0, 2, 0, 0]], dtype=np.int64),
+        obs=obs,
+        var=pd.DataFrame(index=["raw-a", "raw-b", "raw-c", "raw-d"]),
+    )
+    raw.varm["raw_embedding"] = np.array([[1], [2], [3], [4]], dtype=np.int16)
+    adata.raw = raw
+    return adata
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
@@ -54,38 +122,10 @@ def main():
         directory = Path(directory)
         input_path = directory / "fixture.h5ad"
         output_path = directory / "selected.npz"
-        primary = sparse.csr_matrix(
-            (np.array([0.0, 1.5], dtype=np.float32), ([0, 1], [1, 2])),
-            shape=(2, 3),
-        )
-        counts = sparse.csc_matrix(
-            (np.array([2**53 + 1, 2**63 + 5], dtype=np.uint64), ([0, 1], [0, 2])),
-            shape=(2, 3),
-        )
-        obs = pd.DataFrame({
-            "sample": pd.Categorical(["one", "two"], categories=["two", "one"], ordered=True),
-            "batch": pd.array([7, None], dtype="Int64"),
-            "keep": pd.array([True, None], dtype="boolean"),
-        }, index=pd.Index(["cell-A", "cell-B"], name="barcode"))
-        var = pd.DataFrame({
-            "kind": pd.Categorical(["gene", "peak", "gene"]),
-            "weight": np.array([1.5, np.nan, 2.5], dtype=np.float32),
-        }, index=pd.Index(["feature-a", "feature-b", "feature-c"], name="feature"))
-        adata = anndata.AnnData(primary, obs=obs, var=var)
-        adata.layers["counts"] = counts
-        adata.obsm["embedding"] = np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float32)
-        adata.varm["loadings"] = pd.DataFrame({"pc1": [0.5, -0.5, 2.0]}, index=var.index)
-        adata.obsp["graph"] = sparse.csr_matrix([[0, 1], [1, 0]], dtype=np.int32)
-        adata.varp["graph"] = sparse.csc_matrix(np.eye(3, dtype=np.float32))
-        adata.uns["nested"] = {"weights": np.array([1, 3], dtype=np.int16), "enabled": True}
-        adata.uns["labels"] = np.array(["alpha", "beta"], dtype=object)
-        raw = anndata.AnnData(
-            sparse.csr_matrix([[1, 0, 0, 3], [0, 2, 0, 0]], dtype=np.int64),
-            obs=obs,
-            var=pd.DataFrame(index=["raw-a", "raw-b", "raw-c", "raw-d"]),
-        )
-        raw.varm["raw_embedding"] = np.array([[1], [2], [3], [4]], dtype=np.int16)
-        adata.raw = raw
+        adata = fixture()
+        primary = adata.X
+        counts = adata.layers["counts"]
+        raw = adata.raw
         adata.write_h5ad(input_path, compression="gzip")
 
         assert invoke("layers", "--input", input_path).stdout == "counts\n"
@@ -106,6 +146,7 @@ def main():
             np.testing.assert_array_equal(actual.toarray(), expected.toarray())
 
         rewritten = directory / "rewritten.h5ad"
+        assert_backed(lambda *args: invoke(*args).stdout, input_path, adata, directory)
         copied = directory / "copied.h5ad"
         with h5py.File(input_path, "r+") as h5:
             h5.attrs["producer"] = "external-fixture"
@@ -139,6 +180,17 @@ def main():
         assert_value(reread.X, source.X)
         assert_value(reread.layers, source.layers)
 
+        invalid_path = directory / "invalid.h5ad"
+        invalid_output = directory / "invalid.mtx"
+        invoke("convert", "--input", input_path, "--output", invalid_path)
+        with h5py.File(invalid_path, "r+") as h5:
+            h5["raw/X/indices"][-1] = 99
+        invalid_output.write_bytes(b"existing output")
+        bad_write = subprocess.run([binary, "transpose", "--input", invalid_path, "--layer", "raw/X",
+                                    "--output", invalid_output, "--block-entries", "1"],
+                                   capture_output=True, text=True)
+        assert bad_write.returncode != 0
+        assert invalid_output.read_bytes() == b"existing output"
         with h5py.File(input_path, "r+") as h5:
             h5["X/data"].attrs["unit"] = "custom"
         saved = hashlib.sha256(rewritten.read_bytes()).digest()

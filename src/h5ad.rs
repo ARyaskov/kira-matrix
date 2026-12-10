@@ -7,7 +7,7 @@ mod write;
 
 pub use write::{H5adValue, copy_h5ad, write_sparse_copy};
 
-use std::{fmt, io, path::Path};
+use std::{fmt, io, num::NonZeroUsize, ops::Range, path::Path};
 
 use hdf5_metno::{
     Dataset, File, Group,
@@ -15,7 +15,11 @@ use hdf5_metno::{
     types::{FloatSize, IntSize, TypeDescriptor, VarLenAscii, VarLenUnicode},
 };
 
-use crate::{Error, Layout, Shape, SparseMatrix, TypedSparseMatrix};
+use crate::{
+    Axis, BackedError, BackedSums, DType, Error, Layout, Shape, SliceOptions, SparseMatrix,
+    TypedSparseMatrix,
+    backed::{Backing, dispatch_dtype},
+};
 
 #[derive(Debug)]
 pub enum H5adError {
@@ -56,29 +60,7 @@ impl From<Error> for H5adError {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum MatrixSlot<'a> {
-    X,
-    RawX,
-    Layer(&'a str),
-}
-
-impl<'a> MatrixSlot<'a> {
-    fn path(self) -> Result<String, H5adError> {
-        Ok(match self {
-            Self::X => "X".to_owned(),
-            Self::RawX => "raw/X".to_owned(),
-            Self::Layer(name)
-                if !name.is_empty()
-                    && !name.contains(['/', '\\', '\0'])
-                    && !matches!(name, "." | "..") =>
-            {
-                format!("layers/{name}")
-            }
-            Self::Layer(_) => return Err(H5adError::Unsupported("invalid layer name")),
-        })
-    }
-}
+pub use crate::MatrixSlot;
 
 #[derive(Clone, Copy, Debug)]
 pub struct H5adLimits {
@@ -152,17 +134,183 @@ pub fn read_sparse(
             )?))
         };
     }
-    match sparse.data.dtype()?.to_descriptor()? {
-        TypeDescriptor::Boolean => read!(bool, Bool),
-        TypeDescriptor::Unsigned(IntSize::U1) => read!(u8, U8),
-        TypeDescriptor::Unsigned(IntSize::U2) => read!(u16, U16),
-        TypeDescriptor::Unsigned(IntSize::U4) => read!(u32, U32),
-        TypeDescriptor::Unsigned(IntSize::U8) => read!(u64, U64),
-        TypeDescriptor::Integer(IntSize::U4) => read!(i32, I32),
-        TypeDescriptor::Integer(IntSize::U8) => read!(i64, I64),
-        TypeDescriptor::Float(FloatSize::U4) => read!(f32, F32),
-        TypeDescriptor::Float(FloatSize::U8) => read!(f64, F64),
-        _ => Err(H5adError::Unsupported("unsupported sparse value dtype")),
+    dispatch_dtype!(dtype(&sparse.data)?, read)
+}
+
+fn dtype(dataset: &Dataset) -> Result<DType, H5adError> {
+    Ok(match dataset.dtype()?.to_descriptor()? {
+        TypeDescriptor::Boolean => DType::Bool,
+        TypeDescriptor::Unsigned(IntSize::U1) => DType::U8,
+        TypeDescriptor::Unsigned(IntSize::U2) => DType::U16,
+        TypeDescriptor::Unsigned(IntSize::U4) => DType::U32,
+        TypeDescriptor::Unsigned(IntSize::U8) => DType::U64,
+        TypeDescriptor::Integer(IntSize::U4) => DType::I32,
+        TypeDescriptor::Integer(IntSize::U8) => DType::I64,
+        TypeDescriptor::Float(FloatSize::U4) => DType::F32,
+        TypeDescriptor::Float(FloatSize::U8) => DType::F64,
+        _ => return Err(H5adError::Unsupported("unsupported sparse value dtype")),
+    })
+}
+
+/// Computes sparse sums without loading the entire H5AD slot.
+pub fn sum_backed(
+    path: &Path,
+    slot: MatrixSlot<'_>,
+    limits: H5adLimits,
+    axis: Option<Axis>,
+    block: NonZeroUsize,
+) -> Result<BackedSums, BackedError> {
+    let sparse = open_sparse(path, slot, limits)?;
+    macro_rules! sum {
+        ($type:ty, $kind:ident) => {
+            sparse
+                .backing::<$type>()
+                .sum(axis, block, limits.max_segments)
+        };
+    }
+    dispatch_dtype!(dtype(&sparse.data)?, sum)
+}
+
+/// Computes per-axis moments in bounded scans without materializing the matrix.
+pub fn moments_backed(
+    path: &Path,
+    slot: MatrixSlot<'_>,
+    limits: H5adLimits,
+    axis: Axis,
+    ddof: u64,
+    block: NonZeroUsize,
+) -> Result<Vec<crate::Moments>, BackedError> {
+    let sparse = open_sparse(path, slot, limits)?;
+    macro_rules! moments {
+        ($type:ty, $kind:ident) => {
+            sparse
+                .backing::<$type>()
+                .moments(axis, ddof, block, limits.max_segments)
+        };
+    }
+    dispatch_dtype!(dtype(&sparse.data)?, moments)
+}
+
+/// Applies a backed sparse slot to a dense vector.
+pub fn matvec_backed(
+    path: &Path,
+    slot: MatrixSlot<'_>,
+    limits: H5adLimits,
+    vector: &[crate::Numeric],
+    block: NonZeroUsize,
+) -> Result<Vec<crate::market::StreamSum>, BackedError> {
+    let sparse = open_sparse(path, slot, limits)?;
+    macro_rules! matvec {
+        ($type:ty, $kind:ident) => {
+            sparse
+                .backing::<$type>()
+                .matvec(vector, block, limits.max_segments)
+        };
+    }
+    dispatch_dtype!(dtype(&sparse.data)?, matvec)
+}
+
+/// Streams a row-normalized matrix using two bounded scans.
+pub fn normalize_backed(
+    path: &Path,
+    slot: MatrixSlot<'_>,
+    limits: H5adLimits,
+    writer: impl std::io::Write,
+    target: f64,
+    block: NonZeroUsize,
+    layout: Option<Layout>,
+) -> Result<(), BackedError> {
+    let sparse = open_sparse(path, slot, limits)?;
+    macro_rules! normalize {
+        ($type:ty, $kind:ident) => {
+            sparse.backing::<$type>().normalize_rows(
+                writer,
+                target,
+                block,
+                limits.max_segments,
+                layout,
+            )
+        };
+    }
+    dispatch_dtype!(dtype(&sparse.data)?, normalize)
+}
+
+/// Streams a sparse slot or its transpose to Matrix Market.
+pub fn write_market_backed(
+    path: &Path,
+    slot: MatrixSlot<'_>,
+    limits: H5adLimits,
+    writer: impl std::io::Write,
+    options: crate::MarketExport,
+) -> Result<(), BackedError> {
+    let sparse = open_sparse(path, slot, limits)?;
+    macro_rules! write {
+        ($type:ty, $kind:ident) => {
+            sparse.backing::<$type>().write_market(writer, options)
+        };
+    }
+    dispatch_dtype!(dtype(&sparse.data)?, write)
+}
+
+/// Reads only compressed segments intersecting a contiguous mathematical slice.
+pub fn slice_backed(
+    path: &Path,
+    slot: MatrixSlot<'_>,
+    limits: H5adLimits,
+    options: SliceOptions,
+) -> Result<TypedSparseMatrix, BackedError> {
+    let sparse = open_sparse(path, slot, limits)?;
+    let rows = options.rows.unwrap_or(0..sparse.info.shape.rows);
+    let cols = options.cols.unwrap_or(0..sparse.info.shape.cols);
+    macro_rules! slice {
+        ($type:ty, $kind:ident) => {
+            sparse
+                .backing::<$type>()
+                .slice(
+                    rows,
+                    cols,
+                    options.block_entries,
+                    options.max_output_entries,
+                )
+                .map(TypedSparseMatrix::$kind)
+        };
+    }
+    dispatch_dtype!(dtype(&sparse.data)?, slice)
+}
+
+impl SparseGroup {
+    fn backing<T: H5adValue>(&self) -> Backing<'_, T> {
+        Backing {
+            shape: self.info.shape,
+            layout: self.info.layout,
+            stored: self.info.stored,
+            offsets: Box::new(|range| Ok(index_range(&self.offsets, range)?)),
+            indices: Box::new(|range| Ok(index_range(&self.indices, range)?)),
+            values: Box::new(|range| Ok(read_vector(&self.data, range)?)),
+        }
+    }
+}
+
+fn read_vector<T: hdf5_metno::H5Type>(
+    dataset: &Dataset,
+    range: Range<usize>,
+) -> Result<Vec<T>, H5adError> {
+    Ok(dataset
+        .read_slice_1d::<T, _>(range)?
+        .into_raw_vec_and_offset()
+        .0)
+}
+
+fn index_range(dataset: &Dataset, range: Range<usize>) -> Result<Vec<u64>, H5adError> {
+    match dtype(dataset)? {
+        DType::I32 | DType::I64 => read_vector::<i64>(dataset, range)?
+            .into_iter()
+            .map(nonnegative)
+            .collect(),
+        DType::U32 | DType::U64 => read_vector(dataset, range),
+        _ => Err(H5adError::Unsupported(
+            "sparse offsets and indexes require 32-bit or 64-bit integers",
+        )),
     }
 }
 

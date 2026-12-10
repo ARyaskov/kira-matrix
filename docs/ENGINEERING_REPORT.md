@@ -14,7 +14,7 @@ The native release suite passed 28 integration tests and a Rustdoc example. Two 
 
 ## Interoperability
 
-SciPy 1.18.1 with NumPy 2.5.5 passed 36 format round trips and separate duplicate and f32 checks. AnnData 0.14.0 with h5py 3.16.0 passed gzip-compressed X, counts layer, raw/X and label checks. Matrix Market, supported SciPy sparse NPZ archives, published KIRA count cache v1 and dense expression cache v1 are supported at the levels described in [compatibility](COMPATIBILITY.md). AnnData sparse slot ingestion preserves primitive values and independent layer patterns. Whole-dataset H5AD writes, Zarr, R Matrix object transport, BPCells comparisons and complete biological metadata round trips remain open. No external KIRA repositories were changed.
+SciPy 1.18.1 with NumPy 2.5.5 passed 36 format round trips and separate duplicate and f32 checks. AnnData 0.14.0 with h5py 3.16.0 passed gzip-compressed X, counts layer, raw/X and label checks. Matrix Market, supported SciPy sparse NPZ archives, published KIRA count cache v1 and dense expression cache v1 are supported at the levels described in [compatibility](COMPATIBILITY.md). AnnData sparse slot ingestion preserves primitive values and independent layer patterns. The follow-up adds metadata-preserving H5AD and Zarr writes for operations that retain the axes. Cross-format whole-dataset transcoding, metadata-aware axis changes, R Matrix object transport and BPCells comparisons remain open. No external KIRA repositories were changed.
 
 ## Performance and memory
 
@@ -22,7 +22,7 @@ The [benchmark record](BENCHMARKS.md) documents measured reference results, data
 
 ## Security and release
 
-CI covers pinned Rust builds, format, Clippy, tests, Rustdoc, compatibility, security and package inspection. Cargo-audit 0.23.0 and cargo-deny reported no advisory failures for the final lockfile. Cargo-deny also passed all-feature bans, license and source policy with warnings about dependency versions and unused license allowances. The HDF5 license allowance is pinned to the inspected native source package version. The initial faer projection dependency was replaced by nalgebra 0.35.0 after RustSec reported an unmaintained transitive macro. Publishing is gated by audit and validation. Actionlint 1.7.12 passed for all configured workflows. The Linux x86_64 GNU archive passed an exact-count smoke test and SHA-256 verification. Its CycloneDX SBOM passed the 1.7.2 schema and dependency graph checks for 79 locked components. The local work does not create tags or publish artifacts. See [security policy](../SECURITY.md) and [release configuration](RELEASING.md). The hosted target matrix, sanitizer and Miri runs, R/BPCells tests and full production distribution are not demonstrated here.
+CI covers pinned Rust builds, format, Clippy, tests, Rustdoc, compatibility, security and package inspection. The initial baseline passed Cargo-audit 0.23.0 and cargo-deny. The later Zarr dependency graph adds two version-scoped advisory exceptions with an enforced expiry and source-level review in the security policy. Cargo-deny also passed all-feature bans, license and source policy with warnings about dependency versions and unused license allowances. The HDF5 license allowance is pinned to the inspected native source package version. The initial faer projection dependency was replaced by nalgebra 0.35.0 after RustSec reported an unmaintained transitive macro. Publishing is gated by audit and validation. Actionlint 1.7.12 passed for all configured workflows. The Linux x86_64 GNU archive passed an exact-count smoke test and SHA-256 verification. Its CycloneDX SBOM passed the 1.7.2 schema and dependency graph checks for 79 locked components. The local work does not create tags or publish artifacts. See [security policy](../SECURITY.md) and [release configuration](RELEASING.md). The hosted target matrix, sanitizer and Miri runs, R/BPCells tests and full production distribution are not demonstrated here.
 
 ## Local commit sequence
 
@@ -31,3 +31,9 @@ CI covers pinned Rust builds, format, Clippy, tests, Rustdoc, compatibility, sec
 - `3d02440` adds the first Matrix Market CLI and KIRA cache adapters.
 - `b5c34cb` adds sparse interchange, exact casts, external sorting, annotation, decompositions and numerical coverage.
 - The final documentation and workflow commit records the release procedures, measurements and remaining scope.
+
+## AnnData follow-up
+
+`ab65938` adds byte-for-byte H5AD copies and atomic sparse updates using the source dataset as the metadata owner. The AnnData fixture verifies the full dataset components alongside independent sparse slot values. The Zarr follow-up uses the same axis-preserving contract for local v2 and v3 stores, retaining independent layer and raw patterns. AnnData 0.14.0 and Python Zarr 3.4.2 provide the external reference.
+
+Backed H5AD and Zarr support sums, statistics, contiguous slicing, matrix-vector multiplication, Matrix Market export and transposition, and row normalization. Neither format needs to materialize every stored value for these paths. The targeted native test bounds all range reads and distinguishes duplicate indexes crossing two read blocks. Spillable concatenation, out-of-core grouping and metadata-aware axis edits remain open. See [Zarr compatibility](ZARR_COMPATIBILITY.md) and [backed operations](OUT_OF_CORE.md).

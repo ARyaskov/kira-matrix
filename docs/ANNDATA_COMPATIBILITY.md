@@ -16,3 +16,5 @@ The writer copies the full file before changing the selected sparse arrays. It p
 `obs` and `var` read text indices and `layers` lists layer names. A selected sparse slot can also be exported to NPZ or Matrix Market. These formats carry the numerical matrix. `AnnotatedMatrix` provides in-memory alignment for its typed Rust annotations.
 
 The AnnData compatibility fixture includes ordered categoricals, nullable integers and booleans, nested `uns`, dense and structured embeddings, sparse graphs, independent layers and raw variables. It verifies byte-for-byte copying, CSR-to-CSC rewriting, a new layer, raw rewriting, dtype and zero preservation, and unchanged destination bytes after a failed edit.
+
+For local Zarr stores, see [AnnData Zarr compatibility](ZARR_COMPATIBILITY.md). For bounded scans over either format, see [out-of-core operations](OUT_OF_CORE.md).

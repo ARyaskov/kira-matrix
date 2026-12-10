@@ -14,6 +14,10 @@
 //! ```
 
 mod algebra;
+#[cfg(any(feature = "hdf5", feature = "zarr"))]
+mod backed;
+#[cfg(any(feature = "hdf5", feature = "zarr"))]
+pub use backed::{BackedError, BackedSums, MarketExport, SliceOptions};
 mod blocks;
 mod cast;
 mod dataset;
@@ -37,8 +41,12 @@ mod operations;
 mod operator;
 mod pipeline;
 pub use pipeline::{Transform, TransformPlan};
+mod slot;
+pub use slot::MatrixSlot;
 mod spmm;
 mod statistics;
+#[cfg(feature = "zarr")]
+pub mod zarr;
 
 pub use algebra::{Arithmetic, Elementwise, ProductLimits, elementwise, matvec, spgemm};
 pub use matrix::{
