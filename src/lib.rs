@@ -14,6 +14,9 @@
 //! ```
 
 mod algebra;
+#[cfg(feature = "kira")]
+pub mod integration;
+pub mod market;
 mod matrix;
 mod number;
 mod operations;

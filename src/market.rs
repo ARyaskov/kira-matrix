@@ -1,0 +1,381 @@
+//! Matrix Market coordinate exchange with exact 64-bit integer ingestion.
+
+use std::io::{self, BufRead, Read, Write};
+
+use crate::{
+    CooMatrix, DuplicatePolicy, Error, Index, Layout, Shape, SparseMatrix, SparseView, Value,
+    ZeroPolicy, capacity,
+};
+
+/// A Matrix Market matrix with its integer, real or pattern type preserved.
+#[derive(Debug)]
+pub enum MarketMatrix {
+    Integer(SparseMatrix<i64, u64>),
+    Unsigned(SparseMatrix<u64, u64>),
+    Real(SparseMatrix<f64, u64>),
+    Pattern(SparseMatrix<bool, u64>),
+}
+
+#[derive(Debug)]
+pub enum MarketError {
+    Io(io::Error),
+    Format { line: u64, message: &'static str },
+    Matrix(Error),
+}
+
+impl std::fmt::Display for MarketError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(error) => write!(f, "{error}"),
+            Self::Format { line, message } => write!(f, "Matrix Market line {line}: {message}"),
+            Self::Matrix(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for MarketError {}
+
+impl From<io::Error> for MarketError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+impl From<Error> for MarketError {
+    fn from(error: Error) -> Self {
+        Self::Matrix(error)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct MarketOptions {
+    pub layout: Layout,
+    pub duplicates: DuplicatePolicy,
+    pub zeros: ZeroPolicy,
+    pub max_entries: usize,
+    pub max_major_dimension: usize,
+}
+
+impl Default for MarketOptions {
+    fn default() -> Self {
+        Self {
+            layout: Layout::Csr,
+            duplicates: DuplicatePolicy::Sum,
+            zeros: ZeroPolicy::Keep,
+            max_entries: 10_000_000,
+            max_major_dimension: 10_000_000,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Symmetry {
+    General,
+    Symmetric,
+    Skew,
+}
+
+#[derive(Clone, Copy)]
+struct Coordinates {
+    shape: Shape,
+    count: usize,
+    symmetry: Symmetry,
+    limit: usize,
+}
+
+struct Lines<R> {
+    input: R,
+    line: u64,
+    text: String,
+}
+
+impl<R: BufRead> Lines<R> {
+    fn next(&mut self) -> Result<bool, MarketError> {
+        const MAX_LINE: u64 = 1 << 20;
+        self.text.clear();
+        let consumed = self
+            .input
+            .by_ref()
+            .take(MAX_LINE + 1)
+            .read_line(&mut self.text)? as u64;
+        if consumed == 0 {
+            return Ok(false);
+        }
+        self.line += 1;
+        if consumed > MAX_LINE {
+            return Err(self.error("line exceeds the 1 MiB limit"));
+        }
+        Ok(true)
+    }
+
+    fn next_record(&mut self) -> Result<bool, MarketError> {
+        while self.next()? {
+            let text = self.text.trim();
+            if !text.is_empty() && !text.starts_with('%') {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn error(&self, message: &'static str) -> MarketError {
+        MarketError::Format {
+            line: self.line,
+            message,
+        }
+    }
+}
+
+/// Reads a coordinate file. Symmetric lower triangles are expanded before
+/// canonicalization, subject to the same entry budget as general input.
+pub fn read_matrix_market(
+    reader: impl BufRead,
+    options: MarketOptions,
+) -> Result<MarketMatrix, MarketError> {
+    let mut lines = Lines {
+        input: reader,
+        line: 0,
+        text: String::new(),
+    };
+    if !lines.next()? {
+        return Err(lines.error("expected a Matrix Market banner"));
+    }
+    let header = lines.text.to_ascii_lowercase();
+    let mut words = header.split_ascii_whitespace();
+    if words.next() != Some("%%matrixmarket")
+        || words.next() != Some("matrix")
+        || words.next() != Some("coordinate")
+    {
+        return Err(lines.error("expected a Matrix Market coordinate matrix"));
+    }
+    let field = words.next().ok_or_else(|| lines.error("missing field"))?;
+    let symmetry = match words.next() {
+        Some("general") => Symmetry::General,
+        Some("symmetric") => Symmetry::Symmetric,
+        Some("skew-symmetric") if field != "pattern" => Symmetry::Skew,
+        _ => return Err(lines.error("unsupported symmetry for this coordinate field")),
+    };
+    if words.next().is_some() {
+        return Err(lines.error("unexpected banner field"));
+    }
+    if !lines.next_record()? {
+        return Err(lines.error("missing dimensions"));
+    }
+    let mut dims = lines.text.split_ascii_whitespace();
+    let rows = parse(&lines, dims.next(), "invalid row count")?;
+    let cols = parse(&lines, dims.next(), "invalid column count")?;
+    let count: usize = parse(&lines, dims.next(), "invalid record count")?;
+    if dims.next().is_some() {
+        return Err(lines.error("unexpected dimension field"));
+    }
+    if symmetry != Symmetry::General && rows != cols {
+        return Err(lines.error("symmetric matrix must be square"));
+    }
+    if count > options.max_entries {
+        return Err(Error::LimitExceeded("Matrix Market stored entries").into());
+    }
+    let shape = Shape::new(rows, cols);
+    if options.layout.major_len(shape)? > options.max_major_dimension {
+        return Err(Error::LimitExceeded("Matrix Market compressed segments").into());
+    }
+
+    let coordinates = Coordinates {
+        shape,
+        count,
+        symmetry,
+        limit: options.max_entries,
+    };
+    match field {
+        "integer" => {
+            let entries = read_entries(
+                &mut lines,
+                coordinates,
+                |lines, token| parse::<i128, _>(lines, token, "invalid integer"),
+                |value| value.checked_neg(),
+                |v| v == 0,
+            )?;
+            if entries.iter().any(|&(_, _, value)| value < 0) {
+                build(shape, entries, |v| i64::try_from(v).ok(), options).map(MarketMatrix::Integer)
+            } else {
+                build(shape, entries, |v| u64::try_from(v).ok(), options)
+                    .map(MarketMatrix::Unsigned)
+            }
+        }
+        "real" => {
+            let entries = read_entries(
+                &mut lines,
+                coordinates,
+                |lines, token| parse::<f64, _>(lines, token, "invalid real value"),
+                |v| Some(-v),
+                |v| v == 0.0,
+            )?;
+            build(shape, entries, Some, options).map(MarketMatrix::Real)
+        }
+        "pattern" => {
+            let entries = read_entries(
+                &mut lines,
+                coordinates,
+                |lines, token| {
+                    if token.is_some() {
+                        Err(lines.error("pattern record requires exactly two coordinates"))
+                    } else {
+                        Ok(true)
+                    }
+                },
+                |_| None,
+                |v| !v,
+            )?;
+            build(shape, entries, Some, options).map(MarketMatrix::Pattern)
+        }
+        _ => Err(lines.error("supported coordinate fields are integer, real, and pattern")),
+    }
+}
+
+fn parse<T: std::str::FromStr, R: BufRead>(
+    lines: &Lines<R>,
+    token: Option<&str>,
+    reason: &'static str,
+) -> Result<T, MarketError> {
+    token
+        .and_then(|token| token.parse().ok())
+        .ok_or_else(|| lines.error(reason))
+}
+
+fn read_entries<T: Copy, R: BufRead>(
+    lines: &mut Lines<R>,
+    coordinates: Coordinates,
+    mut value: impl FnMut(&Lines<R>, Option<&str>) -> Result<T, MarketError>,
+    negate: impl Fn(T) -> Option<T>,
+    zero: impl Fn(T) -> bool,
+) -> Result<Vec<(u64, u64, T)>, MarketError> {
+    let Coordinates {
+        shape,
+        count,
+        symmetry,
+        limit,
+    } = coordinates;
+    // Allocate on demand so a truncated file with a large declared record
+    // count does not force allocation before any coordinates can be read.
+    let mut entries = Vec::new();
+    for _ in 0..count {
+        if !lines.next_record()? {
+            return Err(lines.error("fewer records than declared"));
+        }
+        let mut words = lines.text.split_ascii_whitespace();
+        let row: u64 = parse(lines, words.next(), "invalid row coordinate")?;
+        let col: u64 = parse(lines, words.next(), "invalid column coordinate")?;
+        if row == 0 || row > shape.rows || col == 0 || col > shape.cols {
+            return Err(lines.error("coordinate outside the one-based shape"));
+        }
+        if symmetry != Symmetry::General && col > row {
+            return Err(lines.error("symmetric input must use the lower triangle"));
+        }
+        let value = value(lines, words.next())?;
+        if words.next().is_some() {
+            return Err(lines.error("unexpected coordinate field"));
+        }
+        let reflected = symmetry != Symmetry::General && row != col;
+        if symmetry == Symmetry::Skew && row == col && !zero(value) {
+            return Err(lines.error("skew-symmetric diagonal must be zero"));
+        }
+        let additional = 1 + usize::from(reflected);
+        if additional > limit - entries.len() {
+            return Err(Error::LimitExceeded("expanded Matrix Market entries").into());
+        }
+        entries
+            .try_reserve(additional)
+            .map_err(|_| Error::Allocation)?;
+        entries.push((row - 1, col - 1, value));
+        if reflected {
+            let mirrored = if symmetry == Symmetry::Skew {
+                negate(value).ok_or(Error::Overflow("skew-symmetric reflection"))?
+            } else {
+                value
+            };
+            entries.push((col - 1, row - 1, mirrored));
+        }
+    }
+    if lines.next_record()? {
+        return Err(lines.error("more records than declared"));
+    }
+    Ok(entries)
+}
+
+fn build<T: Value, U>(
+    shape: Shape,
+    raw: Vec<(u64, u64, U)>,
+    mut cast: impl FnMut(U) -> Option<T>,
+    options: MarketOptions,
+) -> Result<SparseMatrix<T, u64>, MarketError> {
+    let mut entries = capacity(raw.len())?;
+    for (row, col, value) in raw {
+        let value = cast(value).ok_or(Error::InvalidValue(
+            "integer values require a common i64 or u64 representation",
+        ))?;
+        entries.push((row, col, value));
+    }
+    Ok(CooMatrix::new(shape, entries)?.compress(
+        options.layout,
+        options.duplicates,
+        options.zeros,
+    )?)
+}
+
+/// Value types supported by the Matrix Market writer.
+pub trait MarketValue: Value + std::fmt::Display {
+    const FIELD: &'static str;
+    fn write_token(self, mut writer: impl Write) -> io::Result<()> {
+        writeln!(writer, "{self}")
+    }
+}
+
+macro_rules! fields {
+    ($field:literal; $($ty:ty),+) => {$(
+        impl MarketValue for $ty { const FIELD: &'static str = $field; }
+    )+};
+}
+fields!("integer"; u8, u16, u32, u64, i32, i64);
+fields!("real"; f64);
+impl MarketValue for f32 {
+    const FIELD: &'static str = "real";
+    fn write_token(self, mut writer: impl Write) -> io::Result<()> {
+        writeln!(writer, "{}", f64::from(self))
+    }
+}
+fields!("pattern"; bool);
+
+/// Writes a general coordinate stream in physical traversal order. Pattern
+/// output rejects stored false values because the format cannot encode them.
+pub fn write_matrix_market<T: MarketValue, I: Index, P: Index>(
+    mut writer: impl Write,
+    matrix: SparseView<'_, T, I, P>,
+) -> Result<(), MarketError> {
+    let pattern = T::FIELD == "pattern";
+    if pattern && matrix.nnz() != matrix.count_nonzero() {
+        return Err(Error::InvalidValue(
+            "pattern output cannot represent an explicitly stored false value",
+        )
+        .into());
+    }
+    writeln!(
+        writer,
+        "%%MatrixMarket matrix coordinate {} general",
+        T::FIELD
+    )?;
+    writeln!(
+        writer,
+        "{} {} {}",
+        matrix.shape().rows,
+        matrix.shape().cols,
+        matrix.nnz()
+    )?;
+    for (row, col, value) in matrix.entries() {
+        if pattern {
+            writeln!(writer, "{} {}", row + 1, col + 1)?;
+        } else {
+            write!(writer, "{} {} ", row + 1, col + 1)?;
+            value.write_token(&mut writer)?;
+        }
+    }
+    Ok(())
+}
