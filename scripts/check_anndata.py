@@ -72,6 +72,35 @@ def assert_backed(invoke, source, expected, directory):
     assert result.nnz == expected.raw.X.nnz
     np.testing.assert_array_equal(result.toarray(), [[3.0, 0.0, 0.0, 9.0], [0.0, 12.0, 0.0, 0.0]])
 
+    rows, columns = [1, 0, 1], [2, 0, 0]
+    invoke("select", "--input", source, "--layer", "counts", "--block-entries", "1",
+           "--rows", "1,0,1", "--cols", "2,0,0", "--output", output)
+    assert_value(sparse.load_npz(output), layer[rows, :][:, columns])
+    invoke("select", "--input", source, "--layer", "raw/X", "--block-entries", "1",
+           "--rows", "1,0,1", "--cols", "2,0,0", "--output", output)
+    assert_value(sparse.load_npz(output), expected.raw.X[rows, :][:, columns])
+
+    groups = directory / "groups.txt"
+    groups.write_text("1\n1\n", encoding="ascii")
+    invoke("aggregate", "--input", source, "--layer", "counts", "--block-entries", "1",
+           "--groups", groups, "--group-count", "3", "--output", output)
+    combined = np.zeros((3, layer.shape[1]), dtype=np.uint64)
+    combined[1] = layer.toarray().sum(axis=0, dtype=np.uint64)
+    assert_value(sparse.load_npz(output), sparse.csr_matrix(combined))
+
+    panel = np.arange(8, dtype=np.float64).reshape(4, 2) - 2
+    np.savetxt(vector, panel.ravel(), fmt="%d")
+    observed = invoke("spmm", "--input", source, "--layer", "raw/X", "--block-entries", "1",
+                      "--right", vector, "--right-columns", "2")
+    np.testing.assert_array_equal(np.fromstring(observed, sep=" ").reshape(2, 2), expected.raw.X @ panel)
+
+    joined = directory / "joined.mtx"
+    invoke("vstack", "--input", source, "--right", source, "--block-entries", "1",
+           "--storage", "csr", "--output", joined)
+    assert_value(mmread(joined, spmatrix=True).tocsr(), sparse.vstack([expected.X, expected.X]).astype(np.float64))
+    invoke("hstack", "--input", source, "--right", source, "--block-entries", "1", "--output", joined)
+    assert_value(mmread(joined, spmatrix=True).tocsr(), sparse.hstack([expected.X, expected.X]).astype(np.float64))
+
 
 def fixture():
     primary = sparse.csr_matrix(
@@ -205,7 +234,7 @@ def main():
         assert_value(unchanged.X, source.X)
         assert_value(unchanged.layers, source.layers)
 
-    print(f"AnnData {version('anndata')}: sparse slot round trips, full dataset annotations, and atomic failure passed")
+    print(f"AnnData {version('anndata')}: sparse slot round trips, full dataset annotations, backed operations, and atomic failure passed")
 
 
 if __name__ == "__main__":

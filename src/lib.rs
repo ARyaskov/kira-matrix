@@ -17,7 +17,9 @@ mod algebra;
 #[cfg(any(feature = "hdf5", feature = "zarr"))]
 mod backed;
 #[cfg(any(feature = "hdf5", feature = "zarr"))]
-pub use backed::{BackedError, BackedSums, MarketExport, SliceOptions};
+pub use backed::{
+    BackedError, BackedSums, ConcatenateOptions, MarketExport, SelectionOptions, SliceOptions,
+};
 mod blocks;
 mod cast;
 mod dataset;

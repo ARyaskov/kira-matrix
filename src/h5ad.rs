@@ -16,9 +16,9 @@ use hdf5_metno::{
 };
 
 use crate::{
-    Axis, BackedError, BackedSums, DType, Error, Layout, Shape, SliceOptions, SparseMatrix,
-    TypedSparseMatrix,
-    backed::{Backing, dispatch_dtype},
+    Axis, BackedError, BackedSums, DType, Error, Layout, SelectionOptions, Shape, SliceOptions,
+    SparseMatrix, TypedSparseMatrix,
+    backed::{Backing, dispatch_dtype, dispatch_sum_dtype},
 };
 
 #[derive(Debug)]
@@ -276,6 +276,94 @@ pub fn slice_backed(
         };
     }
     dispatch_dtype!(dtype(&sparse.data)?, slice)
+}
+
+/// Selects mathematical coordinates while scanning only the selected compressed ranges.
+pub fn select_backed(
+    path: &Path,
+    slot: MatrixSlot<'_>,
+    limits: H5adLimits,
+    options: SelectionOptions<'_>,
+) -> Result<TypedSparseMatrix, BackedError> {
+    let sparse = open_sparse(path, slot, limits)?;
+    macro_rules! select {
+        ($type:ty, $kind:ident) => {
+            sparse
+                .backing::<$type>()
+                .select(options)
+                .map(TypedSparseMatrix::$kind)
+        };
+    }
+    dispatch_dtype!(dtype(&sparse.data)?, select)
+}
+
+/// Groups source rows by ID, retaining a capped sparse accumulator.
+pub fn group_rows_backed(
+    path: &Path,
+    slot: MatrixSlot<'_>,
+    limits: H5adLimits,
+    groups: &[u64],
+    group_count: u64,
+    block: NonZeroUsize,
+) -> Result<TypedSparseMatrix, BackedError> {
+    if groups.len() > limits.max_segments || group_count > limits.max_segments as u64 {
+        return Err(Error::LimitExceeded("backed grouping axis length").into());
+    }
+    let sparse = open_sparse(path, slot, limits)?;
+    macro_rules! group {
+        ($type:ty, $kind:ident) => {
+            sparse
+                .backing::<$type>()
+                .group_rows(groups, group_count, block, limits.max_entries)
+                .map(TypedSparseMatrix::$kind)
+        };
+    }
+    dispatch_sum_dtype!(dtype(&sparse.data)?, group)
+}
+
+/// Applies a backed sparse slot to a dense row-major panel.
+pub fn spmm_backed(
+    path: &Path,
+    slot: MatrixSlot<'_>,
+    limits: H5adLimits,
+    right: &[f64],
+    columns: usize,
+    block: NonZeroUsize,
+) -> Result<Vec<f64>, BackedError> {
+    let sparse = open_sparse(path, slot, limits)?;
+    macro_rules! multiply {
+        ($type:ty, $kind:ident) => {
+            sparse
+                .backing::<$type>()
+                .spmm(right, columns, block, limits.max_entries)
+        };
+    }
+    dispatch_dtype!(dtype(&sparse.data)?, multiply)
+}
+
+/// Streams two same-dtype sparse slots into a joined Matrix Market matrix.
+pub fn concatenate_backed(
+    left: (&Path, MatrixSlot<'_>),
+    right: (&Path, MatrixSlot<'_>),
+    limits: H5adLimits,
+    writer: impl std::io::Write,
+    options: crate::ConcatenateOptions,
+) -> Result<(), BackedError> {
+    let left = open_sparse(left.0, left.1, limits)?;
+    let right = open_sparse(right.0, right.1, limits)?;
+    let kind = dtype(&left.data)?;
+    if kind != dtype(&right.data)? {
+        return Err(
+            Error::InvalidStructure("backed concatenation requires matching dtypes").into(),
+        );
+    }
+    macro_rules! concatenate {
+        ($type:ty, $kind:ident) => {
+            left.backing::<$type>()
+                .concatenate(&right.backing::<$type>(), writer, options)
+        };
+    }
+    dispatch_dtype!(kind, concatenate)
 }
 
 impl SparseGroup {

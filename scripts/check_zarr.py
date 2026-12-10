@@ -70,7 +70,7 @@ def main():
             )
             assert conflict.returncode != 0 and "destination already exists" in conflict.stderr
 
-    print(f"AnnData {version('anndata')}, Zarr {version('zarr')}: v2/v3 typed sparse slots and metadata-preserving writes passed")
+    print(f"AnnData {version('anndata')}, Zarr {version('zarr')}: v2/v3 typed sparse slots, backed operations and metadata-preserving writes passed")
 
 
 if __name__ == "__main__":

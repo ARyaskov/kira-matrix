@@ -18,7 +18,7 @@ SciPy 1.18.1 with NumPy 2.5.5 passed 36 format round trips and separate duplicat
 
 ## Performance and memory
 
-The [benchmark record](BENCHMARKS.md) documents measured reference results, data, CPU and limitations. The in-memory kernels are currently single-threaded. Streamed Matrix Market sums, external coordinate canonicalization and existing KIRA mappings cover limited out-of-core paths. Disk-backed concatenation, multithreaded scaling measurements, custom compressed formats and end-to-end time and RSS benchmarks on real biological workloads remain open.
+The [benchmark record](BENCHMARKS.md) documents measured reference results, data, CPU and limitations. The in-memory kernels are currently single-threaded. Streamed Matrix Market sums, external coordinate canonicalization and existing KIRA mappings cover limited out-of-core paths. Multithreaded scaling measurements, custom compressed formats and end-to-end time and RSS benchmarks on real biological workloads remain open.
 
 ## Security and release
 
@@ -36,4 +36,6 @@ CI covers pinned Rust builds, format, Clippy, tests, Rustdoc, compatibility, sec
 
 `ab65938` adds byte-for-byte H5AD copies and atomic sparse updates using the source dataset as the metadata owner. The AnnData fixture verifies the full dataset components alongside independent sparse slot values. The Zarr follow-up uses the same axis-preserving contract for local v2 and v3 stores, retaining independent layer and raw patterns. AnnData 0.14.0 and Python Zarr 3.4.2 provide the external reference.
 
-Backed H5AD and Zarr support sums, statistics, contiguous slicing, matrix-vector multiplication, Matrix Market export and transposition, and row normalization. Neither format needs to materialize every stored value for these paths. The targeted native test bounds all range reads and distinguishes duplicate indexes crossing two read blocks. Spillable concatenation, out-of-core grouping and metadata-aware axis edits remain open. See [Zarr compatibility](ZARR_COMPATIBILITY.md) and [backed operations](OUT_OF_CORE.md).
+Backed H5AD and Zarr support sums, statistics, contiguous slicing, arbitrary selection and reindexing, grouping, sparse-dense products, Matrix Market export, transposition and concatenation, and row normalization. The native range-reader test bounds all requests and checks duplicate indexes that straddle blocks. The final debug suites passed 32 tests with all features and 23 with no default features. The AnnData fixture compares backed operations against NumPy and SciPy for H5AD and both Zarr versions.
+
+A Linux x86-64 debug run summed a synthetic H5AD file of 192,008,208 bytes with 16,000,000 stored uint64 values equal to 2^53 + 1 in one CSR row. With 65,536 entries per read, the exact result matched a Python integer oracle under a 96 MiB virtual memory limit. Peak RSS was 24,880 KiB. This measurement covers one HDF5 streaming reduction. Spillable annotation-aware concatenation and reindexing, spillable group accumulators and out-of-core decompositions remain open. See [Zarr compatibility](ZARR_COMPATIBILITY.md) and [backed operations](OUT_OF_CORE.md).

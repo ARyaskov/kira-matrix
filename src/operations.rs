@@ -109,15 +109,7 @@ impl<T: Value, I: Index, P: Index> SparseView<'_, T, I, P> {
             Layout::Csr => (rows, cols),
             Layout::Csc => (cols, rows),
         };
-        let mut lookup: HashMap<u64, Vec<u64>> = HashMap::new();
-        lookup
-            .try_reserve(minor.len())
-            .map_err(|_| Error::Allocation)?;
-        for (target, &source) in minor.iter().enumerate() {
-            let positions = lookup.entry(source).or_default();
-            positions.try_reserve(1).map_err(|_| Error::Allocation)?;
-            positions.push(target as u64);
-        }
+        let lookup = selection_positions(minor)?;
 
         let mut entries = Vec::new();
         for (target_major, &source_major) in major.iter().enumerate() {
@@ -216,6 +208,19 @@ impl<T: Value, I: Index, P: Index> SparseView<'_, T, I, P> {
             ZeroPolicy::Drop,
         )
     }
+}
+
+pub(crate) fn selection_positions(indices: &[u64]) -> Result<HashMap<u64, Vec<u64>>, Error> {
+    let mut positions = HashMap::new();
+    positions
+        .try_reserve(indices.len())
+        .map_err(|_| Error::Allocation)?;
+    for (target, &source) in indices.iter().enumerate() {
+        let targets: &mut Vec<u64> = positions.entry(source).or_default();
+        targets.try_reserve(1).map_err(|_| Error::Allocation)?;
+        targets.push(target as u64);
+    }
+    Ok(positions)
 }
 
 /// Concatenates matrices by mathematical row or column, retaining stored zeros.

@@ -58,8 +58,8 @@ pub(crate) fn add_scaled(dst: &mut [f64], src: &[f64], scale: f64) {
     debug_assert_eq!(dst.len(), src.len());
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     {
-        // SAFETY: spmm checks the target feature before reaching this private
-        // helper and passes equal-length, nonoverlapping matrix rows.
+        // SAFETY: callers check the target feature before reaching this helper
+        // and pass equal-length, nonoverlapping matrix rows.
         let processed = unsafe { vector_prefix(dst, src, scale) };
         for (dest, &value) in dst[processed..].iter_mut().zip(&src[processed..]) {
             *dest += value * scale;

@@ -313,7 +313,7 @@ impl Decompose {
 struct Binary {
     #[command(flatten)]
     output: Output,
-    /// Right matrix in Matrix Market coordinate format.
+    /// Right Matrix Market input, or an AnnData source of the same format for backed concatenation.
     #[arg(long)]
     right: PathBuf,
 }
@@ -639,6 +639,11 @@ fn run(cli: &Cli, stdout: &mut impl Write) -> CliResult {
                 cli.command,
                 Command::Sum(_)
                     | Command::Slice { .. }
+                    | Command::Select { .. }
+                    | Command::Aggregate { .. }
+                    | Command::Vstack(_)
+                    | Command::Hstack(_)
+                    | Command::Spmm { .. }
                     | Command::Stats { .. }
                     | Command::Convert(_)
                     | Command::Transpose(_)
@@ -646,7 +651,7 @@ fn run(cli: &Cli, stdout: &mut impl Write) -> CliResult {
                     | Command::Normalize { .. }
             ))
     {
-        return Err("--block-entries requires sum, stats, slice, convert, transpose, matvec or normalize with H5AD or Zarr input".into());
+        return Err("--block-entries requires sum, stats, slice, select, aggregate, vstack, hstack, convert, transpose, matvec, spmm or normalize with H5AD or Zarr input".into());
     }
     if let Some(output) = cli.command.output() {
         let extension = output.output.extension().and_then(|ext| ext.to_str());
@@ -860,6 +865,66 @@ fn run(cli: &Cli, stdout: &mut impl Write) -> CliResult {
                 return Ok(());
             }
             if let Some(block) = cli.block_entries {
+                if let Command::Vstack(binary) | Command::Hstack(binary) = &cli.command {
+                    return concatenate_backed(cli, binary, block, |writer, options| {
+                        kira_matrix::h5ad::concatenate_backed(
+                            (&input.input, slot),
+                            (&binary.right, kira_matrix::MatrixSlot::X),
+                            limits,
+                            writer,
+                            options,
+                        )
+                    });
+                }
+                if let Command::Select { output, rows, cols } = &cli.command {
+                    let options = selection_options(cli, rows, cols, block)?;
+                    let result =
+                        kira_matrix::h5ad::select_backed(&input.input, slot, limits, options)
+                            .map_err(backed_error)?;
+                    return save_backed_result(output, result, cli.max_segments);
+                }
+                if let Command::Aggregate {
+                    output,
+                    groups,
+                    group_count,
+                } = &cli.command
+                {
+                    let shape = inspect_sparse(&input.input, slot, limits)?.shape;
+                    check_axis_length(shape, Direction::Rows, cli.max_segments)?;
+                    if *group_count > cli.max_segments as u64 {
+                        return Err("group count exceeds --max-segments".into());
+                    }
+                    let groups = read_lines::<u64>(groups, shape.rows)?;
+                    let result = kira_matrix::h5ad::group_rows_backed(
+                        &input.input,
+                        slot,
+                        limits,
+                        &groups,
+                        *group_count,
+                        block,
+                    )
+                    .map_err(backed_error)?;
+                    return save_backed_result(output, result, cli.max_segments);
+                }
+                if let Command::Spmm {
+                    right,
+                    right_columns,
+                    ..
+                } = &cli.command
+                {
+                    let shape = inspect_sparse(&input.input, slot, limits)?.shape;
+                    let right = read_dense_panel(right, shape, *right_columns, cli.max_entries)?;
+                    let product = kira_matrix::h5ad::spmm_backed(
+                        &input.input,
+                        slot,
+                        limits,
+                        &right,
+                        *right_columns,
+                        block,
+                    )
+                    .map_err(backed_error)?;
+                    return write_dense_panel(stdout, &product, *right_columns);
+                }
                 if let Command::Matvec { vector, .. } = &cli.command {
                     let shape = inspect_sparse(&input.input, slot, limits)?.shape;
                     let vector = read_backed_vector(vector, shape, cli.max_segments)?;
@@ -954,6 +1019,66 @@ fn run(cli: &Cli, stdout: &mut impl Write) -> CliResult {
                 return Ok(());
             }
             if let Some(block) = cli.block_entries {
+                if let Command::Vstack(binary) | Command::Hstack(binary) = &cli.command {
+                    return concatenate_backed(cli, binary, block, |writer, options| {
+                        kira_matrix::zarr::concatenate_backed(
+                            (&input.input, slot),
+                            (&binary.right, kira_matrix::MatrixSlot::X),
+                            limits,
+                            writer,
+                            options,
+                        )
+                    });
+                }
+                if let Command::Select { output, rows, cols } = &cli.command {
+                    let options = selection_options(cli, rows, cols, block)?;
+                    let result =
+                        kira_matrix::zarr::select_backed(&input.input, slot, limits, options)
+                            .map_err(backed_error)?;
+                    return save_backed_result(output, result, cli.max_segments);
+                }
+                if let Command::Aggregate {
+                    output,
+                    groups,
+                    group_count,
+                } = &cli.command
+                {
+                    let shape = sparse_shape(&input.input, slot, limits).map_err(zarr_error)?;
+                    check_axis_length(shape, Direction::Rows, cli.max_segments)?;
+                    if *group_count > cli.max_segments as u64 {
+                        return Err("group count exceeds --max-segments".into());
+                    }
+                    let groups = read_lines::<u64>(groups, shape.rows)?;
+                    let result = kira_matrix::zarr::group_rows_backed(
+                        &input.input,
+                        slot,
+                        limits,
+                        &groups,
+                        *group_count,
+                        block,
+                    )
+                    .map_err(backed_error)?;
+                    return save_backed_result(output, result, cli.max_segments);
+                }
+                if let Command::Spmm {
+                    right,
+                    right_columns,
+                    ..
+                } = &cli.command
+                {
+                    let shape = sparse_shape(&input.input, slot, limits).map_err(zarr_error)?;
+                    let right = read_dense_panel(right, shape, *right_columns, cli.max_entries)?;
+                    let product = kira_matrix::zarr::spmm_backed(
+                        &input.input,
+                        slot,
+                        limits,
+                        &right,
+                        *right_columns,
+                        block,
+                    )
+                    .map_err(backed_error)?;
+                    return write_dense_panel(stdout, &product, *right_columns);
+                }
                 if let Command::Matvec { vector, .. } = &cli.command {
                     let shape = sparse_shape(&input.input, slot, limits).map_err(zarr_error)?;
                     let vector = read_backed_vector(vector, shape, cli.max_segments)?;
@@ -1108,6 +1233,37 @@ fn execute_typed(
     with_matrix!(matrix, matrix => execute(cli, matrix.view(), orientation, stdout))
 }
 
+fn read_dense_panel(
+    path: &Path,
+    shape: kira_matrix::Shape,
+    columns: usize,
+    max_entries: usize,
+) -> Result<Vec<f64>, Box<dyn Error>> {
+    let entries = shape
+        .cols
+        .checked_mul(columns as u64)
+        .ok_or("dense input extent overflow")?;
+    if entries > max_entries as u64 {
+        return Err("dense input exceeds --max-entries".into());
+    }
+    read_lines::<f64>(path, entries)
+}
+
+fn write_dense_panel(stdout: &mut impl Write, product: &[f64], columns: usize) -> CliResult {
+    if columns != 0 {
+        for row in product.chunks_exact(columns) {
+            for (column, value) in row.iter().enumerate() {
+                if column != 0 {
+                    write!(stdout, "\t")?;
+                }
+                write!(stdout, "{value}")?;
+            }
+            writeln!(stdout)?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(any(feature = "hdf5", feature = "zarr"))]
 fn read_backed_vector(
     path: &Path,
@@ -1136,6 +1292,62 @@ fn read_backed_vector(
 #[cfg(any(feature = "hdf5", feature = "zarr"))]
 fn backed_error(error: kira_matrix::BackedError) -> Box<dyn Error> {
     error
+}
+
+#[cfg(any(feature = "hdf5", feature = "zarr"))]
+fn selection_options<'a>(
+    cli: &Cli,
+    rows: &'a [u64],
+    cols: &'a [u64],
+    block: std::num::NonZeroUsize,
+) -> Result<kira_matrix::SelectionOptions<'a>, Box<dyn Error>> {
+    if rows.len() > cli.max_segments || cols.len() > cli.max_segments {
+        return Err("selection axis length exceeds --max-segments".into());
+    }
+    Ok(kira_matrix::SelectionOptions {
+        rows,
+        cols,
+        block_entries: block,
+        max_output_entries: cli.max_entries,
+    })
+}
+
+#[cfg(any(feature = "hdf5", feature = "zarr"))]
+fn save_backed_result(
+    output: &Output,
+    result: kira_matrix::TypedSparseMatrix,
+    max_segments: usize,
+) -> CliResult {
+    with_matrix!(result, matrix => save(output, matrix.view(), max_segments))
+}
+
+#[cfg(any(feature = "hdf5", feature = "zarr"))]
+fn concatenate_backed(
+    cli: &Cli,
+    binary: &Binary,
+    block: std::num::NonZeroUsize,
+    write: impl FnOnce(
+        &mut dyn Write,
+        kira_matrix::ConcatenateOptions,
+    ) -> Result<(), kira_matrix::BackedError>,
+) -> CliResult {
+    let output = &binary.output;
+    if output.output.extension().is_none_or(|ext| ext != "mtx") {
+        return Err("backed concatenation requires .mtx output".into());
+    }
+    let axis = if matches!(cli.command, Command::Vstack(_)) {
+        Axis::Rows
+    } else {
+        Axis::Columns
+    };
+    let options = kira_matrix::ConcatenateOptions {
+        axis,
+        block_entries: block,
+        layout: output.storage.and_then(Storage::layout),
+    };
+    atomic_output(&output.output, |writer| {
+        write(writer, options).map_err(backed_error)
+    })
 }
 
 #[cfg(any(feature = "hdf5", feature = "zarr"))]
@@ -1501,26 +1713,9 @@ where
             ..
         } => {
             let left = as_csr(matrix, cli.max_segments)?;
-            let entries = shape
-                .cols
-                .checked_mul(*right_columns as u64)
-                .ok_or("dense input extent overflow")?;
-            if entries > cli.max_entries as u64 {
-                return Err("dense input exceeds --max-entries".into());
-            }
-            let dense = read_lines::<f64>(right, entries)?;
+            let dense = read_dense_panel(right, shape, *right_columns, cli.max_entries)?;
             let product = kira_matrix::spmm(left.view(), &dense, *right_columns, cli.max_entries)?;
-            if *right_columns != 0 {
-                for row in product.chunks_exact(*right_columns) {
-                    for (column, value) in row.iter().enumerate() {
-                        if column != 0 {
-                            write!(stdout, "\t")?;
-                        }
-                        write!(stdout, "{value}")?;
-                    }
-                    writeln!(stdout)?;
-                }
-            }
+            write_dense_panel(stdout, &product, *right_columns)?;
         }
         Command::Matvec { vector, .. } => {
             check_axis_length(shape, Direction::Rows, cli.max_segments)?;

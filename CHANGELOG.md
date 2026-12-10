@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Added backed coordinate selection, group-by sums, concatenation and sparse-dense multiplication for H5AD and Zarr.
 - Added typed COO, CSR and CSC sparse storage and borrowed matrix views.
 - Added checked integer reductions, sparse algebra and modern SpMM kernels.
 - Added matrix-free PCA, SVD and LSI with managed workspace limits.

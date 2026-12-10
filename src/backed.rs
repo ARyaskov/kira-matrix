@@ -1,6 +1,6 @@
 //! Bounded scans over compressed sparse arrays stored outside Rust memory.
 
-use std::{io::Write, num::NonZeroUsize, ops::Range};
+use std::{collections::HashMap, io::Write, num::NonZeroUsize, ops::Range};
 
 use crate::{
     Axis, CooMatrix, DType, DuplicatePolicy, Error, ExactCast, Layout, Numeric, Shape,
@@ -312,7 +312,6 @@ impl<T: Value> Backing<'_, T> {
             )
             .into());
         }
-        let pattern = T::FIELD == "pattern";
         writeln!(
             writer,
             "%%MatrixMarket matrix coordinate {} general",
@@ -328,21 +327,220 @@ impl<T: Value> Backing<'_, T> {
                 } else {
                     (row, col)
                 };
-                if pattern {
-                    if value.is_zero() {
-                        return Err(Error::InvalidValue(
-                            "pattern output cannot represent a stored false value",
-                        )
-                        .into());
+                write_market_entry(&mut writer, row, col, value)
+            },
+        )
+    }
+
+    pub fn concatenate(
+        &self,
+        right: &Self,
+        mut writer: impl Write,
+        options: ConcatenateOptions,
+    ) -> Result<(), BackedError>
+    where
+        T: crate::market::MarketValue,
+    {
+        let ConcatenateOptions {
+            axis,
+            block_entries,
+            layout,
+        } = options;
+        let (first, across) = axis.order(self.shape.rows, self.shape.cols);
+        let (second, other_across) = axis.order(right.shape.rows, right.shape.cols);
+        if across != other_across {
+            return Err(Error::ShapeMismatch {
+                left: self.shape,
+                right: right.shape,
+            }
+            .into());
+        }
+        let major_layout = match axis {
+            Axis::Rows => Layout::Csr,
+            Axis::Columns => Layout::Csc,
+        };
+        if layout.is_some_and(|requested| {
+            requested != major_layout || self.layout != requested || right.layout != requested
+        }) {
+            return Err(Error::InvalidStructure(
+                "ordered backed concatenation requires both inputs compressed along the concatenation axis",
+            ).into());
+        }
+        let along = first
+            .checked_add(second)
+            .ok_or(Error::Overflow("concatenated dimension"))?;
+        let (rows, cols) = axis.order(along, across);
+        let count = self
+            .stored
+            .checked_add(right.stored)
+            .ok_or(Error::Overflow("concatenated entry count"))?;
+        writeln!(
+            writer,
+            "%%MatrixMarket matrix coordinate {} general",
+            T::FIELD
+        )?;
+        writeln!(writer, "{rows} {cols} {count}")?;
+        for (source, offset) in [(self, 0), (right, first)] {
+            source.visit(
+                0..source.layout.major_len(source.shape)?,
+                block_entries,
+                |row, col, value| {
+                    let (along, across) = axis.order(row, col);
+                    let (row, col) = axis.order(offset + along, across);
+                    write_market_entry(&mut writer, row, col, value)
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn select(
+        &self,
+        options: SelectionOptions<'_>,
+    ) -> Result<SparseMatrix<T, u64>, BackedError> {
+        let SelectionOptions {
+            rows,
+            cols,
+            block_entries,
+            max_output_entries,
+        } = options;
+        if rows.iter().any(|&row| row >= self.shape.rows)
+            || cols.iter().any(|&col| col >= self.shape.cols)
+        {
+            return Err(Error::InvalidStructure("selection index outside source shape").into());
+        }
+        let (major, minor) = match self.layout {
+            Layout::Csr => (rows, cols),
+            Layout::Csc => (cols, rows),
+        };
+        let major = crate::operations::selection_positions(major)?;
+        let minor = crate::operations::selection_positions(minor)?;
+        let mut sorted = crate::capacity(major.len())?;
+        sorted.extend(major.keys().copied());
+        sorted.sort_unstable();
+
+        let mut entries = Vec::new();
+        for range in sorted.chunk_by(|left, right| left + 1 == *right) {
+            let start = range[0] as usize;
+            let end = range[range.len() - 1] as usize + 1;
+            self.visit(start..end, block_entries, |row, col, value| {
+                let (source_major, source_minor) = self.layout.order(row, col);
+                if let Some(minor_targets) = minor.get(&source_minor) {
+                    let major_targets = &major[&source_major];
+                    let count = major_targets
+                        .len()
+                        .checked_mul(minor_targets.len())
+                        .ok_or(Error::Overflow("selection entries"))?;
+                    if count > max_output_entries - entries.len() {
+                        return Err(Error::LimitExceeded("selection entries").into());
                     }
-                    writeln!(writer, "{} {}", row + 1, col + 1)?;
-                } else {
-                    write!(writer, "{} {} ", row + 1, col + 1)?;
-                    value.write_token(&mut writer)?;
+                    entries.try_reserve(count).map_err(|_| Error::Allocation)?;
+                    for &major in major_targets {
+                        for &minor in minor_targets {
+                            let (row, col) = self.layout.order(major, minor);
+                            entries.push((row, col, value));
+                        }
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        Ok(
+            CooMatrix::new(Shape::new(rows.len() as u64, cols.len() as u64), entries)?.compress(
+                self.layout,
+                DuplicatePolicy::Reject,
+                ZeroPolicy::Keep,
+            )?,
+        )
+    }
+
+    pub fn group_rows(
+        &self,
+        groups: &[u64],
+        group_count: u64,
+        block: NonZeroUsize,
+        max_entries: usize,
+    ) -> Result<SparseMatrix<T::Sum, u64>, BackedError> {
+        if groups.len() as u64 != self.shape.rows || groups.iter().any(|&id| id >= group_count) {
+            return Err(Error::InvalidStructure("expected one valid group ID per row").into());
+        }
+        let mut sums = HashMap::<(u64, u64), T::Sum>::new();
+        self.visit(
+            0..self.layout.major_len(self.shape)?,
+            block,
+            |row, col, value| {
+                let key = (groups[row as usize], col);
+                if let Some(sum) = sums.get_mut(&key) {
+                    *sum = sum.add(value.widen())?;
+                } else if !value.is_zero() {
+                    if sums.len() == max_entries {
+                        return Err(Error::LimitExceeded("group accumulator entries").into());
+                    }
+                    sums.try_reserve(1).map_err(|_| Error::Allocation)?;
+                    sums.insert(key, value.widen());
                 }
                 Ok(())
             },
+        )?;
+        let mut entries = crate::capacity(sums.len())?;
+        entries.extend(
+            sums.into_iter()
+                .filter_map(|((row, col), value)| (!value.is_zero()).then_some((row, col, value))),
+        );
+        Ok(
+            CooMatrix::new(Shape::new(group_count, self.shape.cols), entries)?.compress(
+                Layout::Csr,
+                DuplicatePolicy::Reject,
+                ZeroPolicy::Keep,
+            )?,
         )
+    }
+
+    pub fn spmm(
+        &self,
+        right: &[f64],
+        columns: usize,
+        block: NonZeroUsize,
+        max_entries: usize,
+    ) -> Result<Vec<f64>, BackedError>
+    where
+        T: ExactCast,
+    {
+        crate::check_hardware()?;
+        let length = (self.shape.rows as u128) * (columns as u128);
+        if length > max_entries as u128 {
+            return Err(Error::LimitExceeded("dense product output entries").into());
+        }
+        if (self.shape.cols as u128) * (columns as u128) != right.len() as u128 {
+            return Err(
+                Error::InvalidStructure("dense input extent differs from matrix shape").into(),
+            );
+        }
+        if right.iter().any(|value| !value.is_finite()) {
+            return Err(Error::InvalidValue("nonfinite dense input").into());
+        }
+        let mut output = filled(length as usize, 0.0)?;
+        if columns == 0 {
+            return Ok(output);
+        }
+        self.visit(
+            0..self.layout.major_len(self.shape)?,
+            block,
+            |row, col, value| {
+                let row = row as usize * columns;
+                let col = col as usize * columns;
+                crate::spmm::add_scaled(
+                    &mut output[row..row + columns],
+                    &right[col..col + columns],
+                    value.exact_f64()?,
+                );
+                Ok(())
+            },
+        )?;
+        if output.iter().any(|value| !value.is_finite()) {
+            return Err(Error::Overflow("dense product arithmetic").into());
+        }
+        Ok(output)
     }
 
     pub fn slice(
@@ -387,6 +585,27 @@ impl<T: Value> Backing<'_, T> {
     }
 }
 
+fn write_market_entry<T: crate::market::MarketValue>(
+    writer: &mut impl Write,
+    row: u64,
+    col: u64,
+    value: T,
+) -> Result<(), BackedError> {
+    if T::FIELD == "pattern" {
+        if value.is_zero() {
+            return Err(Error::InvalidValue(
+                "pattern output cannot represent a stored false value",
+            )
+            .into());
+        }
+        writeln!(writer, "{} {}", row + 1, col + 1)?;
+    } else {
+        write!(writer, "{} {} ", row + 1, col + 1)?;
+        value.write_token(writer)?;
+    }
+    Ok(())
+}
+
 fn add(sum: &mut StreamSum, value: Numeric) -> Result<(), BackedError> {
     match (sum, value) {
         (StreamSum::Integer(sum), Numeric::Integer(value)) => {
@@ -415,7 +634,23 @@ macro_rules! dispatch_dtype {
         }
     };
 }
+macro_rules! dispatch_sum_dtype {
+    ($kind:expr, $call:ident) => {
+        match $kind {
+            crate::DType::Bool => $call!(bool, U64),
+            crate::DType::U8 => $call!(u8, U64),
+            crate::DType::U16 => $call!(u16, U64),
+            crate::DType::U32 => $call!(u32, U64),
+            crate::DType::U64 => $call!(u64, U64),
+            crate::DType::I32 => $call!(i32, I64),
+            crate::DType::I64 => $call!(i64, I64),
+            crate::DType::F32 => $call!(f32, F64),
+            crate::DType::F64 => $call!(f64, F64),
+        }
+    };
+}
 pub(crate) use dispatch_dtype;
+pub(crate) use dispatch_sum_dtype;
 
 #[derive(Clone)]
 pub struct SliceOptions {
@@ -423,6 +658,23 @@ pub struct SliceOptions {
     pub cols: Option<Range<u64>>,
     pub block_entries: NonZeroUsize,
     pub max_output_entries: usize,
+}
+
+/// Selection coordinates and limits for a backed sparse slot.
+#[derive(Clone, Copy)]
+pub struct SelectionOptions<'a> {
+    pub rows: &'a [u64],
+    pub cols: &'a [u64],
+    pub block_entries: NonZeroUsize,
+    pub max_output_entries: usize,
+}
+
+/// Traversal requirements for concatenating two backed slots into Matrix Market.
+#[derive(Clone, Copy)]
+pub struct ConcatenateOptions {
+    pub axis: Axis,
+    pub block_entries: NonZeroUsize,
+    pub layout: Option<Layout>,
 }
 
 /// Streaming Matrix Market output in the source traversal order.

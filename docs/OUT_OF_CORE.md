@@ -15,6 +15,10 @@ Use `--block-entries` with a canonical sparse AnnData input. The scanner reads o
 - `sum` supports total, row and column reductions. Integer totals and axis accumulators use checked i128 arithmetic.
 - `stats` calculates stable per-axis moments, accounting for implicit zeros.
 - `slice` reads only the compressed segments intersecting the contiguous slice and materializes the selected sparse output.
+- `select` filters or reindexes in the requested order, preserving duplicates and explicit zeros. It scans only the selected compressed ranges and materializes the selected sparse output.
+- `aggregate` scans in source order and keeps a sparse accumulator capped by `--max-entries` and the group labels capped by `--max-segments`. Empty groups are retained.
+- `vstack` and `hstack` stream two same-format inputs with matching dtypes to Matrix Market. The right input uses `X`. Request ordered output only if both inputs are compressed along the axis being joined.
+- `spmm` scans either sparse layout and retains the dense input and result panels, each capped by `--max-entries`.
 - `matvec` streams the source and retains the dense input and output vectors. Integer matrices accept decimal integer vector entries and use checked i128 products and sums.
 - `convert` and `transpose` stream to Matrix Market in source traversal order. Transposition swaps emitted coordinates.
 - `normalize` streams nonnegative row normalization to Matrix Market in two scans, retaining one total per source row.
@@ -27,4 +31,4 @@ kira-matrix transpose --input experiment.zarr --block-entries 65536 --output tra
 
 The entry window controls application-level range reads. Codec chunks and backend caches have their own working memory. Axis outputs and dense vectors consume memory proportional to the requested axes. Raise `--max-entries` and `--max-segments` to admit larger declared inputs where appropriate. Synthetic tests cover a single segment split across multiple reads and exact output when malformed data arrives late.
 
-Spillable annotated concatenation and reindexing, block-aware grouped aggregation, custom sparse compression, prefetching and out-of-core decompositions remain open.
+Spillable annotated concatenation and reindexing, spilling large group accumulators, custom sparse compression, prefetching and out-of-core decompositions remain open.
