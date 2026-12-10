@@ -92,3 +92,34 @@ fn large_minor_dimension_needs_no_large_buffer() {
     ));
     assert!(matrix.get(0, col + 1).is_err());
 }
+
+#[test]
+fn blocks_keep_nonzero_based_offsets_and_yield_complete_segments() {
+    use std::num::NonZeroUsize;
+    let matrix = SparseMatrix::new(
+        Shape::new(4, 4),
+        Layout::Csc,
+        vec![0_u32, 1, 1, 3, 4],
+        vec![0_u32, 2, 3, 1],
+        vec![3_u32, 4, 5, 6],
+    )
+    .unwrap();
+    let mut blocks = matrix.view().blocks(NonZeroUsize::new(2).unwrap(), 2);
+    let first = blocks.next().unwrap().unwrap();
+    let second = blocks.next().unwrap().unwrap();
+    let third = blocks.next().unwrap().unwrap();
+    assert_eq!(first.major_range(), 0..2);
+    assert_eq!(second.major_range(), 2..3);
+    assert_eq!(second.indptr(), [1, 3]);
+    assert_eq!(second.entry_base(), 1);
+    assert_eq!(second.entries().collect::<Vec<_>>(), [(2, 2, 4), (3, 2, 5)]);
+    assert_eq!(third.entries().collect::<Vec<_>>(), [(1, 3, 6)]);
+    assert!(blocks.next().is_none());
+    let mut too_small = matrix.view().blocks(NonZeroUsize::new(2).unwrap(), 1);
+    assert!(too_small.next().unwrap().is_ok());
+    assert!(matches!(
+        too_small.next().unwrap(),
+        Err(Error::LimitExceeded(_))
+    ));
+    assert!(too_small.next().is_none());
+}

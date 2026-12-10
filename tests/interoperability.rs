@@ -185,3 +185,207 @@ fn upstream_kira_buffers_are_borrowed_and_cache_cli_is_exact() {
     );
     assert_eq!(result.stdout, b"7\n4294967299\n0\n");
 }
+
+#[test]
+fn streaming_sum_handles_huge_shape_and_validates_late_records() {
+    use kira_matrix::market::{StreamSum, stream_matrix_market_sum};
+    let text = "%%MatrixMarket matrix coordinate integer general\n5000000000 5 3\n1 1 18446744073709551615\n5000000000 2 9007199254740993\n5000000000 5 8\n";
+    let actual = stream_matrix_market_sum(Cursor::new(text), Layout::Csr, 3).unwrap();
+    assert_eq!(
+        actual,
+        StreamSum::Integer(i128::from(u64::MAX) + (1_i128 << 53) + 9)
+    );
+    for malformed in [
+        text.replace("5000000000 5 8", "5000000000 1 8"),
+        text.replace("5000000000 5 8", "5000000000 2 8"),
+        text.replace("5000000000 5 8", "5000000000 6 8"),
+        text.replace("5000000000 5 8", ""),
+    ] {
+        assert!(stream_matrix_market_sum(Cursor::new(malformed), Layout::Csr, 3).is_err());
+    }
+}
+
+#[cfg(feature = "npz")]
+#[test]
+fn zip_and_array_limits_and_dtype_are_enforced() {
+    use kira_matrix::npz::{NpzLimits, NpzMatrix, NpzStorage, read_npz, write_npz};
+    let matrix = CooMatrix::new(Shape::new(2, 3), vec![(0_u32, 1, u64::MAX), (1, 0, 0)])
+        .unwrap()
+        .compress(Layout::Csr, DuplicatePolicy::Reject, ZeroPolicy::Keep)
+        .unwrap();
+    let encoded = write_npz(Cursor::new(Vec::new()), matrix.view(), NpzStorage::Coo)
+        .unwrap()
+        .into_inner();
+    let read = |bytes, limits| {
+        read_npz(
+            Cursor::new(bytes),
+            limits,
+            DuplicatePolicy::Reject,
+            ZeroPolicy::Keep,
+        )
+    };
+    let NpzMatrix::U64(decoded) = read(&encoded[..], NpzLimits::default()).unwrap() else {
+        panic!("expected exact u64");
+    };
+    assert_eq!(decoded.view().data(), [u64::MAX, 0]);
+    assert!(
+        read(
+            &encoded[..],
+            NpzLimits {
+                archive_bytes: 30,
+                ..NpzLimits::default()
+            }
+        )
+        .is_err()
+    );
+    assert!(
+        read(
+            &encoded[..],
+            NpzLimits {
+                uncompressed_bytes: 30,
+                ..NpzLimits::default()
+            }
+        )
+        .is_err()
+    );
+    assert!(read(&encoded[..encoded.len() - 4], NpzLimits::default()).is_err());
+}
+
+#[test]
+fn cli_multiplication_and_fusion_use_the_numerical_core() {
+    let directory = tempfile::tempdir().unwrap();
+    let input = directory.path().join("matrix.mtx");
+    let output = directory.path().join("output.mtx");
+    fs::write(
+        &input,
+        "%%MatrixMarket matrix coordinate integer general\n2 2 3\n1 1 2\n1 2 1\n2 2 3\n",
+    )
+    .unwrap();
+    let invoke = |command| {
+        let mut program = Command::new(env!("CARGO_BIN_EXE_kira-matrix"));
+        program
+            .arg(command)
+            .arg("--input")
+            .arg(&input)
+            .arg("--output")
+            .arg(&output);
+        program
+    };
+    let product = invoke("spgemm")
+        .arg("--right")
+        .arg(&input)
+        .output()
+        .unwrap();
+    assert!(
+        product.status.success(),
+        "{}",
+        String::from_utf8_lossy(&product.stderr)
+    );
+    let encoded = fs::read_to_string(&output).unwrap();
+    assert!(encoded.contains("1 1 4\n1 2 5\n2 2 9\n"));
+    let fused = invoke("run")
+        .args(["--operations", "scale:4,sqrt,clip:0:2"])
+        .output()
+        .unwrap();
+    assert!(
+        fused.status.success(),
+        "{}",
+        String::from_utf8_lossy(&fused.stderr)
+    );
+    let encoded = fs::read_to_string(&output).unwrap();
+    assert!(encoded.contains("1 1 2\n1 2 2\n2 2 2\n"));
+}
+
+#[cfg(feature = "kira")]
+#[test]
+fn expression_cache_public_sum_uses_dense_row_major_mapping() {
+    use kira_matrix::integration::kira_shared_sc_cache::write_expr_bin;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("expr.bin");
+    write_expr_bin(&path, 2, 3, &[0.5, 1.0, 2.0, 4.0, 8.0, 16.0]).unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_kira-matrix"))
+        .args(["sum", "--axis", "columns", "--input"])
+        .arg(path)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(result.stdout, b"4.5\n9\n18\n");
+}
+
+#[test]
+fn external_merge_preserves_order_counts_and_atomic_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let scratch = dir.path().join("scratch");
+    fs::create_dir(&scratch).unwrap();
+    let input = dir.path().join("unsorted.mtx");
+    let output = dir.path().join("ordered.mtx");
+    fs::write(&input,
+        "%%MatrixMarket matrix coordinate integer general\n5000000000 4 9\n4 2 6\n2 4 19\n1 3 9007199254740993\n5 4 0\n1 1 5\n4 2 2\n5000000000 4 23\n1 3 3\n1 3 4\n",
+    ).unwrap();
+    let invoke = || {
+        let mut program = Command::new(env!("CARGO_BIN_EXE_kira-matrix"));
+        program
+            .args([
+                "canonicalize",
+                "--external",
+                "--run-entries",
+                "1",
+                "--merge-fan-in",
+                "2",
+            ])
+            .arg("--temp-dir")
+            .arg(&scratch)
+            .arg("--input")
+            .arg(&input)
+            .arg("--output")
+            .arg(&output);
+        program
+    };
+    let result = invoke().output().unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let expected = "%%MatrixMarket matrix coordinate integer general\n5000000000 4 6\n1 1 5\n1 3 9007199254741000\n2 4 19\n4 2 8\n5 4 0\n5000000000 4 23\n";
+    assert_eq!(fs::read_to_string(&output).unwrap(), expected);
+    let reject = invoke().arg("--reject-duplicates").output().unwrap();
+    assert!(!reject.status.success());
+    assert!(String::from_utf8_lossy(&reject.stderr).contains("duplicate coordinate"));
+    let no_space = invoke().args(["--max-temp-bytes", "300"]).output().unwrap();
+    assert!(!no_space.status.success());
+    assert_eq!(fs::read_to_string(&output).unwrap(), expected);
+    assert_eq!(fs::read_dir(&scratch).unwrap().count(), 0);
+}
+
+#[test]
+fn external_float_merge_retains_duplicate_traversal_order() {
+    use kira_matrix::market::{ExternalOptions, canonicalize_external};
+    let data = "%%MatrixMarket matrix coordinate real general\n2 2 5\n1 1 10000000000000000\n2 2 7\n1 1 -10000000000000000\n2 1 9\n1 1 3\n";
+    let mut out = Vec::new();
+    canonicalize_external(
+        Cursor::new(data),
+        &mut out,
+        None,
+        ExternalOptions {
+            layout: Layout::Csc,
+            duplicates: DuplicatePolicy::Sum,
+            zeros: ZeroPolicy::Keep,
+            run_entries: std::num::NonZeroUsize::new(1).unwrap(),
+            merge_fan_in: 2,
+            max_records: 5,
+            max_temp_bytes: 16384,
+        },
+    )
+    .unwrap();
+    let MarketMatrix::Real(matrix) =
+        read_matrix_market(Cursor::new(out), MarketOptions::default()).unwrap()
+    else {
+        panic!("expected real output");
+    };
+    assert_eq!(matrix.view().data(), [3.0, 9.0, 7.0]);
+}

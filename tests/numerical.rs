@@ -155,3 +155,142 @@ fn moments_include_implicit_zeros_and_reject_lossy_casts() {
     assert_eq!(normalized.view().data(), [2.0, 6.0]);
     assert_eq!(normalized.view().sums(Axis::Rows).unwrap(), [8.0, 0.0]);
 }
+
+#[test]
+fn exact_casts_quantiles_and_fused_transforms_preserve_sparse_contracts() {
+    let count = matrix(1, 2, vec![(0, 1, (1_u64 << 53) + 1)]);
+    assert!(count.view().cast::<f64>().is_err());
+    assert!(count.view().cast::<u32>().is_err());
+    assert_eq!(
+        count.view().cast::<i64>().unwrap().view().data(),
+        [(1_i64 << 53) + 1]
+    );
+    let input = matrix(2, 6, vec![(0, 0, -5_i64), (0, 5, 7), (0, 3, 0), (1, 2, 4)]);
+    assert_eq!(
+        input.view().quantile(Axis::Rows, 0.5).unwrap(),
+        [Some(0.0), Some(0.0)]
+    );
+    assert_eq!(
+        input.view().quantile(Axis::Rows, 0.9).unwrap(),
+        [Some(3.5), Some(2.0)]
+    );
+    assert_eq!(
+        input.view().quantile(Axis::Columns, 0.5).unwrap()[2],
+        Some(2.0)
+    );
+    let plan = kira_matrix::TransformPlan::new(vec![
+        kira_matrix::Transform::Clip { min: 0.0, max: 4.0 },
+        kira_matrix::Transform::Scale(4.0),
+        kira_matrix::Transform::Sqrt,
+    ])
+    .unwrap();
+    let out = plan.execute(input.view()).unwrap();
+    assert_eq!(out.view().data(), [0.0, 0.0, 4.0, 4.0]);
+    assert_eq!(out.view().nnz(), input.view().nnz());
+}
+
+#[test]
+fn annotated_selection_reindexes_independent_patterns_and_missing_mask() {
+    use kira_matrix::{AnnotatedMatrix, AxisMetadata, MatrixLayer, MatrixState, MetadataColumn};
+    use std::collections::BTreeMap;
+    let ids = |values: &[&str]| values.iter().map(|value| (*value).to_owned()).collect();
+    let obs = AxisMetadata::new(
+        ids(&["s1", "s2"]),
+        BTreeMap::from([(
+            "sample".to_owned(),
+            MetadataColumn::Text(vec![Some("control".to_owned()), None]),
+        )]),
+    )
+    .unwrap();
+    let var = AxisMetadata::new(ids(&["f1", "f2", "f3"]), BTreeMap::new()).unwrap();
+    let missing = matrix(2, 3, vec![(1, 0, true)]);
+    let primary = MatrixLayer {
+        matrix: matrix(2, 3, vec![(0, 1, 3_u64)]),
+        state: MatrixState::Counts,
+        provenance: Some("sample-input".to_owned()),
+    };
+    let mut dataset = AnnotatedMatrix::new(primary, obs, var, Some(missing)).unwrap();
+    dataset
+        .insert_layer(
+            "corrected".to_owned(),
+            MatrixLayer {
+                matrix: matrix(2, 3, vec![(0, 1, 4), (1, 2, 9)]),
+                state: MatrixState::Counts,
+                provenance: None,
+            },
+        )
+        .unwrap();
+    let selected = dataset.select(&[1, 0], &[2, 0], 4).unwrap();
+    assert_eq!(selected.obs().ids(), ["s2", "s1"]);
+    assert_eq!(selected.var().ids(), ["f3", "f1"]);
+    assert_eq!(selected.primary().matrix.view().nnz(), 0);
+    assert_eq!(
+        selected.layers()["corrected"]
+            .matrix
+            .view()
+            .get(0, 0)
+            .unwrap(),
+        9
+    );
+    assert!(selected.missing().unwrap().view().get(0, 1).unwrap());
+    assert_eq!(
+        selected.obs().fields()["sample"],
+        MetadataColumn::Text(vec![None, Some("control".to_owned())])
+    );
+    assert!(dataset.select(&[0, 0], &[2], 4).is_err());
+}
+
+#[test]
+fn generated_sparse_products_match_an_independent_dense_oracle() {
+    fn next(state: &mut u64) -> u64 {
+        *state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+        *state >> 32
+    }
+    fn from_dense<const R: usize, const C: usize>(dense: [[i32; C]; R]) -> SparseMatrix<i32> {
+        let entries = dense
+            .into_iter()
+            .enumerate()
+            .flat_map(|(row, values)| {
+                values
+                    .into_iter()
+                    .enumerate()
+                    .filter(|&(_, value)| value != 0)
+                    .map(move |(col, value)| (row as u32, col as u32, value))
+            })
+            .collect();
+        matrix(R as u64, C as u64, entries)
+    }
+    let mut seed = 173_u64;
+    for _ in 0..100 {
+        let mut small_value = || {
+            let generated = next(&mut seed);
+            if generated.is_multiple_of(3) {
+                (generated % 7) as i32 - 3
+            } else {
+                0
+            }
+        };
+        let dense_a: [[i32; 5]; 3] =
+            std::array::from_fn(|_| std::array::from_fn(|_| small_value()));
+        let dense_b: [[i32; 4]; 5] =
+            std::array::from_fn(|_| std::array::from_fn(|_| small_value()));
+        let left = from_dense(dense_a);
+        let right = from_dense(dense_b);
+        let limits = ProductLimits {
+            output_entries: 12,
+            row_candidates: 4,
+            products: 60,
+        };
+        let product = spgemm(left.view(), right.view(), limits).unwrap();
+        for (row, values) in dense_a.into_iter().enumerate() {
+            for col in 0..4 {
+                let expected: i64 = values
+                    .into_iter()
+                    .zip(dense_b)
+                    .map(|(a, b)| i64::from(a) * i64::from(b[col as usize]))
+                    .sum();
+                assert_eq!(product.view().get(row as u64, col).unwrap(), expected);
+            }
+        }
+    }
+}

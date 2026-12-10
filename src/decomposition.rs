@@ -1,0 +1,341 @@
+use nalgebra::{DMatrix, linalg::SVD};
+
+use crate::{Centered, Error, ExactFloat, Index, MatrixOperator, SparseView, filled};
+
+#[derive(Debug)]
+pub enum PcaError {
+    Matrix(Error),
+    Decomposition,
+}
+
+impl From<Error> for PcaError {
+    fn from(error: Error) -> Self {
+        Self::Matrix(error)
+    }
+}
+
+impl std::fmt::Display for PcaError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Matrix(error) => write!(f, "{error}"),
+            Self::Decomposition => write!(f, "projected SVD failed to converge"),
+        }
+    }
+}
+
+impl std::error::Error for PcaError {}
+
+/// Rank, oversampling and resource limits for deterministic subspace iteration.
+#[derive(Clone, Copy, Debug)]
+pub struct SvdOptions {
+    pub rank: usize,
+    pub oversampling: usize,
+    pub power_iterations: usize,
+    pub projected_iterations: usize,
+    pub seed: u64,
+    pub tolerance: f64,
+    pub memory_bytes: usize,
+}
+
+impl Default for SvdOptions {
+    fn default() -> Self {
+        Self {
+            rank: 2,
+            oversampling: 8,
+            power_iterations: 2,
+            projected_iterations: 4096,
+            seed: 0,
+            tolerance: 1e-8,
+            memory_bytes: 1 << 30,
+        }
+    }
+}
+
+/// A thin factorization. Left and right vectors are in row-major panels
+/// with one column per requested component.
+#[derive(Debug)]
+pub struct TruncatedSvd {
+    pub singular_values: Vec<f64>,
+    pub left: Vec<f64>,
+    pub right: Vec<f64>,
+    pub residual_norms: Vec<f64>,
+    pub orthogonality_error: f64,
+    pub converged: bool,
+    pub power_iterations: usize,
+    pub managed_bytes: usize,
+}
+
+#[derive(Debug)]
+pub struct PcaResult {
+    pub decomposition: TruncatedSvd,
+    pub means: Vec<f64>,
+    pub explained_variance: Vec<f64>,
+}
+
+/// Computes a centered decomposition without materializing centered entries.
+pub fn pca<T: ExactFloat, I: Index, P: Index>(
+    matrix: SparseView<'_, T, I, P>,
+    mut options: SvdOptions,
+) -> Result<PcaResult, PcaError> {
+    let shape = matrix.shape();
+    if shape.rows < 2 {
+        return Err(Error::InvalidStructure("PCA requires at least two observations").into());
+    }
+    let cols = usize::try_from(shape.cols).map_err(|_| Error::Overflow("PCA feature count"))?;
+    // Charge retained means, the centered operator's copy and variance output.
+    let retained = cols
+        .checked_mul(2)
+        .and_then(|n| n.checked_add(options.rank))
+        .and_then(|n| n.checked_mul(size_of::<f64>()))
+        .ok_or(Error::Overflow("PCA memory"))?;
+    options.memory_bytes = options
+        .memory_bytes
+        .checked_sub(retained)
+        .ok_or(Error::LimitExceeded("PCA metadata bytes"))?;
+    let mut means = filled(cols, 0.0)?;
+    for (_, col, value) in matrix.entries() {
+        means[col as usize] += value.exact_f64()? / shape.rows as f64;
+    }
+    let mut copied_means = crate::capacity(cols)?;
+    copied_means.extend_from_slice(&means);
+    let centered = Centered::new(matrix, copied_means)?;
+    let mut decomposition = truncated_svd(&centered, options)?;
+    decomposition.managed_bytes += retained;
+    let mut explained_variance = crate::capacity(options.rank)?;
+    let scale = ((shape.rows - 1) as f64).sqrt();
+    for &singular in &decomposition.singular_values {
+        let variance = (singular / scale).powi(2);
+        if !variance.is_finite() {
+            return Err(Error::Overflow("explained variance").into());
+        }
+        explained_variance.push(variance);
+    }
+    Ok(PcaResult {
+        decomposition,
+        means,
+        explained_variance,
+    })
+}
+
+/// Computes a truncated SVD using a deterministic random subspace sketch,
+/// reorthogonalized power iterations, and a thin projected SVD from nalgebra.
+pub fn truncated_svd(
+    operator: &impl MatrixOperator,
+    options: SvdOptions,
+) -> Result<TruncatedSvd, PcaError> {
+    crate::check_hardware()?;
+    let shape = operator.shape();
+    let rows = usize::try_from(shape.rows).map_err(|_| Error::Overflow("SVD row count"))?;
+    let cols = usize::try_from(shape.cols).map_err(|_| Error::Overflow("SVD column count"))?;
+    let max_rank = rows.min(cols);
+    let rank = options.rank;
+    if rank == 0 || rank > max_rank {
+        return Err(Error::InvalidStructure("SVD rank must fit both matrix dimensions").into());
+    }
+    if !options.tolerance.is_finite() || options.tolerance <= 0.0 {
+        return Err(Error::InvalidValue("SVD tolerance must be finite and positive").into());
+    }
+    let width = rank.saturating_add(options.oversampling).min(max_rank);
+    let row_panel = size(rows, width)?;
+    let col_panel = size(cols, width)?;
+    let square = size(width, width)?;
+    let left_size = size(rows, rank)?;
+    let right_size = size(cols, rank)?;
+    if options.projected_iterations == 0 {
+        return Err(
+            Error::InvalidValue("projected SVD requires a positive iteration limit").into(),
+        );
+    }
+    // Budget the retained panels and a conservative upper bound for
+    // nalgebra's projected input, bidiagonal factors and ordering scratch.
+    let panel_elements = [
+        row_panel, col_panel, col_panel, col_panel, col_panel, square, square, cols, cols, width,
+        width, width, width, rank, rank, left_size, right_size,
+    ]
+    .into_iter()
+    .try_fold(0_usize, |total, count| total.checked_add(count))
+    .and_then(|count| count.checked_mul(size_of::<f64>()))
+    .ok_or(Error::Overflow("SVD total panels"))?;
+    let solver_work = width
+        .checked_mul(64)
+        .ok_or(Error::Overflow("projected SVD workspace"))?;
+    let operator_bytes = operator.workspace_bytes(width)?;
+    let managed_bytes = panel_elements
+        .checked_add(solver_work)
+        .and_then(|bytes| bytes.checked_add(operator_bytes))
+        .ok_or(Error::Overflow("SVD workspace"))?;
+    if managed_bytes > options.memory_bytes {
+        return Err(Error::LimitExceeded("SVD total workspace bytes").into());
+    }
+
+    let mut q = filled(row_panel, 0.0)?;
+    let mut probe = filled(col_panel, 0.0)?;
+    let mut state = options.seed;
+    for value in &mut probe {
+        *value = unit_uniform(&mut state);
+    }
+    operator.apply(false, width, &probe, &mut q)?;
+    orthogonalize(&mut q, width)?;
+    for _ in 0..options.power_iterations {
+        operator.apply(true, width, &q, &mut probe)?;
+        orthogonalize(&mut probe, width)?;
+        operator.apply(false, width, &probe, &mut q)?;
+        orthogonalize(&mut q, width)?;
+    }
+    operator.apply(true, width, &q, &mut probe)?;
+
+    // Decompose A^T Q. Its left vectors are right vectors of A.
+    let projected = DMatrix::from_fn(cols, width, |row, col| probe[row * width + col]);
+    let result = SVD::try_new(
+        projected,
+        true,
+        true,
+        f64::EPSILON,
+        options.projected_iterations,
+    )
+    .ok_or(PcaError::Decomposition)?;
+    let feature_basis = result.u.expect("requested left projected vectors");
+    let rotation = result.v_t.expect("requested right projected vectors");
+    let values = result.singular_values;
+
+    let mut left = filled(left_size, 0.0)?;
+    let mut right = filled(right_size, 0.0)?;
+    for component in 0..rank {
+        let feature_vector = feature_basis.column(component);
+        let pivot = feature_vector
+            .iter()
+            .max_by(|x, y| x.abs().total_cmp(&y.abs()))
+            .expect("nonempty features");
+        let sign = if pivot.is_sign_negative() { -1.0 } else { 1.0 };
+        for (column, &value) in feature_vector.iter().enumerate() {
+            right[column * rank + component] = sign * value;
+        }
+        let rotate = rotation.row(component);
+        for (row, basis) in q.chunks_exact(width).enumerate() {
+            left[row * rank + component] = sign
+                * basis
+                    .iter()
+                    .zip(rotate.iter())
+                    .map(|(a, b)| a * b)
+                    .sum::<f64>();
+        }
+    }
+
+    let mut singular_values = crate::capacity(rank)?;
+    singular_values.extend_from_slice(&values.as_slice()[..rank]);
+    let mut residual_norms = filled(rank, 0.0_f64)?;
+    operator.apply(false, rank, &right, &mut q[..left_size])?;
+    operator.apply(true, rank, &left, &mut probe[..right_size])?;
+    for (predicted, measured) in [
+        (q[..left_size].chunks_exact(rank), left.chunks_exact(rank)),
+        (
+            probe[..right_size].chunks_exact(rank),
+            right.chunks_exact(rank),
+        ),
+    ] {
+        for (product, vector) in predicted.zip(measured) {
+            for component in 0..rank {
+                let difference =
+                    product[component] - singular_values[component] * vector[component];
+                residual_norms[component] = residual_norms[component].hypot(difference);
+            }
+        }
+    }
+    if residual_norms
+        .iter()
+        .chain(&singular_values)
+        .any(|value| !value.is_finite())
+    {
+        return Err(Error::Overflow("SVD residual or singular value").into());
+    }
+    let orthogonality_error =
+        orthogonality_error(&left, rank).max(orthogonality_error(&right, rank));
+    let scale = singular_values[0].max(f64::MIN_POSITIVE);
+    let converged = residual_norms
+        .iter()
+        .all(|value| value / scale <= options.tolerance);
+    Ok(TruncatedSvd {
+        singular_values,
+        left,
+        right,
+        residual_norms,
+        orthogonality_error,
+        converged,
+        power_iterations: options.power_iterations,
+        managed_bytes,
+    })
+}
+
+fn size(length: usize, width: usize) -> Result<usize, Error> {
+    length
+        .checked_mul(width)
+        .ok_or(Error::Overflow("SVD panel dimensions"))
+}
+
+fn unit_uniform(state: &mut u64) -> f64 {
+    // SplitMix64, converted to a reproducible centered uniform variate.
+    *state = state.wrapping_add(0x9e3779b97f4a7c15);
+    let mut bits = *state;
+    bits = (bits ^ (bits >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    bits = (bits ^ (bits >> 27)).wrapping_mul(0x94d049bb133111eb);
+    ((bits ^ (bits >> 31)) >> 11) as f64 * (1.0 / 9_007_199_254_740_992.0) - 0.5
+}
+
+fn orthogonalize(panel: &mut [f64], width: usize) -> Result<(), Error> {
+    for col in 0..width {
+        let original = column_norm(panel, width, col);
+        let mut norm = reorthogonalize(panel, width, col);
+        if norm <= original * (64.0 * f64::EPSILON) || norm == 0.0 {
+            // Complete a rank-deficient sketch with an orthogonal direction
+            // so zero singular components remain representable.
+            for candidate in 0..panel.len() / width {
+                for (index, row) in panel.chunks_exact_mut(width).enumerate() {
+                    row[col] = f64::from(index == candidate);
+                }
+                norm = reorthogonalize(panel, width, col);
+                if norm > 64.0 * f64::EPSILON {
+                    break;
+                }
+            }
+        }
+        if !norm.is_finite() || norm == 0.0 {
+            return Err(Error::InvalidValue("could not orthogonalize SVD sketch"));
+        }
+        for row in panel.chunks_exact_mut(width) {
+            row[col] /= norm;
+        }
+    }
+    Ok(())
+}
+
+fn column_norm(panel: &[f64], width: usize, col: usize) -> f64 {
+    panel
+        .chunks_exact(width)
+        .fold(0.0_f64, |norm, row| norm.hypot(row[col]))
+}
+
+fn reorthogonalize(panel: &mut [f64], width: usize, col: usize) -> f64 {
+    for _ in 0..2 {
+        for previous in 0..col {
+            let product: f64 = panel
+                .chunks_exact(width)
+                .map(|row| row[col] * row[previous])
+                .sum();
+            for row in panel.chunks_exact_mut(width) {
+                row[col] -= product * row[previous];
+            }
+        }
+    }
+    column_norm(panel, width, col)
+}
+
+fn orthogonality_error(panel: &[f64], width: usize) -> f64 {
+    let mut error = 0.0_f64;
+    for i in 0..width {
+        for j in 0..width {
+            let gram: f64 = panel.chunks_exact(width).map(|row| row[i] * row[j]).sum();
+            error = error.hypot(gram - f64::from(i == j));
+        }
+    }
+    error
+}

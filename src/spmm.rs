@@ -54,7 +54,7 @@ pub fn spmm<T: ExactFloat, I: Index, P: Index>(
     Ok(output)
 }
 
-fn add_scaled(dst: &mut [f64], src: &[f64], scale: f64) {
+pub(crate) fn add_scaled(dst: &mut [f64], src: &[f64], scale: f64) {
     debug_assert_eq!(dst.len(), src.len());
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     {

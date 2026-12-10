@@ -374,3 +374,17 @@ impl<T: Value, I: Index> CooMatrix<T, I> {
         })
     }
 }
+
+/// Canonical sparse matrices with a runtime-selected primitive value type.
+#[derive(Debug)]
+pub enum TypedSparseMatrix {
+    Bool(SparseMatrix<bool, u64>),
+    U8(SparseMatrix<u8, u64>),
+    U16(SparseMatrix<u16, u64>),
+    U32(SparseMatrix<u32, u64>),
+    U64(SparseMatrix<u64, u64>),
+    I32(SparseMatrix<i32, u64>),
+    I64(SparseMatrix<i64, u64>),
+    F32(SparseMatrix<f32, u64>),
+    F64(SparseMatrix<f64, u64>),
+}

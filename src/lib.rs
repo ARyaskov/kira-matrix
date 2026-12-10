@@ -14,19 +14,40 @@
 //! ```
 
 mod algebra;
+mod blocks;
+mod cast;
+mod dataset;
+pub use blocks::{SparseBlock, SparseBlocks};
+pub use cast::{ExactCast, Numeric};
+pub use dataset::{AnnotatedMatrix, AxisMetadata, MatrixLayer, MatrixState, MetadataColumn};
+#[cfg(feature = "linalg")]
+mod decomposition;
+#[cfg(feature = "linalg")]
+pub use decomposition::{PcaError, PcaResult, SvdOptions, TruncatedSvd, pca, truncated_svd};
+#[cfg(feature = "hdf5")]
+pub mod h5ad;
 #[cfg(feature = "kira")]
 pub mod integration;
 pub mod market;
 mod matrix;
+#[cfg(feature = "npz")]
+pub mod npz;
 mod number;
 mod operations;
+mod operator;
+mod pipeline;
+pub use pipeline::{Transform, TransformPlan};
 mod spmm;
 mod statistics;
 
 pub use algebra::{Arithmetic, Elementwise, ProductLimits, elementwise, matvec, spgemm};
-pub use matrix::{CooMatrix, DuplicatePolicy, Layout, Shape, SparseMatrix, SparseView, ZeroPolicy};
+pub use matrix::{
+    CooMatrix, DuplicatePolicy, Layout, Shape, SparseMatrix, SparseView, TypedSparseMatrix,
+    ZeroPolicy,
+};
 pub use number::{DType, Index, Value};
 pub use operations::{Axis, concatenate};
+pub use operator::{Centered, MatrixOperator, Scaled};
 pub use spmm::spmm;
 pub use statistics::{ExactFloat, Moments};
 

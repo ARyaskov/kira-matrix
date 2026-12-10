@@ -1,6 +1,8 @@
 //! Matrix Market coordinate exchange with exact 64-bit integer ingestion.
 
 use std::io::{self, BufRead, Read, Write};
+mod external;
+pub use external::{ExternalOptions, canonicalize_external};
 
 use crate::{
     CooMatrix, DuplicatePolicy, Error, Index, Layout, Shape, SparseMatrix, SparseView, Value,
@@ -76,6 +78,13 @@ enum Symmetry {
 }
 
 #[derive(Clone, Copy)]
+enum Field {
+    Integer,
+    Real,
+    Pattern,
+}
+
+#[derive(Clone, Copy)]
 struct Coordinates {
     shape: Shape,
     count: usize,
@@ -132,6 +141,57 @@ pub fn read_matrix_market(
     reader: impl BufRead,
     options: MarketOptions,
 ) -> Result<MarketMatrix, MarketError> {
+    let (mut lines, field, coordinates) = read_header(reader, options.max_entries)?;
+    let shape = coordinates.shape;
+    if options.layout.major_len(shape)? > options.max_major_dimension {
+        return Err(Error::LimitExceeded("Matrix Market compressed segments").into());
+    }
+    match field {
+        Field::Integer => {
+            let entries = read_entries(
+                &mut lines,
+                coordinates,
+                |lines, token| parse::<i128, _>(lines, token, "invalid integer"),
+                |value| value.checked_neg(),
+                |v| v == 0,
+            )?;
+            if entries.iter().any(|&(_, _, value)| value < 0) {
+                build(shape, entries, |v| i64::try_from(v).ok(), options).map(MarketMatrix::Integer)
+            } else {
+                build(shape, entries, |v| u64::try_from(v).ok(), options)
+                    .map(MarketMatrix::Unsigned)
+            }
+        }
+        Field::Real => {
+            let entries = read_entries(
+                &mut lines,
+                coordinates,
+                |lines, token| parse::<f64, _>(lines, token, "invalid real value"),
+                |v| Some(-v),
+                |v| v == 0.0,
+            )?;
+            build(shape, entries, Some, options).map(MarketMatrix::Real)
+        }
+        Field::Pattern => {
+            let entries = read_entries(
+                &mut lines,
+                coordinates,
+                |lines, token| {
+                    if token.is_some() {
+                        Err(lines.error("pattern record requires exactly two coordinates"))
+                    } else {
+                        Ok(true)
+                    }
+                },
+                |_| None,
+                |v| !v,
+            )?;
+            build(shape, entries, Some, options).map(MarketMatrix::Pattern)
+        }
+    }
+}
+
+fn read_header<R: BufRead>(reader: R, limit: usize) -> Result<Header<R>, MarketError> {
     let mut lines = Lines {
         input: reader,
         line: 0,
@@ -148,11 +208,16 @@ pub fn read_matrix_market(
     {
         return Err(lines.error("expected a Matrix Market coordinate matrix"));
     }
-    let field = words.next().ok_or_else(|| lines.error("missing field"))?;
+    let field = match words.next() {
+        Some("integer") => Field::Integer,
+        Some("real") => Field::Real,
+        Some("pattern") => Field::Pattern,
+        _ => return Err(lines.error("supported coordinate fields are integer, real, and pattern")),
+    };
     let symmetry = match words.next() {
         Some("general") => Symmetry::General,
         Some("symmetric") => Symmetry::Symmetric,
-        Some("skew-symmetric") if field != "pattern" => Symmetry::Skew,
+        Some("skew-symmetric") if !matches!(field, Field::Pattern) => Symmetry::Skew,
         _ => return Err(lines.error("unsupported symmetry for this coordinate field")),
     };
     if words.next().is_some() {
@@ -171,65 +236,23 @@ pub fn read_matrix_market(
     if symmetry != Symmetry::General && rows != cols {
         return Err(lines.error("symmetric matrix must be square"));
     }
-    if count > options.max_entries {
+    if count > limit {
         return Err(Error::LimitExceeded("Matrix Market stored entries").into());
     }
     let shape = Shape::new(rows, cols);
-    if options.layout.major_len(shape)? > options.max_major_dimension {
-        return Err(Error::LimitExceeded("Matrix Market compressed segments").into());
-    }
-
-    let coordinates = Coordinates {
-        shape,
-        count,
-        symmetry,
-        limit: options.max_entries,
-    };
-    match field {
-        "integer" => {
-            let entries = read_entries(
-                &mut lines,
-                coordinates,
-                |lines, token| parse::<i128, _>(lines, token, "invalid integer"),
-                |value| value.checked_neg(),
-                |v| v == 0,
-            )?;
-            if entries.iter().any(|&(_, _, value)| value < 0) {
-                build(shape, entries, |v| i64::try_from(v).ok(), options).map(MarketMatrix::Integer)
-            } else {
-                build(shape, entries, |v| u64::try_from(v).ok(), options)
-                    .map(MarketMatrix::Unsigned)
-            }
-        }
-        "real" => {
-            let entries = read_entries(
-                &mut lines,
-                coordinates,
-                |lines, token| parse::<f64, _>(lines, token, "invalid real value"),
-                |v| Some(-v),
-                |v| v == 0.0,
-            )?;
-            build(shape, entries, Some, options).map(MarketMatrix::Real)
-        }
-        "pattern" => {
-            let entries = read_entries(
-                &mut lines,
-                coordinates,
-                |lines, token| {
-                    if token.is_some() {
-                        Err(lines.error("pattern record requires exactly two coordinates"))
-                    } else {
-                        Ok(true)
-                    }
-                },
-                |_| None,
-                |v| !v,
-            )?;
-            build(shape, entries, Some, options).map(MarketMatrix::Pattern)
-        }
-        _ => Err(lines.error("supported coordinate fields are integer, real, and pattern")),
-    }
+    Ok((
+        lines,
+        field,
+        Coordinates {
+            shape,
+            count,
+            symmetry,
+            limit,
+        },
+    ))
 }
+
+type Header<R> = (Lines<R>, Field, Coordinates);
 
 fn parse<T: std::str::FromStr, R: BufRead>(
     lines: &Lines<R>,
@@ -244,19 +267,42 @@ fn parse<T: std::str::FromStr, R: BufRead>(
 fn read_entries<T: Copy, R: BufRead>(
     lines: &mut Lines<R>,
     coordinates: Coordinates,
-    mut value: impl FnMut(&Lines<R>, Option<&str>) -> Result<T, MarketError>,
+    value: impl FnMut(&Lines<R>, Option<&str>) -> Result<T, MarketError>,
     negate: impl Fn(T) -> Option<T>,
     zero: impl Fn(T) -> bool,
 ) -> Result<Vec<(u64, u64, T)>, MarketError> {
+    // Allocate on demand for truthful and truncated input alike.
+    let mut entries = Vec::new();
+    visit_entries(
+        lines,
+        coordinates,
+        value,
+        negate,
+        zero,
+        |row, col, value| {
+            entries.try_reserve(1).map_err(|_| Error::Allocation)?;
+            entries.push((row, col, value));
+            Ok(())
+        },
+    )?;
+    Ok(entries)
+}
+
+fn visit_entries<T: Copy, R: BufRead>(
+    lines: &mut Lines<R>,
+    coordinates: Coordinates,
+    mut value: impl FnMut(&Lines<R>, Option<&str>) -> Result<T, MarketError>,
+    negate: impl Fn(T) -> Option<T>,
+    zero: impl Fn(T) -> bool,
+    mut visit: impl FnMut(u64, u64, T) -> Result<(), MarketError>,
+) -> Result<(), MarketError> {
     let Coordinates {
         shape,
         count,
         symmetry,
         limit,
     } = coordinates;
-    // Allocate on demand so a truncated file with a large declared record
-    // count does not force allocation before any coordinates can be read.
-    let mut entries = Vec::new();
+    let mut visited = 0;
     for _ in 0..count {
         if !lines.next_record()? {
             return Err(lines.error("fewer records than declared"));
@@ -279,26 +325,24 @@ fn read_entries<T: Copy, R: BufRead>(
             return Err(lines.error("skew-symmetric diagonal must be zero"));
         }
         let additional = 1 + usize::from(reflected);
-        if additional > limit - entries.len() {
+        if additional > limit - visited {
             return Err(Error::LimitExceeded("expanded Matrix Market entries").into());
         }
-        entries
-            .try_reserve(additional)
-            .map_err(|_| Error::Allocation)?;
-        entries.push((row - 1, col - 1, value));
+        visited += additional;
+        visit(row - 1, col - 1, value)?;
         if reflected {
             let mirrored = if symmetry == Symmetry::Skew {
                 negate(value).ok_or(Error::Overflow("skew-symmetric reflection"))?
             } else {
                 value
             };
-            entries.push((col - 1, row - 1, mirrored));
+            visit(col - 1, row - 1, mirrored)?;
         }
     }
     if lines.next_record()? {
         return Err(lines.error("more records than declared"));
     }
-    Ok(entries)
+    Ok(())
 }
 
 fn build<T: Value, U>(
@@ -378,4 +422,114 @@ pub fn write_matrix_market<T: MarketValue, I: Index, P: Index>(
         }
     }
     Ok(())
+}
+
+/// A whole-file sum, with 128-bit integer accumulation for streaming input.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum StreamSum {
+    Integer(i128),
+    Real(f64),
+}
+
+impl std::fmt::Display for StreamSum {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Integer(value) => write!(f, "{value}"),
+            Self::Real(value) => write!(f, "{value}"),
+        }
+    }
+}
+
+/// Reduces a general coordinate stream in constant managed memory. Coordinates
+/// must be strictly increasing in the specified traversal order. Duplicates
+/// and symmetric encodings require canonicalization before this operation.
+pub fn stream_matrix_market_sum(
+    reader: impl BufRead,
+    layout: Layout,
+    max_records: usize,
+) -> Result<StreamSum, MarketError> {
+    let (mut lines, field, coordinates) = read_header(reader, max_records)?;
+    if coordinates.symmetry != Symmetry::General {
+        return Err(lines.error("streaming sum requires a general coordinate matrix"));
+    }
+    let mut previous = None;
+    let mut validate_order = |row, col| {
+        let coordinate = layout.order(row, col);
+        if previous.is_some_and(|last| last >= coordinate) {
+            return Err(Error::InvalidStructure(
+                "streaming coordinates must be strictly increasing in the requested order",
+            ));
+        }
+        previous = Some(coordinate);
+        Ok(())
+    };
+    match field {
+        Field::Integer => {
+            let mut total = 0_i128;
+            let mut negative = false;
+            let mut unsigned_only = false;
+            visit_entries(
+                &mut lines,
+                coordinates,
+                |lines, token| parse::<i128, _>(lines, token, "invalid integer"),
+                |v| v.checked_neg(),
+                |v| v == 0,
+                |row, col, value| {
+                    validate_order(row, col)?;
+                    negative |= value < 0;
+                    unsigned_only |= value > i64::MAX as i128;
+                    if value < i64::MIN as i128
+                        || value > u64::MAX as i128
+                        || (negative && unsigned_only)
+                    {
+                        return Err(Error::InvalidValue(
+                            "integer values require a common i64 or u64 representation",
+                        )
+                        .into());
+                    }
+                    total = total
+                        .checked_add(value)
+                        .ok_or(Error::Overflow("streaming integer sum"))?;
+                    Ok(())
+                },
+            )?;
+            Ok(StreamSum::Integer(total))
+        }
+        Field::Real => {
+            let mut total = 0.0_f64;
+            visit_entries(
+                &mut lines,
+                coordinates,
+                |lines, token| parse::<f64, _>(lines, token, "invalid real value"),
+                |v| Some(-v),
+                |v| v == 0.0,
+                |row, col, value| {
+                    validate_order(row, col)?;
+                    if !value.is_finite() {
+                        return Err(Error::InvalidValue("nonfinite coordinate value").into());
+                    }
+                    total = total.add(value)?;
+                    Ok(())
+                },
+            )?;
+            Ok(StreamSum::Real(total))
+        }
+        Field::Pattern => {
+            visit_entries(
+                &mut lines,
+                coordinates,
+                |lines, token| {
+                    if token.is_some() {
+                        Err(lines.error("pattern record requires exactly two coordinates"))
+                    } else {
+                        Ok(true)
+                    }
+                },
+                |_| None,
+                |v| !v,
+                |row, col, _| Ok(validate_order(row, col)?),
+            )?;
+            Ok(StreamSum::Integer(coordinates.count as i128))
+        }
+    }
 }

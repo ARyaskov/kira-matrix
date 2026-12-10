@@ -47,11 +47,13 @@ pub fn shared_cache_owned(
 pub struct ExpressionView<'a> {
     pub shape: Shape,
     pub data: &'a [f32],
+    pub mode: kira_shared_sc_cache::ExprCacheMode,
 }
 
 pub fn expression(cache: &kira_shared_sc_cache::ExprBinMmap) -> ExpressionView<'_> {
     ExpressionView {
         shape: Shape::new(cache.genes as u64, cache.samples as u64),
         data: cache.values(),
+        mode: cache.mode,
     }
 }

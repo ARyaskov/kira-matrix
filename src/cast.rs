@@ -1,0 +1,111 @@
+use crate::{Error, ExactFloat, Index, SparseMatrix, SparseView, Transform};
+
+/// An exact intermediate for the supported primitive values.
+#[derive(Clone, Copy, Debug)]
+pub enum Numeric {
+    Integer(i128),
+    Float(f64),
+}
+
+/// Checked dtype conversions for the supported primitive matrix values.
+pub trait ExactCast: ExactFloat {
+    fn numeric(self) -> Numeric;
+    fn from_numeric(value: Numeric) -> Result<Self, Error>;
+}
+
+const CONVERSION: Error =
+    Error::InvalidValue("value cannot be represented exactly in the target dtype");
+
+impl Numeric {
+    fn to_integer(self) -> Result<i128, Error> {
+        match self {
+            Self::Integer(value) => Ok(value),
+            Self::Float(value)
+                if value.is_finite()
+                    && value.fract() == 0.0
+                    && value >= i64::MIN as f64
+                    && value < 18_446_744_073_709_551_616.0 =>
+            {
+                Ok(value as i128)
+            }
+            Self::Float(_) => Err(CONVERSION),
+        }
+    }
+
+    fn to_float(self) -> Result<f64, Error> {
+        match self {
+            Self::Float(value) if value.is_finite() => Ok(value),
+            Self::Float(_) => Err(CONVERSION),
+            Self::Integer(value) if value < 0 => {
+                i64::try_from(value).map_err(|_| CONVERSION)?.exact_f64()
+            }
+            Self::Integer(value) => u64::try_from(value).map_err(|_| CONVERSION)?.exact_f64(),
+        }
+    }
+}
+
+macro_rules! integer {
+    ($($ty:ty),+) => {$(
+        impl ExactCast for $ty {
+            fn numeric(self) -> Numeric { Numeric::Integer(i128::from(self)) }
+            fn from_numeric(value: Numeric) -> Result<Self, Error> {
+                Self::try_from(value.to_integer()?).map_err(|_| CONVERSION)
+            }
+        }
+    )+};
+}
+integer!(u8, u16, u32, u64, i32, i64);
+
+impl ExactCast for bool {
+    fn numeric(self) -> Numeric {
+        Numeric::Integer(i128::from(self))
+    }
+    fn from_numeric(value: Numeric) -> Result<Self, Error> {
+        match value.to_integer()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(CONVERSION),
+        }
+    }
+}
+
+impl ExactCast for f64 {
+    fn numeric(self) -> Numeric {
+        Numeric::Float(self)
+    }
+    fn from_numeric(value: Numeric) -> Result<Self, Error> {
+        value.to_float()
+    }
+}
+
+impl ExactCast for f32 {
+    fn numeric(self) -> Numeric {
+        Numeric::Float(f64::from(self))
+    }
+    fn from_numeric(value: Numeric) -> Result<Self, Error> {
+        let value = value.to_float()?;
+        let narrowed = value as Self;
+        if f64::from(narrowed) == value {
+            Ok(narrowed)
+        } else {
+            Err(CONVERSION)
+        }
+    }
+}
+
+impl<T: ExactCast, I: Index, P: Index> SparseView<'_, T, I, P> {
+    /// Converts all values exactly and retains the sparse structure.
+    pub fn cast<U: ExactCast>(self) -> Result<SparseMatrix<U, I, P>, Error> {
+        self.map_zero_preserving(|value| U::from_numeric(value.numeric()))
+    }
+
+    /// Scales stored values after an exact conversion to f64.
+    pub fn scale(self, factor: f64) -> Result<SparseMatrix<f64, I, P>, Error> {
+        crate::pipeline::apply_single(self, Transform::Scale(factor))
+    }
+
+    /// Clips stored values to an interval containing zero.
+    pub fn clip(self, min: f64, max: f64) -> Result<SparseMatrix<f64, I, P>, Error> {
+        crate::pipeline::apply_single(self, Transform::Clip { min, max })
+    }
+}

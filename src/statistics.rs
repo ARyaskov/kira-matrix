@@ -140,25 +140,11 @@ impl<T: ExactFloat, I: Index, P: Index> SparseView<'_, T, I, P> {
     }
 
     pub fn log1p(self) -> Result<crate::SparseMatrix<f64, I, P>, Error> {
-        self.map_zero_preserving(|value| {
-            let value = value.exact_f64()?;
-            if value <= -1.0 {
-                return Err(Error::InvalidValue("log1p requires values greater than -1"));
-            }
-            Ok(value.ln_1p())
-        })
+        crate::pipeline::apply_single(self, crate::Transform::Log1p)
     }
 
     pub fn sqrt(self) -> Result<crate::SparseMatrix<f64, I, P>, Error> {
-        self.map_zero_preserving(|value| {
-            let value = value.exact_f64()?;
-            if value < 0.0 {
-                return Err(Error::InvalidValue(
-                    "square root requires nonnegative values",
-                ));
-            }
-            Ok(value.sqrt())
-        })
+        crate::pipeline::apply_single(self, crate::Transform::Sqrt)
     }
 
     /// Scales each nonnegative row to a target sum, preserving empty rows.
@@ -198,5 +184,105 @@ impl<T: ExactFloat, I: Index, P: Index> SparseView<'_, T, I, P> {
             crate::DuplicatePolicy::Reject,
             crate::ZeroPolicy::Keep,
         )
+    }
+}
+
+impl<T: ExactFloat, I: Index, P: Index> SparseView<'_, T, I, P> {
+    /// Computes KIRA's native smoothed TF-IDF, with observations on rows.
+    /// Formula: scale * (x / row_sum) * (1 + ln((1 + rows) / (1 + df))).
+    pub fn tfidf(self, scale: f64) -> Result<crate::SparseMatrix<f64, u64>, Error> {
+        if !scale.is_finite() || scale <= 0.0 {
+            return Err(Error::InvalidValue(
+                "TF-IDF scale must be finite and positive",
+            ));
+        }
+        let shape = self.shape();
+        let rows = usize::try_from(shape.rows).map_err(|_| Error::Overflow("TF-IDF rows"))?;
+        let cols = usize::try_from(shape.cols).map_err(|_| Error::Overflow("TF-IDF columns"))?;
+        let mut sums = filled(rows, 0.0_f64)?;
+        let mut frequencies = filled(cols, 0_u64)?;
+        for (row, col, value) in self.entries() {
+            let value = value.exact_f64()?;
+            if value < 0.0 {
+                return Err(Error::InvalidValue("TF-IDF requires nonnegative values"));
+            }
+            sums[row as usize] = sums[row as usize].add(value)?;
+            frequencies[col as usize] += u64::from(value > 0.0);
+        }
+        let mut entries = crate::capacity(self.nnz())?;
+        for (row, col, value) in self.entries() {
+            let value = value.exact_f64()?;
+            if value == 0.0 {
+                continue;
+            }
+            let idf =
+                1.0 + ((1.0 + shape.rows as f64) / (1.0 + frequencies[col as usize] as f64)).ln();
+            let value = (value / sums[row as usize]) * idf * scale;
+            entries.push((row, col, value));
+        }
+        crate::CooMatrix::new(shape, entries)?.compress(
+            self.layout(),
+            crate::DuplicatePolicy::Reject,
+            crate::ZeroPolicy::Drop,
+        )
+    }
+}
+
+impl<T: ExactFloat, I: Index, P: Index> SparseView<'_, T, I, P> {
+    /// Linear-interpolated per-axis quantiles, including implicit zeros.
+    /// Empty segments on a nonempty axis yield zero.
+    pub fn quantile(self, axis: Axis, q: f64) -> Result<Vec<Option<f64>>, Error> {
+        if !q.is_finite() || !(0.0..=1.0).contains(&q) {
+            return Err(Error::InvalidValue("quantile must be between zero and one"));
+        }
+        let layout = match axis {
+            Axis::Rows => crate::Layout::Csr,
+            Axis::Columns => crate::Layout::Csc,
+        };
+        if self.layout() != layout {
+            let converted = self.to_layout::<I, P>(layout)?;
+            return converted.view().quantile(axis, q);
+        }
+        let (_, length) = axis.order(self.shape().rows, self.shape().cols);
+        let mut result = crate::capacity(self.indptr().len() - 1)?;
+        if length == 0 {
+            result.resize(self.indptr().len() - 1, None);
+            return Ok(result);
+        }
+        let position = (length - 1).exact_f64()? * q;
+        let lower_rank = position.floor() as u64;
+        let upper_rank = position.ceil() as u64;
+        let weight = position.fract();
+        let mut values = Vec::new();
+        for major in 0..self.indptr().len() - 1 {
+            let (_, segment) = self.segment(major).expect("validated segment");
+            values.clear();
+            values
+                .try_reserve(segment.len())
+                .map_err(|_| Error::Allocation)?;
+            for &value in segment {
+                values.push(value.exact_f64()?);
+            }
+            values.sort_unstable_by(f64::total_cmp);
+            let zeros = length - values.len() as u64;
+            let negative = values.partition_point(|&value| value < 0.0) as u64;
+            let lookup = |rank| {
+                if rank < negative {
+                    values[rank as usize]
+                } else if rank - negative < zeros {
+                    0.0
+                } else {
+                    values[(rank - zeros) as usize]
+                }
+            };
+            let lower = lookup(lower_rank);
+            let upper = lookup(upper_rank);
+            result.push(Some(if lower_rank == upper_rank {
+                lower
+            } else {
+                lower * (1.0 - weight) + upper * weight
+            }));
+        }
+        Ok(result)
     }
 }
