@@ -1,0 +1,5 @@
+# GitHub's hosted runner reference lists these labels before actionlint's list.
+self-hosted-runner:
+  labels:
+    - ubuntu-26.04
+    - ubuntu-26.04-arm

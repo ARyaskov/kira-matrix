@@ -1,1 +1,49 @@
 # kira-matrix
+
+Sparse numerical computing in Rust for count matrices, scientific data, and the KIRA ecosystem.
+
+The library provides typed COO, CSR and CSC storage, borrowed views, exact integer reductions, sparse algebra, transforms, and matrix-free decompositions. The CLI works directly with Matrix Market, SciPy NPZ and existing KIRA cache files. An optional feature adds lossless reads of supported sparse AnnData H5AD slots.
+
+## Build and use
+
+The toolchain is pinned to Rust 1.100.1 and uses Edition 2024. Run on 64-bit x86 with AVX2 and operating-system AVX support, or on AArch64 with Advanced SIMD, including Apple M1. The target machine should have at least 4 GiB of RAM. Inputs and workspace still need to fit the selected operation and resource limits.
+
+```sh
+cargo install --path . --locked
+cargo install --path . --locked --features hdf5
+```
+
+```sh
+kira-matrix inspect --input counts.mtx
+kira-matrix convert --input counts.mtx --output counts.npz --storage csc
+kira-matrix sum --input kira-organelle.bin --axis rows
+kira-matrix sum --input ordered.mtx --stream-order csr
+kira-matrix canonicalize --external --input unsorted.mtx --output ordered.mtx
+kira-matrix aggregate --input counts.npz --groups group-ids.txt --group-count 3 --output grouped.npz
+kira-matrix spgemm --input left.npz --right right.mtx --max-row-candidates 10000 --output product.npz
+kira-matrix run --input counts.npz --operations scale:0.01,log1p --output transformed.npz
+kira-matrix pca --input transformed.npz --rank 10 --memory-bytes 1073741824
+kira-matrix select-layer --input experiment.h5ad --layer counts --output layer.npz
+```
+
+Use `kira-matrix --help` for commands and option defaults. Matrix Market coordinates are one-based in the file. Rust coordinates, CLI selections and grouping IDs are zero-based. KIRA cache rows are features and its columns are cells. Direct AnnData input has observations on rows and variables on columns.
+
+```rust
+use kira_matrix::{Axis, CooMatrix, DuplicatePolicy, Layout, Shape, ZeroPolicy};
+
+let matrix = CooMatrix::new(
+    Shape::new(2, 3),
+    vec![(0_u32, 2, 9_u64), (1, 0, 9_007_199_254_740_993)],
+)?
+.compress(Layout::Csr, DuplicatePolicy::Reject, ZeroPolicy::Keep)?;
+
+assert_eq!(matrix.view().sums(Axis::Rows)?, [9, 9_007_199_254_740_993]);
+assert_eq!(matrix.view().transpose().shape(), Shape::new(3, 2));
+# Ok::<(), kira_matrix::Error>(())
+```
+
+KIRA cache summation uses borrowed disk mappings. Streaming Matrix Market summation uses one bounded text buffer and works on general files with strictly ordered unique coordinates. External merge sorting canonicalizes unordered general coordinates under a scratch-space limit. Other operations can materialize sparse inputs or dense output panels and have operation-specific limits.
+
+A single x86_64 reference run on an Intel Core i7-12700 reduced 800,000 stored entries into 100,000 row sums in 2.948 ms. See the [benchmark record](docs/BENCHMARKS.md) for the dataset and other measured operations.
+
+The [compatibility guide](docs/COMPATIBILITY.md) records supported formats and the gaps in AnnData, R Matrix, BPCells and out-of-core support. The [engineering report](docs/ENGINEERING_REPORT.md) records verification, benchmark scope and release readiness.

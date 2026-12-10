@@ -1,0 +1,187 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Match tag and toolchain
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import subprocess
+          import tomllib
+          with open("Cargo.toml", "rb") as source:
+              version = tomllib.load(source)["package"]["version"]
+          tag = os.environ["GITHUB_REF_NAME"]
+          if not re.fullmatch(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", tag):
+              raise SystemExit(f"Invalid stable release tag {tag!r}")
+          if tag != f"v{version}":
+              raise SystemExit(f"Tag {tag!r} does not match Cargo version {version!r}")
+          if subprocess.check_output(["rustc", "--version"], text=True).split()[1] != "1.100.1":
+              raise SystemExit("Release requires exactly Rust 1.100.1")
+          PY
+      - run: cargo fmt --all --check
+      - run: cargo clippy --locked --all-features --all-targets -- -D warnings
+      - run: cargo clippy --locked --no-default-features --all-targets -- -D warnings
+      - run: cargo test --locked --all-features --release
+      - run: cargo test --locked --no-default-features
+      - run: cargo package --locked
+  compatibility:
+    uses: ./.github/workflows/compatibility.yml
+  security:
+    uses: ./.github/workflows/security.yml
+  build:
+    needs: [validate, compatibility, security]
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-26.04
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-26.04
+            target: x86_64-unknown-linux-musl
+          - os: ubuntu-26.04-arm
+            target: aarch64-unknown-linux-gnu
+          - os: ubuntu-26.04-arm
+            target: aarch64-unknown-linux-musl
+          - os: windows-2025
+            target: x86_64-pc-windows-msvc
+            extension: .exe
+          - os: macos-26-intel
+            target: x86_64-apple-darwin
+          - os: macos-26
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.os }}
+    env:
+      TARGET: ${{ matrix.target }}
+      BINARY_EXTENSION: ${{ matrix.extension }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build target
+        shell: bash
+        run: |
+          rustup target add "$TARGET"
+          cargo build --locked --release --target "$TARGET"
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14'
+      - name: Smoke-test and package
+        shell: bash
+        run: |
+          python scripts/generate_sbom.py "dist/kira-matrix-$TARGET.cdx.json" \
+            --target "$TARGET" --notices target/THIRD_PARTY_NOTICES.txt
+          python scripts/package_release.py --tag "$GITHUB_REF_NAME" --target "$TARGET" \
+            --binary "target/$TARGET/release/kira-matrix$BINARY_EXTENSION" --output dist \
+            --notices target/THIRD_PARTY_NOTICES.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kira-matrix-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+  publish:
+    needs: build
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    environment: crates-io
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: kira-matrix-*
+          path: dist
+          merge-multiple: true
+      - name: Verify archives and create a draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          (cd dist && sha256sum --check ./*.sha256)
+          if ! gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release create "$GITHUB_REF_NAME" --verify-tag --draft --generate-notes
+          fi
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: 'dist/*'
+      - name: Upload verified files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          existing="$(mktemp -d)"
+          for asset in dist/*; do
+            name="${asset##*/}"
+            if gh release download "$GITHUB_REF_NAME" --pattern "$name" --dir "$existing" >/dev/null 2>&1; then
+              cmp "$asset" "$existing/$name"
+            else
+              gh release upload "$GITHUB_REF_NAME" "$asset"
+            fi
+          done
+      - name: Check whether the immutable crate version exists
+        id: registry
+        shell: bash
+        run: |
+          mkdir -p target
+          status="$(curl --silent --show-error --retry 2 --output target/crates-index.jsonl --write-out '%{http_code}' \
+            -H 'User-Agent: kira-matrix release workflow' https://index.crates.io/ki/ra/kira-matrix)"
+          case "$status" in
+            200) ;;
+            404) echo "exists=false" >> "$GITHUB_OUTPUT"; exit 0 ;;
+            *) echo "Unexpected crates.io status $status" >&2; exit 1 ;;
+          esac
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import subprocess
+
+          version = os.environ["GITHUB_REF_NAME"].removeprefix("v")
+          candidates = [json.loads(line) for line in Path("target/crates-index.jsonl").read_text().splitlines()]
+          published = next((entry for entry in candidates if entry["vers"] == version), None)
+          if published is not None:
+              subprocess.run(["cargo", "package", "--locked", "--no-verify"], check=True)
+              with Path(f"target/package/kira-matrix-{version}.crate").open("rb") as archive:
+                  checksum = hashlib.file_digest(archive, "sha256").hexdigest()
+              if published["yanked"] or published["cksum"] != checksum:
+                  raise SystemExit("Existing crate version is yanked or differs from the candidate")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write(f"exists={str(published is not None).lower()}\n")
+          PY
+      - if: steps.registry.outputs.exists == 'false'
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+        id: auth
+      - if: steps.registry.outputs.exists == 'false'
+        run: cargo publish --locked
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+      - run: gh release edit "$GITHUB_REF_NAME" --draft=false
+        env:
+          GH_TOKEN: ${{ github.token }}

@@ -1,0 +1,22 @@
+[features]
+kira = "Default; upstream KIRA ingestion and memory mappings"
+linalg = "Default; lazy matrix operators with PCA, SVD and LSI"
+npz = "Default; SciPy sparse archives"
+hdf5 = "Optional; exact sparse H5AD input and upstream HDF5 ingestion"
+
+[cli]
+inspection = ["inspect", "shape", "validate"]
+exchange = ["convert", "export", "canonicalize", "cast", "transpose"]
+selection = ["slice", "select", "subset", "reindex", "reorder", "vstack", "hstack", "rbind", "cbind"]
+arithmetic = ["add", "subtract", "multiply", "scale", "matmul", "matvec", "spmm", "spgemm", "crossprod", "tcrossprod"]
+statistics = ["stats", "sum", "mean", "variance", "std", "min", "max", "nnz", "count-nonzero", "quantile", "median"]
+aggregation = ["aggregate", "groupby", "pseudobulk"]
+transformations = ["eliminate-zeros", "binarize", "clip", "normalize", "log1p", "sqrt", "tfidf"]
+decomposition = ["pca", "svd", "lsi"]
+metadata = ["obs", "var", "layers", "select-layer"]
+pipeline = ["run", "explain"]
+
+[limits]
+h5ad = "Read-only canonical sparse matrix slots and text axis indexes"
+out_of_core = "Read-only KIRA mappings, borrowed compressed blocks, ordered Matrix Market total and bounded external canonicalization"
+metadata = "Independent same-dtype Rust layers, typed axis annotations and sparse missing mask"

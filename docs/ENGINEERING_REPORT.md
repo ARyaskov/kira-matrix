@@ -1,0 +1,33 @@
+# Engineering report
+
+## Implementation
+
+The project is a single Rust 2024 library and CLI pinned to 1.100.1. The numerical layer provides typed COO, CSR and CSC, validated borrowed views, sparse block iteration, independent offsets and index widths, layout conversion, selection and reindexing, stacking, reductions and sparse algebra. Kernels return structured errors. Explicit zeros remain structural entries until eliminated. Masked measurements and optional metadata fields retain a separate missing state.
+
+See [feature inventory](FEATURES.toml) for commands and build features, [matrix model](MATRIX_MODEL.md) for invariants, [algorithm notes](ALGORITHMS.md) for construction, transpose, statistics, arithmetic and SIMD, and [KIRA integration](KIRA_INTEGRATION.md) for inspected upstream revisions and migration boundaries.
+
+## Numerical evidence
+
+Compact integer values widen to checked 64-bit accumulation for ordinary count reductions, grouping and products. Streamed integer totals use checked i128. Explicit dtype conversion rejects unrepresentable values. Floating operations accumulate in deterministic traversal order. Matrix products have configurable fill and work limits. Stable moments account for implicit zeros, and clipped or fused value operations preserve mathematical zero.
+
+The native release suite passed 28 integration tests and a Rustdoc example. Two additional parser tests passed 32,768 deterministic mutations each. The native host tests cover array validation, count exactness above 2^53, offsets and large coordinates, matrix-selection semantics, KIRA binary reads, a dense oracle for generated sparse products, and analytic PCA/SVD validation. The AVX2 SpMM path is exercised with full vectors and tails. The NEON implementation is compiled on the AArch64 target without native runtime evidence on the local host. See [decomposition details](PCA_SVD_LSI.md).
+
+## Interoperability
+
+SciPy 1.18.1 with NumPy 2.5.5 passed 36 format round trips and separate duplicate and f32 checks. AnnData 0.14.0 with h5py 3.16.0 passed gzip-compressed X, counts layer, raw/X and label checks. Matrix Market, supported SciPy sparse NPZ archives, published KIRA count cache v1 and dense expression cache v1 are supported at the levels described in [compatibility](COMPATIBILITY.md). AnnData sparse slot ingestion preserves primitive values and independent layer patterns. Whole-dataset H5AD writes, Zarr, R Matrix object transport, BPCells comparisons and complete biological metadata round trips remain open. No external KIRA repositories were changed.
+
+## Performance and memory
+
+The [benchmark record](BENCHMARKS.md) documents measured reference results, data, CPU and limitations. The in-memory kernels are currently single-threaded. Streamed Matrix Market sums, external coordinate canonicalization and existing KIRA mappings cover limited out-of-core paths. Disk-backed concatenation, multithreaded scaling measurements, custom compressed formats and end-to-end time and RSS benchmarks on real biological workloads remain open.
+
+## Security and release
+
+CI covers pinned Rust builds, format, Clippy, tests, Rustdoc, compatibility, security and package inspection. Cargo-audit 0.23.0 and cargo-deny reported no advisory failures for the final lockfile. Cargo-deny also passed all-feature bans, license and source policy with warnings about dependency versions and unused license allowances. The HDF5 license allowance is pinned to the inspected native source package version. The initial faer projection dependency was replaced by nalgebra 0.35.0 after RustSec reported an unmaintained transitive macro. Publishing is gated by audit and validation. Actionlint 1.7.12 passed for all configured workflows. The Linux x86_64 GNU archive passed an exact-count smoke test and SHA-256 verification. Its CycloneDX SBOM passed the 1.7.2 schema and dependency graph checks for 79 locked components. The local work does not create tags or publish artifacts. See [security policy](../SECURITY.md) and [release configuration](RELEASING.md). The hosted target matrix, sanitizer and Miri runs, R/BPCells tests and full production distribution are not demonstrated here.
+
+## Local commit sequence
+
+- `7fd18b1` adds typed matrix storage, invariant checks and the pinned toolchain.
+- `4231f61` adds sparse numerical algorithms and the AVX2 and NEON kernels.
+- `3d02440` adds the first Matrix Market CLI and KIRA cache adapters.
+- `b5c34cb` adds sparse interchange, exact casts, external sorting, annotation, decompositions and numerical coverage.
+- The final documentation and workflow commit records the release procedures, measurements and remaining scope.

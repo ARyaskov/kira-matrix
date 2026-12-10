@@ -1,0 +1,28 @@
+name: Reference compatibility
+
+on:
+  pull_request:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  scipy:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14'
+      - run: python -m pip install numpy==2.5.5 scipy==1.18.1 h5py==3.16.0 anndata==0.14.0
+      - run: cargo build --locked --release --all-features
+      - run: python scripts/check_scipy.py target/release/kira-matrix
+      - run: python scripts/check_anndata.py target/release/kira-matrix
