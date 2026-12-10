@@ -778,6 +778,8 @@ dependencies = [
  "kira-scio",
  "kira-shared-sc-cache",
  "nalgebra",
+ "ndarray",
+ "rayon",
  "serde_json",
  "tempfile",
  "zarrs",

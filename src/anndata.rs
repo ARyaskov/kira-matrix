@@ -1,6 +1,6 @@
 //! Complete AnnData dataset transfer and axis-aware selection.
 
-use std::{collections::BTreeMap, fs, path::Path};
+use std::{fs, num::NonZeroUsize, path::Path};
 
 #[cfg(feature = "zarr")]
 use std::io;
@@ -9,7 +9,9 @@ use serde_json::Value as Json;
 
 #[cfg(feature = "hdf5")]
 mod hdf5;
+mod portable;
 mod select;
+mod stream;
 #[cfg(feature = "zarr")]
 mod zarr;
 
@@ -19,16 +21,7 @@ pub type TransferError = Box<dyn std::error::Error + Send + Sync>;
 
 type Attrs = serde_json::Map<String, Json>;
 
-struct Node {
-    attrs: Attrs,
-    kind: Kind,
-}
-
-enum Kind {
-    Group(BTreeMap<String, Node>),
-    Array(Array),
-}
-
+#[cfg(feature = "hdf5")]
 struct Array {
     shape: Vec<usize>,
     data: ArrayData,
@@ -47,11 +40,17 @@ macro_rules! array_types {
 
 macro_rules! declare_arrays {
     ([]; $(($variant:ident, $ty:ty, $zarr:ident)),+) => {
-        enum ArrayData { $($variant(Vec<$ty>)),+ }
+        enum ArrayData {
+            $($variant(Vec<$ty>)),+,
+            Record { fields: Vec<(String, ArrayData)>, len: usize },
+        }
 
         impl ArrayData {
             fn len(&self) -> usize {
-                match self { $(Self::$variant(values) => values.len()),+ }
+                match self {
+                    $(Self::$variant(values) => values.len()),+,
+                    Self::Record { len, .. } => *len,
+                }
             }
         }
     };
@@ -74,14 +73,35 @@ pub fn transcode(
     destination: &Path,
     destination_format: AnnDataFormat,
 ) -> Result<(), TransferError> {
-    let root = read(source, source_format)?;
-    publish(
+    transcode_with_block(
         source,
         source_format,
         destination,
         destination_format,
-        &root,
+        NonZeroUsize::new(65_536).unwrap(),
     )
+}
+
+/// Transfers a dataset in rectangular blocks capped at the given element count.
+///
+/// Native codec buffers, metadata and variable-length values have separate costs.
+pub fn transcode_with_block(
+    source: &Path,
+    source_format: AnnDataFormat,
+    destination: &Path,
+    destination_format: AnnDataFormat,
+    block_entries: NonZeroUsize,
+) -> Result<(), TransferError> {
+    with_codec_pool([source_format, destination_format], || {
+        let root = open_stream(source, source_format)?;
+        publish_staged(
+            source,
+            source_format,
+            destination,
+            destination_format,
+            |path| transfer(root, path, destination_format, block_entries),
+        )
+    })
 }
 
 /// Selects observations and variables, updating all aligned dataset components.
@@ -94,58 +114,99 @@ pub fn select_axes(
     cols: AxisSelection<'_>,
     limits: SelectionLimits,
 ) -> Result<(), TransferError> {
-    let mut root = read(source, source_format)?;
-    select::select(&mut root, rows, cols, limits)?;
-    publish(
+    select_axes_with_block(
         source,
         source_format,
         destination,
         destination_format,
-        &root,
+        (rows, cols),
+        limits,
+        NonZeroUsize::new(65_536).unwrap(),
     )
 }
 
-fn read(path: &Path, format: AnnDataFormat) -> Result<Node, TransferError> {
-    let root = match format {
-        #[cfg(feature = "hdf5")]
-        AnnDataFormat::H5ad => hdf5::read(path)?,
-        #[cfg(feature = "zarr")]
-        AnnDataFormat::Zarr => zarr::read(path)?,
-        #[allow(unreachable_patterns)]
-        _ => return Err("AnnData source requires its corresponding build feature".into()),
-    };
-    if root.attrs.get("encoding-type").and_then(Json::as_str) != Some("anndata")
-        || !matches!(root.kind, Kind::Group(_))
-    {
-        return Err("expected an AnnData root group".into());
-    }
-    validate_tree(&root, "")?;
-    Ok(root)
+/// Applies annotation-aware selection with an explicit block size.
+///
+/// Sparse coordinate projection uses temporary files next to the destination.
+pub fn select_axes_with_block(
+    source: &Path,
+    source_format: AnnDataFormat,
+    destination: &Path,
+    destination_format: AnnDataFormat,
+    axes: (AxisSelection<'_>, AxisSelection<'_>),
+    limits: SelectionLimits,
+    block_entries: NonZeroUsize,
+) -> Result<(), TransferError> {
+    with_codec_pool([source_format, destination_format], || {
+        let mut root = open_stream(source, source_format)?;
+        publish_staged(
+            source,
+            source_format,
+            destination,
+            destination_format,
+            |path| {
+                let parent = path.parent().ok_or("staging path has no parent")?;
+                select::select(
+                    &mut root,
+                    axes.0,
+                    axes.1,
+                    limits.max_segments,
+                    &select::SelectionContext {
+                        max_entries: limits.max_entries,
+                        block: block_entries.get(),
+                        scratch: parent,
+                    },
+                )?;
+                transfer(root, path, destination_format, block_entries)
+            },
+        )
+    })
 }
 
-fn validate_tree(node: &Node, path: &str) -> Result<(), TransferError> {
-    match &node.kind {
-        Kind::Group(children) => {
-            if let Some(encoding @ ("csr_matrix" | "csc_matrix")) =
-                node.attrs.get("encoding-type").and_then(Json::as_str)
-            {
-                validate_sparse(node, children, encoding)
-                    .map_err(|error| format!("{path}: {error}"))?;
-            }
-            for (name, child) in children {
-                validate_tree(child, &format!("{path}/{name}"))?;
-            }
-        }
-        Kind::Array(array) => {
-            if element_count(&array.shape)? != array.data.len() {
-                return Err(format!(
-                    "{path}: array extent differs from the number of stored values"
-                )
-                .into());
-            }
-        }
+fn with_codec_pool(
+    formats: [AnnDataFormat; 2],
+    run: impl FnOnce() -> Result<(), TransferError> + Send,
+) -> Result<(), TransferError> {
+    #[cfg(feature = "zarr")]
+    if formats.contains(&AnnDataFormat::Zarr) {
+        // Zarr initializes its codec defaults from the active Rayon pool.
+        // Supply a local pool before any adapter operation reaches that code.
+        return rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()?
+            .install(run);
     }
-    Ok(())
+    let _ = formats;
+    run()
+}
+
+fn open_stream(path: &Path, format: AnnDataFormat) -> Result<stream::InputNode, TransferError> {
+    match format {
+        #[cfg(feature = "hdf5")]
+        AnnDataFormat::H5ad => hdf5::open_stream(path),
+        #[cfg(feature = "zarr")]
+        AnnDataFormat::Zarr => zarr::open_stream(path),
+        #[allow(unreachable_patterns)]
+        _ => Err("AnnData source requires its corresponding build feature".into()),
+    }
+}
+
+fn transfer(
+    root: stream::InputNode,
+    path: &Path,
+    format: AnnDataFormat,
+    block_entries: NonZeroUsize,
+) -> Result<(), TransferError> {
+    let output = match format {
+        #[cfg(feature = "hdf5")]
+        AnnDataFormat::H5ad => hdf5::create_stream(path)?,
+        #[cfg(feature = "zarr")]
+        AnnDataFormat::Zarr => zarr::create_stream(path)?,
+        #[allow(unreachable_patterns)]
+        _ => return Err("AnnData output requires its corresponding build feature".into()),
+    };
+    stream::copy(root, output.as_ref(), block_entries)?;
+    output.finish()
 }
 
 fn element_count(shape: &[usize]) -> Result<usize, TransferError> {
@@ -158,58 +219,19 @@ fn element_count(shape: &[usize]) -> Result<usize, TransferError> {
         .ok_or_else(|| "AnnData array extent overflow".into())
 }
 
-fn validate_sparse(
-    node: &Node,
-    children: &BTreeMap<String, Node>,
-    encoding: &str,
-) -> Result<(), TransferError> {
-    let shape = node
-        .attrs
+fn sparse_dimensions(attrs: &Attrs, encoding: &str) -> Result<(u64, u64), TransferError> {
+    let shape = attrs
         .get("shape")
         .and_then(Json::as_array)
         .filter(|values| values.len() == 2)
         .ok_or("sparse shape must have two dimensions")?;
     let rows = shape[0].as_u64().ok_or("invalid sparse row dimension")?;
     let cols = shape[1].as_u64().ok_or("invalid sparse column dimension")?;
-    let (major, minor) = if encoding == "csr_matrix" {
+    Ok(if encoding == "csr_matrix" {
         (rows, cols)
     } else {
         (cols, rows)
-    };
-    let read = |name| match children.get(name).map(|child| &child.kind) {
-        Some(Kind::Array(array)) if array.shape.len() == 1 => Ok(&array.data),
-        _ => Err("sparse data, indices and indptr must be one-dimensional arrays"),
-    };
-    let data = read("data")?;
-    let indices = read("indices")?;
-    let offsets = read("indptr")?;
-    let nnz = data.len() as u64;
-    if indices.len() != data.len()
-        || major.checked_add(1) != Some(offsets.len() as u64)
-        || offsets.index(0) != Some(0)
-        || offsets.index(offsets.len() - 1) != Some(nnz)
-    {
-        return Err(
-            "sparse array lengths and terminal offsets must agree with shape and stored count"
-                .into(),
-        );
-    }
-    let mut previous = 0;
-    for index in 0..offsets.len() {
-        let offset = offsets
-            .index(index)
-            .ok_or("sparse offsets must be nonnegative integers")?;
-        if offset < previous || offset > nnz {
-            return Err("sparse offsets must be monotone and in bounds".into());
-        }
-        previous = offset;
-    }
-    if (0..indices.len()).any(|index| indices.index(index).is_none_or(|value| value >= minor)) {
-        return Err(
-            "sparse indices must be nonnegative integers within the minor dimension".into(),
-        );
-    }
-    Ok(())
+    })
 }
 
 impl ArrayData {
@@ -228,12 +250,12 @@ impl ArrayData {
     }
 }
 
-fn publish(
+fn publish_staged(
     source: &Path,
     source_format: AnnDataFormat,
     destination: &Path,
     format: AnnDataFormat,
-    root: &Node,
+    write: impl FnOnce(&Path) -> Result<(), TransferError>,
 ) -> Result<(), TransferError> {
     let parent = destination
         .parent()
@@ -247,7 +269,7 @@ fn publish(
         #[cfg(feature = "hdf5")]
         AnnDataFormat::H5ad => {
             let staged = tempfile::NamedTempFile::new_in(parent)?.into_temp_path();
-            hdf5::write(&staged, root)?;
+            write(&staged)?;
             fs::OpenOptions::new()
                 .write(true)
                 .open(&staged)?
@@ -260,7 +282,7 @@ fn publish(
             let stage = tempfile::tempdir_in(parent)?;
             let store = stage.path().join("store");
             fs::create_dir(&store)?;
-            zarr::write(&store, root)?;
+            write(&store)?;
             ensure_absent(destination)?;
             fs::rename(store, destination)?;
         }

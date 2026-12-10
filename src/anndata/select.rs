@@ -1,12 +1,20 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     ops::Range,
+    path::Path,
+    sync::Arc,
 };
 
 use serde_json::{Value as Json, json};
 
-use super::{Array, ArrayData, Kind, Node, TransferError, array_types, element_count};
-use crate::{Error, Layout, capacity, operations::selection_positions};
+use super::{
+    ArrayData, TransferError,
+    stream::{Dtype, InputArray, InputKind as Kind, InputNode as Node},
+};
+use crate::{Error, Layout};
+
+mod projection;
+mod sparse;
 
 /// Positional selection for one AnnData axis.
 #[derive(Clone, Debug)]
@@ -25,14 +33,22 @@ pub struct SelectionLimits {
     pub max_segments: usize,
 }
 
-struct Positions<'a> {
+#[derive(Clone)]
+enum PositionOrder {
+    All,
+    Range(Range<u64>),
+    Indices(Arc<[u64]>),
+}
+
+#[derive(Clone)]
+struct Positions {
     source: usize,
-    order: AxisSelection<'a>,
+    order: PositionOrder,
     len: usize,
 }
 
-impl<'a> Positions<'a> {
-    fn new(source: usize, order: AxisSelection<'a>, limit: usize) -> Result<Self, TransferError> {
+impl Positions {
+    fn new(source: usize, order: AxisSelection<'_>, limit: usize) -> Result<Self, TransferError> {
         let len = match &order {
             AxisSelection::All => source,
             AxisSelection::Range(range)
@@ -55,46 +71,64 @@ impl<'a> Positions<'a> {
         if len > limit {
             return Err(Error::LimitExceeded("AnnData selected axis length").into());
         }
+        let order = match order {
+            AxisSelection::All => PositionOrder::All,
+            AxisSelection::Range(range) => PositionOrder::Range(range),
+            AxisSelection::Indices(indices) => PositionOrder::Indices(Arc::from(indices)),
+        };
         Ok(Self { source, order, len })
     }
 
     fn at(&self, index: usize) -> usize {
         match &self.order {
-            AxisSelection::All => index,
-            AxisSelection::Range(range) => range.start as usize + index,
-            AxisSelection::Indices(indices) => indices[index] as usize,
+            PositionOrder::All => index,
+            PositionOrder::Range(range) => range.start as usize + index,
+            PositionOrder::Indices(indices) => indices[index] as usize,
         }
     }
 
     fn is_identity(&self) -> bool {
         self.source == self.len
             && match &self.order {
-                AxisSelection::All | AxisSelection::Range(_) => true,
-                AxisSelection::Indices(indices) => indices.iter().copied().eq(0..self.len as u64),
+                PositionOrder::All | PositionOrder::Range(_) => true,
+                PositionOrder::Indices(indices) => indices.iter().copied().eq(0..self.len as u64),
             }
     }
 
     fn contiguous_range(&self) -> Option<Range<u64>> {
         match &self.order {
-            AxisSelection::All => Some(0..self.source as u64),
-            AxisSelection::Range(range) => Some(range.clone()),
-            AxisSelection::Indices(_) => None,
+            PositionOrder::All => Some(0..self.source as u64),
+            PositionOrder::Range(range) => Some(range.clone()),
+            PositionOrder::Indices(_) => None,
         }
     }
+
+    fn indices(&self) -> Option<&[u64]> {
+        match &self.order {
+            PositionOrder::Indices(indices) => Some(indices),
+            _ => None,
+        }
+    }
+}
+
+pub(super) struct SelectionContext<'a> {
+    pub max_entries: usize,
+    pub block: usize,
+    pub scratch: &'a Path,
 }
 
 pub(super) fn select(
     root: &mut Node,
     rows: AxisSelection<'_>,
     cols: AxisSelection<'_>,
-    limits: SelectionLimits,
+    max_segments: usize,
+    ctx: &SelectionContext<'_>,
 ) -> Result<(), TransferError> {
     let root = group_mut(root, "/")?;
     let obs_count = dataframe_len(child(root, "obs", "/")?, "/obs")?;
     let var_count = dataframe_len(child(root, "var", "/")?, "/var")?;
-    let rows = Positions::new(obs_count, rows, limits.max_segments)?;
-    let cols = Positions::new(var_count, cols, limits.max_segments)?;
-    let max = limits.max_entries;
+    let rows = Positions::new(obs_count, rows, max_segments)?;
+    let cols = Positions::new(var_count, cols, max_segments)?;
 
     for (name, row, col) in [
         ("obs", &rows, None),
@@ -102,7 +136,7 @@ pub(super) fn select(
         ("X", &rows, Some(&cols)),
     ] {
         if let Some(node) = root.get_mut(name) {
-            select_node(node, row, col, max, &format!("/{name}"))?;
+            select_node(node, row, col, ctx, &format!("/{name}"))?;
         }
     }
     for (name, row, col) in [
@@ -113,7 +147,7 @@ pub(super) fn select(
         ("varp", &cols, Some(&cols)),
     ] {
         if let Some(node) = root.get_mut(name) {
-            select_mapping(node, row, col, max, &format!("/{name}"))?;
+            select_mapping(node, row, col, ctx, &format!("/{name}"))?;
         }
     }
     if let Some(raw) = root.get_mut("raw")
@@ -129,7 +163,7 @@ pub(super) fn select(
             child_mut(children, "X", "/raw")?,
             &rows,
             Some(&raw_cols),
-            max,
+            ctx,
             "/raw/X",
         )?;
     }
@@ -138,22 +172,30 @@ pub(super) fn select(
 
 fn select_node(
     node: &mut Node,
-    rows: &Positions<'_>,
-    cols: Option<&Positions<'_>>,
-    max: usize,
+    rows: &Positions,
+    cols: Option<&Positions>,
+    ctx: &SelectionContext<'_>,
     path: &str,
 ) -> Result<(), TransferError> {
     match (encoding(node), cols) {
         (("null", "0.1.0"), _) => Ok(()),
         (("array" | "string-array" | "rec-array", "0.2.0"), cols) => {
-            select_dense(array_mut(node, path)?, rows, cols, max, path)
+            let source = take_array(node, path)?;
+            node.kind = Kind::Array(projection::project(
+                source,
+                rows,
+                cols,
+                ctx.max_entries,
+                path,
+            )?);
+            Ok(())
         }
-        (("csr_matrix", "0.1.0"), _) => select_sparse(node, rows, cols, Layout::Csr, max, path),
-        (("csc_matrix", "0.1.0"), _) => select_sparse(node, rows, cols, Layout::Csc, max, path),
-        (("dataframe", "0.2.0" | "0.3.0"), None) => select_dataframe(node, rows, max, path),
-        (("categorical", "0.2.0"), None) => select_children(node, &["codes"], rows, max, path),
+        (("csr_matrix", "0.1.0"), _) => select_sparse(node, rows, cols, Layout::Csr, ctx, path),
+        (("csc_matrix", "0.1.0"), _) => select_sparse(node, rows, cols, Layout::Csc, ctx, path),
+        (("dataframe", "0.2.0" | "0.3.0"), None) => select_dataframe(node, rows, ctx, path),
+        (("categorical", "0.2.0"), None) => select_children(node, &["codes"], rows, ctx, path),
         (("nullable-boolean" | "nullable-integer" | "nullable-string-array", "0.1.0"), None) => {
-            select_children(node, &["values", "mask"], rows, max, path)
+            select_children(node, &["values", "mask"], rows, ctx, path)
         }
         (_, cols) if rows.is_identity() && cols.is_none_or(Positions::is_identity) => Ok(()),
         ((kind, version), _) => Err(invalid(
@@ -166,8 +208,8 @@ fn select_node(
 fn select_children(
     node: &mut Node,
     names: &[&str],
-    rows: &Positions<'_>,
-    max: usize,
+    rows: &Positions,
+    ctx: &SelectionContext<'_>,
     path: &str,
 ) -> Result<(), TransferError> {
     let group = group_mut(node, path)?;
@@ -175,7 +217,7 @@ fn select_children(
         select_vector(
             child_mut(group, name, path)?,
             rows,
-            max,
+            ctx,
             &format!("{path}/{name}"),
         )?;
     }
@@ -184,9 +226,9 @@ fn select_children(
 
 fn select_mapping(
     node: &mut Node,
-    rows: &Positions<'_>,
-    cols: Option<&Positions<'_>>,
-    max: usize,
+    rows: &Positions,
+    cols: Option<&Positions>,
+    ctx: &SelectionContext<'_>,
     path: &str,
 ) -> Result<(), TransferError> {
     let keys: Vec<String> = match encoding(node) {
@@ -203,7 +245,7 @@ fn select_mapping(
             child_mut(children, &name, path)?,
             rows,
             cols,
-            max,
+            ctx,
             &format!("{path}/{name}"),
         )?;
     }
@@ -240,9 +282,7 @@ fn dataframe_shape(node: &Node, path: &str) -> Result<[usize; 2], TransferError>
 
 fn vector_len(node: &Node, path: &str) -> Result<usize, TransferError> {
     match &node.kind {
-        Kind::Array(array) if array.shape.len() == 1 && array.shape[0] == array.data.len() => {
-            Ok(array.shape[0])
-        }
+        Kind::Array(array) if array.shape().len() == 1 => Ok(array.shape()[0]),
         Kind::Group(children) => {
             let name = match encoding(node) {
                 ("categorical", "0.2.0") => "codes",
@@ -259,8 +299,8 @@ fn vector_len(node: &Node, path: &str) -> Result<usize, TransferError> {
 
 fn select_dataframe(
     node: &mut Node,
-    rows: &Positions<'_>,
-    max: usize,
+    rows: &Positions,
+    ctx: &SelectionContext<'_>,
     path: &str,
 ) -> Result<(), TransferError> {
     if dataframe_len(node, path)? != rows.source {
@@ -280,7 +320,7 @@ fn select_dataframe(
                 select_vector(
                     child_mut(children, &name, path)?,
                     rows,
-                    max,
+                    ctx,
                     &format!("{path}/{name}"),
                 )?;
             }
@@ -307,13 +347,13 @@ fn select_dataframe(
                 select_vector(
                     child_mut(children, &name, path)?,
                     rows,
-                    max,
+                    ctx,
                     &format!("{path}/{name}"),
                 )?;
             }
             let mut columns = names.len();
             if index.is_none() && !rows.is_identity() {
-                materialize_index(node, names, rows, max, path)?;
+                materialize_index(node, names, rows, ctx, path)?;
                 columns += 1;
             }
             node.attrs
@@ -326,8 +366,8 @@ fn select_dataframe(
 
 fn select_vector(
     node: &mut Node,
-    rows: &Positions<'_>,
-    max: usize,
+    rows: &Positions,
+    ctx: &SelectionContext<'_>,
     path: &str,
 ) -> Result<(), TransferError> {
     if vector_len(node, path)? != rows.source {
@@ -336,27 +376,23 @@ fn select_vector(
             "dataframe vector length does not match its rows",
         ));
     }
-    select_node(node, rows, None, max, path)
+    select_node(node, rows, None, ctx, path)
 }
 
 fn materialize_index(
     node: &mut Node,
     mut names: Vec<String>,
-    rows: &Positions<'_>,
-    max: usize,
+    rows: &Positions,
+    ctx: &SelectionContext<'_>,
     path: &str,
 ) -> Result<(), TransferError> {
-    if rows.len > max {
+    if rows.len > ctx.max_entries {
         return Err(invalid(
             path,
             "implicit index selection exceeds the entry limit",
         ));
     }
     let index = names.len();
-    let mut values = capacity(rows.len)?;
-    for row in 0..rows.len {
-        values.push(i64::try_from(rows.at(row))?);
-    }
     let name = format!("column_{index}");
     let in_attrs = node.attrs.contains_key("df:columns");
     let children = group_mut(node, path)?;
@@ -375,19 +411,20 @@ fn materialize_index(
             ]
             .into_iter()
             .collect(),
-            kind: Kind::Array(Array {
-                shape: vec![rows.len],
-                data: ArrayData::I64(values),
-            }),
+            kind: Kind::Array(Box::new(ImplicitIndex {
+                shape: [rows.len],
+                rows: rows.clone(),
+            })),
         },
     );
     names.push(String::new());
     if in_attrs {
         node.attrs.insert("df:columns".to_owned(), json!(names));
     } else {
-        let array = array_mut(child_mut(children, "columns", path)?, path)?;
-        array.shape[0] = names.len();
-        array.data = ArrayData::Text(names);
+        child_mut(children, "columns", path)?.kind = Kind::Array(projection::memory(
+            vec![names.len()],
+            ArrayData::Text(names),
+        ));
     }
     node.attrs.insert("df:index".to_owned(), json!(index));
     Ok(())
@@ -409,15 +446,16 @@ fn indexed_names(
         }
         return attr_strings(&node.attrs, attr, path);
     }
-    match &child(group, name, path)?.kind {
-        Kind::Array(Array {
-            shape,
-            data: ArrayData::Text(values),
-        }) if shape.as_slice() == [values.len()] => Ok(values.clone()),
-        _ => Err(invalid(
+    let names = array(child(group, name, path)?, path)?;
+    if names.shape().len() != 1 || names.dtype() != Dtype::Text {
+        return Err(invalid(
             path,
             "indexed names must be a one-dimensional text array",
-        )),
+        ));
+    }
+    match projection::read_full(names)? {
+        ArrayData::Text(values) => Ok(values),
+        _ => Err(invalid(path, "indexed names must be a text array")),
     }
 }
 
@@ -440,73 +478,12 @@ fn attr_strings(
         .collect()
 }
 
-fn select_dense(
-    array: &mut Array,
-    rows: &Positions<'_>,
-    cols: Option<&Positions<'_>>,
-    max: usize,
-    path: &str,
-) -> Result<(), TransferError> {
-    if array.shape.first() != Some(&rows.source)
-        || cols.is_some_and(|c| array.shape.get(1) != Some(&c.source))
-    {
-        return Err(invalid(
-            path,
-            "array dimensions do not match the source axes",
-        ));
-    }
-    if element_count(&array.shape)? != array.data.len() {
-        return Err(invalid(path, "array data length does not match its shape"));
-    }
-    let cols = cols.filter(|cols| !cols.is_identity());
-    if rows.is_identity() && cols.is_none() {
-        return Ok(());
-    }
-    let tail = element_count(&array.shape[if cols.is_some() { 2 } else { 1 }..])?;
-    let mut shape = array.shape.clone();
-    shape[0] = rows.len;
-    if let Some(cols) = cols {
-        shape[1] = cols.len;
-    }
-    let count = element_count(&shape)?;
-    if count > max {
-        return Err(invalid(path, "selected array exceeds the entry limit"));
-    }
-    macro_rules! gather {
-        ([]; $(($variant:ident, $ty:ty, $zarr:ident)),+) => {
-            match &array.data {
-                $(ArrayData::$variant(values) => {
-                    let mut selected = capacity(count)?;
-                    if count != 0 {
-                        for row in 0..rows.len {
-                            let row = rows.at(row);
-                            if let Some(cols) = cols {
-                                for col in 0..cols.len {
-                                    let start = (row * cols.source + cols.at(col)) * tail;
-                                    selected.extend_from_slice(&values[start..start + tail]);
-                                }
-                            } else {
-                                let start = row * tail;
-                                selected.extend_from_slice(&values[start..start + tail]);
-                            }
-                        }
-                    }
-                    array.data = ArrayData::$variant(selected);
-                }),+
-            }
-        };
-    }
-    array_types!(gather);
-    array.shape = shape;
-    Ok(())
-}
-
 fn select_sparse(
     node: &mut Node,
-    rows: &Positions<'_>,
-    cols: Option<&Positions<'_>>,
+    rows: &Positions,
+    cols: Option<&Positions>,
     layout: Layout,
-    max: usize,
+    ctx: &SelectionContext<'_>,
     path: &str,
 ) -> Result<(), TransferError> {
     let shape = node
@@ -529,158 +506,13 @@ fn select_sparse(
     if rows.is_identity() && cols.is_identity() {
         return Ok(());
     }
-    let children = group_mut(node, path)?;
-    let indptr = read_indexes(child(children, "indptr", path)?, &format!("{path}/indptr"))?;
-    let indices = read_indexes(
-        child(children, "indices", path)?,
-        &format!("{path}/indices"),
-    )?;
     let (major, minor) = match layout {
         Layout::Csr => (rows, cols),
         Layout::Csc => (cols, rows),
     };
-    let (indptr, indices, positions) = select_compressed(indptr, indices, major, minor, max, path)?;
-    let values = array_mut(child_mut(children, "data", path)?, &format!("{path}/data"))?;
-    macro_rules! gather {
-        ([]; $(($variant:ident, $ty:ty, $zarr:ident)),+) => {
-            match &values.data {
-                $(ArrayData::$variant(data) => {
-                    let mut selected = capacity(positions.len())?;
-                    selected.extend(positions.iter().map(|&position| &data[position]).cloned());
-                    values.data = ArrayData::$variant(selected);
-                }),+
-            }
-        };
-    }
-    array_types!(gather);
-    values.shape[0] = positions.len();
-    replace_indexes(child_mut(children, "indices", path)?, indices, path)?;
-    replace_indexes(child_mut(children, "indptr", path)?, indptr, path)?;
+    sparse::project(group_mut(node, path)?, major, minor, ctx, path)?;
     node.attrs
         .insert("shape".to_owned(), json!([rows.len, cols.len]));
-    Ok(())
-}
-
-type CompressedSelection = (Vec<u64>, Vec<u64>, Vec<usize>);
-
-fn select_compressed(
-    offsets: &ArrayData,
-    source_indices: &ArrayData,
-    major: &Positions<'_>,
-    minor: &Positions<'_>,
-    max: usize,
-    path: &str,
-) -> Result<CompressedSelection, TransferError> {
-    let cap = major
-        .len
-        .checked_add(1)
-        .ok_or(Error::Overflow("selected sparse offset count"))?;
-    let mut indptr = capacity(cap)?;
-    let mut indices = Vec::new();
-    let mut positions = Vec::new();
-    let mut matches = Vec::new();
-    let range = minor.contiguous_range();
-    let lookup = match &minor.order {
-        AxisSelection::Indices(indices) => Some(selection_positions(indices)?),
-        _ => None,
-    };
-
-    indptr.push(0);
-    for target in 0..major.len {
-        let source = major.at(target);
-        // The shared transfer reader validated offsets and indices before selection.
-        let start = offsets
-            .index(source)
-            .ok_or_else(|| invalid(path, "invalid sparse offset"))? as usize;
-        let end = offsets
-            .index(source + 1)
-            .ok_or_else(|| invalid(path, "invalid sparse offset"))? as usize;
-        for position in start..end {
-            let index = source_indices
-                .index(position)
-                .ok_or_else(|| invalid(path, "invalid sparse index"))?;
-            let singleton;
-            let targets = match (&range, &lookup) {
-                (Some(range), _) if range.contains(&index) => {
-                    singleton = index - range.start;
-                    std::slice::from_ref(&singleton)
-                }
-                (_, Some(lookup)) => lookup.get(&index).map(Vec::as_slice).unwrap_or_default(),
-                _ => &[],
-            };
-            if targets.len() > max - indices.len() - matches.len() {
-                return Err(invalid(
-                    path,
-                    "selected sparse entries exceed the entry limit",
-                ));
-            }
-            matches
-                .try_reserve(targets.len())
-                .map_err(|_| Error::Allocation)?;
-            matches.extend(targets.iter().map(|&index| (index, position)));
-        }
-
-        // Original positions break ties so repeated input coordinates and their
-        // numerical accumulation order remain intact.
-        if !matches.is_sorted() {
-            matches.sort_unstable();
-        }
-        indices
-            .try_reserve(matches.len())
-            .map_err(|_| Error::Allocation)?;
-        positions
-            .try_reserve(matches.len())
-            .map_err(|_| Error::Allocation)?;
-        for (index, position) in matches.drain(..) {
-            indices.push(index);
-            positions.push(position);
-        }
-        indptr.push(indices.len() as u64);
-    }
-    Ok((indptr, indices, positions))
-}
-
-fn read_indexes<'a>(node: &'a Node, path: &str) -> Result<&'a ArrayData, TransferError> {
-    let Kind::Array(array) = &node.kind else {
-        return Err(invalid(path, "sparse index must be an integer array"));
-    };
-    if array.shape.as_slice() != [array.data.len()] {
-        return Err(invalid(
-            path,
-            "sparse indexes must be one-dimensional arrays",
-        ));
-    }
-    Ok(&array.data)
-}
-
-fn replace_indexes(node: &mut Node, indexes: Vec<u64>, path: &str) -> Result<(), TransferError> {
-    let array = array_mut(node, path)?;
-    let largest = indexes.iter().copied().max().unwrap_or(0);
-    macro_rules! narrow {
-        ($variant:ident, $type:ty) => {{
-            let mut converted = capacity(indexes.len())?;
-            for &index in &indexes {
-                converted.push(<$type>::try_from(index)?);
-            }
-            ArrayData::$variant(converted)
-        }};
-    }
-    array.shape[0] = indexes.len();
-    array.data = match &array.data {
-        ArrayData::I8(_) if largest <= i8::MAX as u64 => narrow!(I8, i8),
-        ArrayData::I16(_) if largest <= i16::MAX as u64 => narrow!(I16, i16),
-        ArrayData::I32(_) if largest <= i32::MAX as u64 => narrow!(I32, i32),
-        ArrayData::I8(_) | ArrayData::I16(_) | ArrayData::I32(_) | ArrayData::I64(_) => {
-            narrow!(I64, i64)
-        }
-        ArrayData::U8(_) if largest <= u8::MAX as u64 => narrow!(U8, u8),
-        ArrayData::U16(_) if largest <= u16::MAX as u64 => narrow!(U16, u16),
-        ArrayData::U32(_) if largest <= u32::MAX as u64 => narrow!(U32, u32),
-        ArrayData::U8(_) | ArrayData::U16(_) | ArrayData::U32(_) | ArrayData::U64(_) => {
-            ArrayData::U64(indexes)
-        }
-        _ => return Err(invalid(path, "sparse index must be an integer array")),
-    };
     Ok(())
 }
 
@@ -708,10 +540,44 @@ fn group_mut<'a>(
     }
 }
 
-fn array_mut<'a>(node: &'a mut Node, path: &str) -> Result<&'a mut Array, TransferError> {
-    match &mut node.kind {
-        Kind::Array(array) => Ok(array),
+fn array<'a>(node: &'a Node, path: &str) -> Result<&'a dyn InputArray, TransferError> {
+    match &node.kind {
+        Kind::Array(array) => Ok(array.as_ref()),
         _ => Err(invalid(path, "expected an array")),
+    }
+}
+
+fn take_array(node: &mut Node, path: &str) -> Result<Box<dyn InputArray>, TransferError> {
+    array(node, path)?;
+    match std::mem::replace(&mut node.kind, Kind::Group(BTreeMap::new())) {
+        Kind::Array(array) => Ok(array),
+        _ => unreachable!("checked above"),
+    }
+}
+
+struct ImplicitIndex {
+    rows: Positions,
+    shape: [usize; 1],
+}
+
+impl InputArray for ImplicitIndex {
+    fn shape(&self) -> &[usize] {
+        &self.shape
+    }
+
+    fn dtype(&self) -> Dtype {
+        Dtype::I64
+    }
+
+    fn read(&self, ranges: &[Range<usize>]) -> Result<ArrayData, TransferError> {
+        let [range] = ranges else {
+            return Err("implicit index requires a vector range".into());
+        };
+        let values = range
+            .clone()
+            .map(|row| i64::try_from(self.rows.at(row)))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(ArrayData::I64(values))
     }
 }
 
@@ -754,17 +620,46 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sparse_selection_keeps_duplicate_records_in_source_order() -> Result<(), TransferError> {
-        // First segment contains a repeated coordinate and is not sorted.
-        let offsets = ArrayData::I32(vec![0, 3, 4]);
-        let indices = ArrayData::I32(vec![2, 0, 2, 1]);
+    fn sparse_selection_spills_and_keeps_duplicate_records() -> Result<(), TransferError> {
+        let directory = tempfile::tempdir()?;
+        let mut children = BTreeMap::new();
+        for (name, values) in [
+            ("indptr", vec![0, 3, 4]),
+            ("indices", vec![2, 0, 2, 1]),
+            ("data", vec![10, 11, 12, 13]),
+        ] {
+            children.insert(
+                name.to_owned(),
+                Node {
+                    attrs: super::super::Attrs::new(),
+                    kind: Kind::Array(projection::memory(
+                        vec![values.len()],
+                        ArrayData::I32(values),
+                    )),
+                },
+            );
+        }
         let major = Positions::new(2, AxisSelection::Indices(&[1, 0, 0]), 3)?;
         let minor = Positions::new(3, AxisSelection::Indices(&[2, 1, 2]), 3)?;
-        let result = select_compressed(&offsets, &indices, &major, &minor, 9, "/X")?;
-        assert_eq!(result.0, [0, 1, 5, 9]);
-        assert_eq!(result.1, [1, 0, 0, 2, 2, 0, 0, 2, 2]);
-        assert_eq!(result.2, [3, 0, 2, 0, 2, 0, 2, 0, 2]);
-        assert!(select_compressed(&offsets, &indices, &major, &minor, 8, "/X").is_err());
+        let mut ctx = SelectionContext {
+            max_entries: 8,
+            block: 1,
+            scratch: directory.path(),
+        };
+        assert!(sparse::project(&mut children, &major, &minor, &ctx, "/X").is_err());
+        ctx.max_entries = 9;
+        sparse::project(&mut children, &major, &minor, &ctx, "/X")?;
+        for (name, expected) in [
+            ("indptr", vec![0, 1, 5, 9]),
+            ("indices", vec![1, 0, 0, 2, 2, 0, 0, 2, 2]),
+            ("data", vec![13, 10, 12, 10, 12, 10, 12, 10, 12]),
+        ] {
+            let array = array(child(&children, name, "/X")?, "/X")?;
+            let ArrayData::I32(actual) = projection::read_full(array)? else {
+                panic!("expected i32");
+            };
+            assert_eq!(actual, expected);
+        }
         Ok(())
     }
 }

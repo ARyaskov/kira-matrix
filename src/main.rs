@@ -1218,9 +1218,8 @@ fn transfer_anndata(
         || output.output_layer.is_some()
         || output.storage.is_some()
         || output.reject_duplicates
-        || cli.block_entries.is_some()
     {
-        return Err("whole-dataset AnnData transfer requires input and output without slot, storage or block options".into());
+        return Err("whole-dataset AnnData transfer requires input and output without slot or storage options".into());
     }
     let source = match format {
         InputFormat::H5ad => AnnDataFormat::H5ad,
@@ -1234,8 +1233,18 @@ fn transfer_anndata(
     };
     let (rows, cols) = match &cli.command {
         Command::Convert(_) => {
-            return anndata::transcode(&input.input, source, &output.output, destination)
-                .map_err(backed_error);
+            let transfer = if let Some(block_entries) = cli.block_entries {
+                anndata::transcode_with_block(
+                    &input.input,
+                    source,
+                    &output.output,
+                    destination,
+                    block_entries,
+                )
+            } else {
+                anndata::transcode(&input.input, source, &output.output, destination)
+            };
+            return transfer.map_err(backed_error);
         }
         Command::Slice { rows, cols, .. } => (
             rows.clone()
@@ -1248,19 +1257,32 @@ fn transfer_anndata(
         }
         _ => return Err("cross-format AnnData output supports convert, slice and select".into()),
     };
-    anndata::select_axes(
-        &input.input,
-        source,
-        &output.output,
-        destination,
-        rows,
-        cols,
-        SelectionLimits {
-            max_entries: cli.max_entries,
-            max_segments: cli.max_segments,
-        },
-    )
-    .map_err(backed_error)
+    let limits = SelectionLimits {
+        max_entries: cli.max_entries,
+        max_segments: cli.max_segments,
+    };
+    let selection = if let Some(block_entries) = cli.block_entries {
+        anndata::select_axes_with_block(
+            &input.input,
+            source,
+            &output.output,
+            destination,
+            (rows, cols),
+            limits,
+            block_entries,
+        )
+    } else {
+        anndata::select_axes(
+            &input.input,
+            source,
+            &output.output,
+            destination,
+            rows,
+            cols,
+            limits,
+        )
+    };
+    selection.map_err(backed_error)
 }
 
 fn open_coordinate(path: &Path) -> Result<Box<dyn BufRead>, Box<dyn Error>> {

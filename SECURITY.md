@@ -8,6 +8,8 @@ The Rust SIMD unsafe blocks operate only after context-specific feature detectio
 
 Sparse and archived input lengths, offsets and indexes are validated. NPZ reads cap compressed and uncompressed sizes, check storage categories, and reject object arrays. Parsed records are never treated as executable code. CLI matrix outputs are staged in the destination directory before publication.
 
+The optional HDF5 record adapter passes transparent typed field wrappers to synchronous HDF5 reads and writes. The memory datatype describes one field at offset zero inside its exact Rust value size. Field names are validated against the source descriptor, the active name is scoped to each HDF5 call, and staged writes publish only after every field succeeds.
+
 ## Scoped build dependency exception
 
 [RUSTSEC-2024-0436](https://rustsec.org/advisories/RUSTSEC-2024-0436.html) identifies `paste` 1.0.15 as unmaintained. The verified Zarr 0.23.14 build pulls this procedural macro through `zarrs`, `zarrs_data_type` and `zarrs_plugin`. The recorded advisory concerns maintenance status. The macro executes at build time, and the default binaries omit the optional Zarr feature.
