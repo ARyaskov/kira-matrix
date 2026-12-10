@@ -1,0 +1,13 @@
+[package]
+name = "kira-matrix"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.1"
+description = "Typed sparse numerical matrix operations for the KIRA ecosystem"
+license = "MIT"
+repository = "https://github.com/ARyaskov/kira-matrix"
+categories = ["science", "mathematics"]
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
