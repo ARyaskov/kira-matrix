@@ -1,0 +1,15 @@
+[package]
+name = "kira-matrix-cli"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.1"
+license = "MIT"
+repository = "https://github.com/ARyaskov/kira-matrix"
+description = "Command-line interface for the KIRA matrix toolkit"
+
+[features]
+linalg = []
+
+[dependencies]
+kira-matrix-core = { path = "../kira-matrix-core", version = "0.1.0" }
+clap = { version = "4.6.10", features = ["derive"] }

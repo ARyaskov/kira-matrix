@@ -1,0 +1,545 @@
+//! Command definitions and parsing shared by the matrix executable and CLI tests.
+
+use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
+use kira_matrix_core::{Axis, Layout};
+use std::path::PathBuf;
+
+/// Use the executable's version even when the parser has an independent release.
+pub fn parse(version: &'static str) -> Cli {
+    let mut matches = Cli::command().version(version).get_matches();
+    Cli::from_arg_matches_mut(&mut matches).unwrap_or_else(|error| error.exit())
+}
+
+#[derive(Parser)]
+#[command(
+    name = "kira-matrix",
+    about = "Typed sparse numerical matrix operations for the KIRA ecosystem"
+)]
+pub struct Cli {
+    #[arg(long, global = true, default_value_t = 10_000_000)]
+    pub max_entries: usize,
+    #[arg(long, global = true, default_value_t = 10_000_000)]
+    pub max_segments: usize,
+    /// Maximum records per read for backed H5AD and Zarr operations.
+    #[arg(long, global = true)]
+    pub block_entries: Option<std::num::NonZeroUsize>,
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Subcommand)]
+pub enum Command {
+    /// Report shape, physical layout, dtype and stored/nonzero counts.
+    Inspect(Input),
+    /// Print mathematical row and column counts.
+    Shape(Input),
+    /// Validate the specified input.
+    Validate(Input),
+    /// List named AnnData layers without reading their matrix arrays.
+    Layers(Input),
+    /// Print AnnData observation index labels.
+    Obs(Input),
+    /// Print AnnData feature index labels.
+    Var(Input),
+    /// Export a selected AnnData matrix layer.
+    SelectLayer(Output),
+    /// Convert to Matrix Market or SciPy sparse NPZ.
+    #[command(visible_alias = "export")]
+    Convert(Output),
+    /// Sort coordinates and apply the selected duplicate policy.
+    Canonicalize {
+        #[command(flatten)]
+        output: Output,
+        /// Use external merge sorting for general Matrix Market coordinates.
+        #[arg(long)]
+        external: bool,
+        #[arg(long, default_value = "1000000", requires = "external")]
+        run_entries: std::num::NonZeroUsize,
+        #[arg(long, default_value_t = 32, requires = "external")]
+        merge_fan_in: usize,
+        #[arg(long, default_value_t = 64_u64 << 30, requires = "external")]
+        max_temp_bytes: u64,
+        #[arg(long, requires = "external")]
+        temp_dir: Option<PathBuf>,
+    },
+    /// Convert values exactly to a specified dtype.
+    Cast {
+        #[command(flatten)]
+        output: Output,
+        #[arg(long, value_enum)]
+        dtype: TargetDtype,
+    },
+    /// Multiply stored values by an f64 factor.
+    Scale {
+        #[command(flatten)]
+        output: Output,
+        #[arg(long, allow_hyphen_values = true)]
+        factor: f64,
+    },
+    /// Clip values to a finite interval containing zero.
+    Clip {
+        #[command(flatten)]
+        output: Output,
+        #[arg(long, allow_hyphen_values = true)]
+        min: f64,
+        #[arg(long, allow_hyphen_values = true)]
+        max: f64,
+    },
+    /// Execute a fused sequence of sparse value transforms.
+    Run {
+        #[command(flatten)]
+        output: Output,
+        /// Comma-separated scale:FACTOR, clip:MIN:MAX, log1p, sqrt or binarize.
+        #[arg(long, required = true, value_delimiter = ',', value_parser = parse_transform)]
+        operations: Vec<kira_matrix_core::Transform>,
+    },
+    /// Describe the fused value plan for an input.
+    Explain {
+        #[command(flatten)]
+        input: Input,
+        #[arg(long, required = true, value_delimiter = ',', value_parser = parse_transform)]
+        operations: Vec<kira_matrix_core::Transform>,
+    },
+    /// Swap the mathematical axes.
+    Transpose(Output),
+    /// Write a contiguous, zero-based half-open matrix slice.
+    Slice {
+        #[command(flatten)]
+        output: Output,
+        #[arg(long, value_parser = parse_range)]
+        rows: Option<std::ops::Range<u64>>,
+        #[arg(long, value_parser = parse_range)]
+        cols: Option<std::ops::Range<u64>>,
+    },
+    /// Choose source rows and columns in the specified order.
+    #[command(visible_aliases = ["subset", "reorder", "reindex"])]
+    Select {
+        #[command(flatten)]
+        output: Output,
+        #[arg(long, value_delimiter = ',', required = true)]
+        rows: Vec<u64>,
+        #[arg(long, value_delimiter = ',', required = true)]
+        cols: Vec<u64>,
+    },
+    /// Drop explicitly stored zeros.
+    EliminateZeros(Output),
+    /// Write a sparsity pattern for nonzero entries.
+    Binarize(Output),
+    /// Report global, per-row or per-column sums.
+    Sum(Reduction),
+    /// Report structural entry counts.
+    Nnz(Input),
+    /// Report mathematical nonzero counts.
+    CountNonzero(Input),
+    /// Print per-axis count, mean, variance and range.
+    Stats {
+        #[command(flatten)]
+        input: Input,
+        #[arg(long, value_enum, default_value_t = Direction::Rows)]
+        axis: Direction,
+        #[arg(long, default_value_t = 0)]
+        ddof: u64,
+    },
+    /// Compute one mean per axis label.
+    Mean(MomentQuery),
+    /// Compute one variance per axis label.
+    Variance(MomentQuery),
+    /// Compute one standard deviation per axis label.
+    Std(MomentQuery),
+    /// Find a minimum for each axis label, including implicit zeros.
+    Min(MomentQuery),
+    /// Find a maximum for each axis label, including implicit zeros.
+    Max(MomentQuery),
+    /// Compute a linearly interpolated quantile for each axis label.
+    Quantile {
+        #[command(flatten)]
+        query: MomentQuery,
+        #[arg(long)]
+        q: f64,
+    },
+    /// Compute the median for each axis label.
+    Median(MomentQuery),
+    /// Scale each nonnegative row to the requested total.
+    Normalize {
+        #[command(flatten)]
+        output: Output,
+        #[arg(long)]
+        target_sum: f64,
+    },
+    /// Apply log(1 + x) to stored values.
+    Log1p(Output),
+    /// Apply native KIRA TF-IDF with observations on rows.
+    Tfidf {
+        #[command(flatten)]
+        output: Output,
+        #[arg(long, default_value_t = 10_000.0)]
+        scale: f64,
+    },
+    /// Compute PCA with implicit centering and observations on rows.
+    #[cfg_attr(not(feature = "linalg"), command(skip))]
+    Pca(Decompose),
+    /// Compute a truncated sparse SVD.
+    #[cfg_attr(not(feature = "linalg"), command(skip))]
+    Svd(Decompose),
+    /// Apply native KIRA TF-IDF and compute a truncated SVD.
+    #[cfg_attr(not(feature = "linalg"), command(skip))]
+    Lsi {
+        #[command(flatten)]
+        decomposition: Decompose,
+        #[arg(long, default_value_t = 10_000.0)]
+        scale: f64,
+    },
+    /// Apply square root to stored values.
+    Sqrt(Output),
+    /// Sum rows by zero-based group ID.
+    #[command(visible_aliases = ["groupby", "pseudobulk"])]
+    Aggregate {
+        #[command(flatten)]
+        output: Output,
+        #[arg(long)]
+        groups: PathBuf,
+        #[arg(long)]
+        group_count: u64,
+    },
+    /// Multiply a sparse matrix by a text vector.
+    Matvec {
+        #[command(flatten)]
+        input: Input,
+        #[arg(long)]
+        vector: PathBuf,
+    },
+    /// Add two sparse matrices.
+    Add(Binary),
+    /// Subtract the right sparse matrix from the left.
+    Subtract(Binary),
+    /// Multiply two sparse matrices element by element.
+    Multiply(Binary),
+    /// Multiply two sparse matrices with explicit fill and work limits.
+    #[command(visible_alias = "matmul")]
+    Spgemm(BinaryProduct),
+    /// Compute A transposed times A.
+    Crossprod(Product),
+    /// Compute A times A transposed.
+    Tcrossprod(Product),
+    /// Concatenate two matrices along rows.
+    #[command(visible_alias = "rbind")]
+    Vstack(Binary),
+    /// Concatenate two matrices along columns.
+    #[command(visible_alias = "cbind")]
+    Hstack(Binary),
+    /// Multiply sparse CSR by a dense f64 panel, one value per input line.
+    Spmm {
+        #[command(flatten)]
+        input: Input,
+        #[arg(long)]
+        right: PathBuf,
+        #[arg(long)]
+        right_columns: usize,
+    },
+}
+
+#[derive(Args)]
+pub struct Decompose {
+    #[command(flatten)]
+    pub input: Input,
+    #[arg(long, default_value_t = 2)]
+    pub rank: usize,
+    #[arg(long, default_value_t = 8)]
+    pub oversampling: usize,
+    #[arg(long, default_value_t = 2)]
+    pub power_iterations: usize,
+    #[arg(long, default_value_t = 4096)]
+    pub projected_iterations: usize,
+    #[arg(long, default_value_t = 0)]
+    pub seed: u64,
+    #[arg(long, default_value_t = 1e-8)]
+    pub tolerance: f64,
+    #[arg(long, default_value_t = 1 << 30)]
+    pub memory_bytes: usize,
+    #[arg(long, value_enum, default_value_t = Direction::Rows)]
+    pub observations: Direction,
+    /// Include the left and right vector panels in the report.
+    #[arg(long)]
+    pub vectors: bool,
+}
+
+#[derive(Args)]
+pub struct Binary {
+    #[command(flatten)]
+    pub output: Output,
+    /// Right Matrix Market input, or an AnnData source of the same format for backed concatenation.
+    #[arg(long)]
+    pub right: PathBuf,
+}
+
+#[derive(Args)]
+pub struct Product {
+    #[command(flatten)]
+    pub output: Output,
+    #[arg(long, default_value_t = 1_000_000)]
+    pub max_row_candidates: usize,
+    #[arg(long, default_value_t = 100_000_000)]
+    pub max_products: u64,
+}
+
+#[derive(Args)]
+pub struct BinaryProduct {
+    #[command(flatten)]
+    pub product: Product,
+    /// Right matrix in Matrix Market coordinate format.
+    #[arg(long)]
+    pub right: PathBuf,
+}
+
+#[derive(Clone, Args)]
+pub struct Input {
+    #[arg(long)]
+    pub input: PathBuf,
+    #[arg(long, value_enum, default_value_t = InputFormat::Auto)]
+    pub input_format: InputFormat,
+    /// AnnData matrix selection. Use X, raw/X or a named layer.
+    #[arg(long)]
+    pub layer: Option<String>,
+}
+
+#[derive(Clone, Args)]
+pub struct Output {
+    #[command(flatten)]
+    pub source: Input,
+    #[arg(long)]
+    pub output: PathBuf,
+    /// Physical layout, or output traversal order for Matrix Market.
+    #[arg(long, value_enum)]
+    pub storage: Option<Storage>,
+    /// Write the result to a named AnnData layer while retaining the input layers.
+    #[arg(long)]
+    pub output_layer: Option<String>,
+    /// Write fixed-width UTF-8 compound fields as AnnData-readable HDF5 strings.
+    #[arg(long)]
+    pub anndata_compatible: bool,
+    #[arg(long)]
+    pub reject_duplicates: bool,
+}
+
+#[derive(Args)]
+pub struct MomentQuery {
+    #[command(flatten)]
+    pub input: Input,
+    #[arg(long, value_enum, default_value_t = Direction::Rows)]
+    pub axis: Direction,
+    #[arg(long, default_value_t = 0)]
+    pub ddof: u64,
+}
+
+#[derive(Clone, Args)]
+pub struct Reduction {
+    #[command(flatten)]
+    pub input: Input,
+    #[arg(long, value_enum)]
+    pub axis: Option<Direction>,
+    /// Read strictly ordered general Matrix Market records without materializing the matrix.
+    #[arg(long, value_enum, conflicts_with = "axis")]
+    pub stream_order: Option<Storage>,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum InputFormat {
+    Auto,
+    MatrixMarket,
+    ScipyNpz,
+    H5ad,
+    Zarr,
+    KiraCache,
+    ExprBin,
+    ScioF32,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum TargetDtype {
+    Bool,
+    U8,
+    U16,
+    U32,
+    U64,
+    I32,
+    I64,
+    F32,
+    F64,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum Storage {
+    Csr,
+    Csc,
+    Coo,
+}
+
+impl Storage {
+    pub fn layout(self) -> Option<Layout> {
+        match self {
+            Self::Csr => Some(Layout::Csr),
+            Self::Csc => Some(Layout::Csc),
+            Self::Coo => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum Direction {
+    Rows,
+    Columns,
+}
+
+impl From<Direction> for Axis {
+    fn from(direction: Direction) -> Self {
+        match direction {
+            Direction::Rows => Self::Rows,
+            Direction::Columns => Self::Columns,
+        }
+    }
+}
+
+impl Command {
+    pub fn input(&self) -> &Input {
+        match self {
+            Self::Inspect(input)
+            | Self::Shape(input)
+            | Self::Validate(input)
+            | Self::Layers(input)
+            | Self::Obs(input)
+            | Self::Var(input)
+            | Self::Nnz(input)
+            | Self::CountNonzero(input)
+            | Self::Stats { input, .. }
+            | Self::Matvec { input, .. }
+            | Self::Spmm { input, .. }
+            | Self::Explain { input, .. }
+            | Self::Sum(Reduction { input, .. }) => input,
+            Self::Mean(query)
+            | Self::Variance(query)
+            | Self::Std(query)
+            | Self::Min(query)
+            | Self::Max(query)
+            | Self::Median(query)
+            | Self::Quantile { query, .. } => &query.input,
+            Self::Convert(output)
+            | Self::Canonicalize { output, .. }
+            | Self::SelectLayer(output)
+            | Self::Run { output, .. }
+            | Self::Cast { output, .. }
+            | Self::Scale { output, .. }
+            | Self::Clip { output, .. }
+            | Self::Transpose(output)
+            | Self::Slice { output, .. }
+            | Self::Select { output, .. }
+            | Self::EliminateZeros(output)
+            | Self::Binarize(output)
+            | Self::Normalize { output, .. }
+            | Self::Tfidf { output, .. }
+            | Self::Log1p(output)
+            | Self::Sqrt(output)
+            | Self::Aggregate { output, .. }
+            | Self::Add(Binary { output, .. })
+            | Self::Subtract(Binary { output, .. })
+            | Self::Multiply(Binary { output, .. })
+            | Self::Vstack(Binary { output, .. })
+            | Self::Hstack(Binary { output, .. })
+            | Self::Spgemm(BinaryProduct {
+                product: Product { output, .. },
+                ..
+            })
+            | Self::Crossprod(Product { output, .. })
+            | Self::Tcrossprod(Product { output, .. }) => &output.source,
+            Self::Pca(decomposition)
+            | Self::Svd(decomposition)
+            | Self::Lsi { decomposition, .. } => &decomposition.input,
+        }
+    }
+
+    pub fn reject_duplicates(&self) -> bool {
+        matches!(self, Self::Validate(_))
+            || self.output().is_some_and(|output| output.reject_duplicates)
+    }
+
+    pub fn output(&self) -> Option<&Output> {
+        match self {
+            Self::Convert(output)
+            | Self::Canonicalize { output, .. }
+            | Self::SelectLayer(output)
+            | Self::Run { output, .. }
+            | Self::Cast { output, .. }
+            | Self::Scale { output, .. }
+            | Self::Clip { output, .. }
+            | Self::Transpose(output)
+            | Self::Slice { output, .. }
+            | Self::Select { output, .. }
+            | Self::EliminateZeros(output)
+            | Self::Binarize(output)
+            | Self::Normalize { output, .. }
+            | Self::Tfidf { output, .. }
+            | Self::Log1p(output)
+            | Self::Sqrt(output)
+            | Self::Aggregate { output, .. }
+            | Self::Add(Binary { output, .. })
+            | Self::Subtract(Binary { output, .. })
+            | Self::Multiply(Binary { output, .. })
+            | Self::Vstack(Binary { output, .. })
+            | Self::Hstack(Binary { output, .. })
+            | Self::Spgemm(BinaryProduct {
+                product: Product { output, .. },
+                ..
+            })
+            | Self::Crossprod(Product { output, .. })
+            | Self::Tcrossprod(Product { output, .. }) => Some(output),
+            _ => None,
+        }
+    }
+}
+
+fn parse_range(text: &str) -> Result<std::ops::Range<u64>, String> {
+    let (start, end) = text.split_once(':').ok_or("expected START:END")?;
+    let start = start.parse().map_err(|_| "invalid range start")?;
+    let end = end.parse().map_err(|_| "invalid range end")?;
+    if start > end {
+        return Err("range start must be at most the end".to_owned());
+    }
+    Ok(start..end)
+}
+
+fn parse_transform(text: &str) -> Result<kira_matrix_core::Transform, String> {
+    use kira_matrix_core::Transform;
+    let fields: Vec<_> = text.split(':').collect();
+    let number = |value: &str| {
+        value
+            .parse()
+            .map_err(|_| format!("invalid transform parameter {value}"))
+    };
+    match fields.as_slice() {
+        ["scale", factor] => Ok(Transform::Scale(number(factor)?)),
+        ["clip", min, max] => Ok(Transform::Clip {
+            min: number(min)?,
+            max: number(max)?,
+        }),
+        ["log1p"] => Ok(Transform::Log1p),
+        ["sqrt"] => Ok(Transform::Sqrt),
+        ["binarize"] => Ok(Transform::Binarize),
+        _ => Err(format!("unknown transform {text}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decomposition_commands_follow_the_parser_feature() {
+        let command = Cli::command();
+        command.clone().debug_assert();
+        for name in ["pca", "svd", "lsi"] {
+            assert_eq!(
+                command.find_subcommand(name).is_some(),
+                cfg!(feature = "linalg")
+            );
+        }
+    }
+}

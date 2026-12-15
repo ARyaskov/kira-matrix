@@ -7,13 +7,7 @@ pub use kira_shared_sc_cache;
 
 /// Borrows the source's genes-by-cells f32 CSC arrays.
 pub fn scio(matrix: &kira_scio::SoaCscMatrix) -> Result<SparseView<'_, f32>, Error> {
-    SparseView::new(
-        Shape::new(matrix.n_genes() as u64, matrix.n_cells() as u64),
-        Layout::Csc,
-        matrix.col_ptr(),
-        matrix.row_idx(),
-        matrix.values(),
-    )
+    Ok(matrix.view())
 }
 
 /// Borrows exact u32 counts from an existing genes-by-cells cache mapping.

@@ -8,6 +8,14 @@ The repository owner must make the crate name available and configure crates.io 
 
 Release CI verifies archived checksums, attests their provenance, uploads them and target-specific CycloneDX 1.7 SBOMs generated from Cargo's locked default-feature dependency graphs to a draft, publishes the immutable Cargo version through OIDC, and then publishes the GitHub release. A rerun checks existing archive bytes before reusing them and checks the crates.io index and verifies the checksum before reusing an existing crate version. Different archive bytes require investigation before the workflow can continue. The workflow never clobbers existing archive assets.
 
+The tag workflow publishes the root package only. Before tagging the root,
+make sure its required member versions are available on the registry. The
+dependency order is `kira-matrix-core`, then `kira-matrix-io` and
+`kira-matrix-cli`, then `kira-scio`, then `kira-matrix`. Registry ownership
+and trusted publisher configuration for `kira-scio` must be checked against
+the new repository before publishing that member. Existing 0.2 releases
+remain available to consumers. Local workspace builds use the path dependencies.
+
 To validate the crate without publishing:
 
 ```sh

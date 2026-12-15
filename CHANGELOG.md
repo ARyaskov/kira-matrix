@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Bring the single-cell reader into the workspace and share validated sparse storage, compression and format definitions.
+- Add a borrowed CSC view and checked u64 Matrix Market counts to `kira-scio` while retaining its f32 reader API.
+- Keep the root library, executable, feature names and existing imports stable.
 - Add an AnnData-compatible H5AD write mode for fixed UTF-8 compound fields.
 - Preserve nested records, shaped compound fields and fixed-width HDF5 strings across AnnData transfers.
 - Stream AnnData dataset conversions and axis projections with block sizing and sparse scratch runs.

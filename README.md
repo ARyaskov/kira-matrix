@@ -4,6 +4,28 @@ Sparse numerical computing in Rust for count matrices, scientific data, and the 
 
 The library provides typed COO, CSR and CSC storage, borrowed views, exact integer reductions, sparse algebra, transforms, and matrix-free decompositions. The CLI works directly with Matrix Market, SciPy NPZ and existing KIRA cache files. Optional H5AD and Zarr features support exact sparse reads, whole-dataset conversion for supported AnnData encodings, and metadata-aware axis selection.
 
+## Workspace
+
+The root package continues to provide the `kira_matrix` library and the
+`kira-matrix` executable. Existing path dependencies on the repository root
+and `cargo install --path . --locked` keep working.
+
+| Package | Responsibility |
+| --- | --- |
+| `kira-matrix-core` | Dependency-free sparse storage, validation, compression, borrowed views and numerical kernels |
+| `kira-matrix-io` | Shared format definitions and optional Matrix Market, NPZ, H5AD and Zarr adapters |
+| [`kira-scio`](crates/kira-scio/README.md) | Single-cell discovery, label alignment, feature selection, ingestion diagnostics and QC |
+| `kira-matrix` | Public API, annotated datasets, algebra, decompositions, KIRA integration and command execution |
+| `kira-matrix-cli` | Command definitions, argument parsing and validation |
+
+Use `cargo test --locked --workspace --all-features` to test every member.
+For text-only ingestion run `cargo test --locked -p kira-scio --no-default-features`.
+The reader depends on the core and the format definitions with default I/O
+features disabled. It does not require the CLI, linear algebra or storage backends.
+
+See [consumer compatibility](docs/COMPATIBILITY.md#workspace-consumers)
+for local dependency overrides and axis conventions.
+
 ## Build and use
 
 The toolchain is pinned to Rust 1.100.1 and uses Edition 2024. Run on 64-bit x86 with AVX2 and operating-system AVX support, or on AArch64 with Advanced SIMD, including Apple M1. The target machine should have at least 4 GiB of RAM. Inputs and workspace still need to fit the selected operation and resource limits.

@@ -1,0 +1,449 @@
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use crate::detect::{DetectedFormat, detect_with_limits};
+use crate::error::{ErrorCode, ScioError, ScioResult};
+use crate::input_source::{InputSource, SourceVersion};
+use crate::limits::ReadLimits;
+use crate::model::{CanonicalData, InputMetadata, Marginals, MatrixStats, SoaCscMatrix};
+use crate::normalize::{make_labels_unique, strip_ensembl_version};
+
+/// Which feature modalities to keep when the source declares them.
+///
+/// 10x Feature Barcoding runs store antibody (`Antibody Capture`), CRISPR
+/// and multiplexing features in the same matrix as genes; their counts are
+/// on a different scale and distort gene-level statistics. Sources without a
+/// feature type column are left untouched by every variant.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum FeatureTypeFilter {
+    /// Keep every feature (default).
+    #[default]
+    All,
+    /// Keep only features typed `Gene Expression` (case-insensitive).
+    GeneExpression,
+    /// Keep only features whose type matches one of these (case-insensitive).
+    Only(Vec<String>),
+}
+
+impl FeatureTypeFilter {
+    pub(crate) fn keeps(&self, feature_type: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::GeneExpression => feature_type.eq_ignore_ascii_case("Gene Expression"),
+            Self::Only(types) => types.iter().any(|t| t.eq_ignore_ascii_case(feature_type)),
+        }
+    }
+}
+
+/// Which matrix of an AnnData file to read.
+///
+/// Public h5ad files frequently carry a normalized `X` while the raw counts
+/// live in `raw/X` or in a layer such as `layers/counts`. Check
+/// `MatrixStats::is_integer` on the result if you need counts.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum H5adSource {
+    /// The main matrix `/X` (default).
+    #[default]
+    X,
+    /// `raw/X`, with gene labels taken from `raw/var`.
+    RawX,
+    /// `layers/<name>`, with gene labels from `/var`.
+    Layer(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct ReaderOptions {
+    pub force_format: Option<DetectedFormat>,
+    pub strict: bool,
+    pub feature_types: FeatureTypeFilter,
+    /// Only consulted for H5AD inputs.
+    pub h5ad_source: H5adSource,
+    /// Strip the `.N` version suffix from Ensembl stable ids in gene ids and
+    /// symbols (default `true`). Turn off to keep ids exactly as written.
+    pub strip_ensembl_versions: bool,
+    /// Rename repeated gene ids and symbols with `-1`, `-2`, ... suffixes
+    /// (scanpy's `var_names_make_unique`; default `false`). The original
+    /// duplicates are still listed in `IngestReport::duplicate_gene_ids`.
+    pub make_gene_labels_unique: bool,
+}
+
+impl Default for ReaderOptions {
+    fn default() -> Self {
+        Self {
+            force_format: None,
+            strict: false,
+            feature_types: FeatureTypeFilter::All,
+            h5ad_source: H5adSource::X,
+            strip_ensembl_versions: true,
+            make_gene_labels_unique: false,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct Reader {
+    input: PathBuf,
+    options: ReaderOptions,
+    limits: ReadLimits,
+    /// Metadata from one stable version of the selected source files.
+    metadata: Mutex<Option<(SourceVersion, InputMetadata)>>,
+}
+
+impl Clone for Reader {
+    fn clone(&self) -> Self {
+        Self {
+            input: self.input.clone(),
+            options: self.options.clone(),
+            limits: self.limits,
+            metadata: Mutex::new(None),
+        }
+    }
+}
+
+impl Reader {
+    pub fn new(input: impl AsRef<Path>) -> Self {
+        Self::with_options(
+            input,
+            ReaderOptions {
+                strict: true,
+                ..ReaderOptions::default()
+            },
+        )
+    }
+
+    pub fn with_options(input: impl AsRef<Path>, options: ReaderOptions) -> Self {
+        Self {
+            input: input.as_ref().to_path_buf(),
+            options,
+            limits: ReadLimits::default(),
+            metadata: Mutex::new(None),
+        }
+    }
+
+    /// Sets the input resource limits and discards any cached reads.
+    pub fn with_limits(mut self, limits: ReadLimits) -> Self {
+        self.limits = limits;
+        self.metadata = Mutex::new(None);
+        self
+    }
+
+    /// `(n_cells, n_genes)` of the matrix `read_all` would return, obtained
+    /// from headers, label files and shape metadata without parsing matrix
+    /// entries. Honors MTX transposition and the feature-type filter. Invalid
+    /// declared feature types are rejected in strict mode.
+    pub fn read_shape(&self) -> ScioResult<(usize, usize)> {
+        let probe = match self.detected_format()? {
+            DetectedFormat::Mtx10x => {
+                crate::formats::mtx10x::read_shape(&self.input, self.options.strict, self.limits)?
+            }
+            DetectedFormat::BdRhapsodyWta => {
+                crate::formats::bd_rhapsody::read_shape(&self.input, self.limits)?
+            }
+            DetectedFormat::DenseTsvCsv => {
+                crate::formats::dense::read_shape(&self.input, self.limits)?
+            }
+            DetectedFormat::H5ad => crate::formats::h5ad::read_shape(
+                &self.input,
+                &self.options.h5ad_source,
+                self.options.strict,
+                self.limits,
+            )?,
+            DetectedFormat::TenxH5 => {
+                crate::formats::tenx_h5::read_shape(&self.input, self.options.strict, self.limits)?
+            }
+            DetectedFormat::Loom => crate::formats::loom::read_shape(&self.input)?,
+        };
+        let n_genes = match (&self.options.feature_types, probe.feature_types.as_ref()) {
+            (FeatureTypeFilter::All, _) | (_, None) => probe.n_genes,
+            (filter, Some(types)) => types.iter().filter(|t| filter.keeps(t)).count(),
+        };
+        Ok((probe.n_cells, n_genes))
+    }
+
+    pub fn detected_format(&self) -> ScioResult<DetectedFormat> {
+        match self.options.force_format {
+            Some(format) => Ok(format),
+            None => detect_with_limits(&self.input, self.limits),
+        }
+    }
+
+    /// Reads metadata and QC, reusing a text input's cached result while the
+    /// selected matrix and label files retain the same filesystem metadata.
+    pub fn read_metadata(&self) -> ScioResult<InputMetadata> {
+        let source = self.resolve_source()?;
+        let version = source.metadata_version();
+        if let Some(version) = &version
+            && let Ok(cache) = self.metadata.lock()
+            && let Some((cached_version, metadata)) = cache.as_ref()
+            && cached_version == version
+        {
+            return Ok(metadata.clone());
+        }
+        Ok(self.load_with_metadata(&source, version)?.metadata)
+    }
+
+    /// Reads and validates the filtered matrix without calculating statistics
+    /// or QC marginals.
+    pub fn read_matrix(&self) -> ScioResult<SoaCscMatrix> {
+        let source = self.resolve_source()?;
+        Ok(self.load(&source)?.1)
+    }
+
+    /// Read exact, nonnegative integer counts from 10x Matrix Market input.
+    /// Returns genes by cells in canonical CSC order and respects feature filtering.
+    /// This path always validates strictly, rejects real fields and checks duplicate
+    /// sums for u64 overflow. It never converts counts to floating point.
+    pub fn read_mtx_counts(&self) -> ScioResult<kira_matrix_core::SparseMatrix<u64>> {
+        let InputSource::Mtx(dataset) = self.resolve_source()? else {
+            return Err(ScioError::new(
+                ErrorCode::UnsupportedFormat,
+                "exact MTX counts require a 10x Matrix Market dataset",
+            )
+            .with_path(&self.input));
+        };
+        crate::formats::mtx10x::read_counts(&dataset, self.limits, &self.options.feature_types)
+    }
+
+    pub fn read_all(&self) -> ScioResult<CanonicalData> {
+        let source = self.resolve_source()?;
+        let version = source.metadata_version();
+        self.load_with_metadata(&source, version)
+    }
+
+    fn resolve_source(&self) -> ScioResult<InputSource> {
+        InputSource::resolve(&self.input, self.detected_format()?)
+    }
+
+    fn load_with_metadata(
+        &self,
+        source: &InputSource,
+        version: Option<SourceVersion>,
+    ) -> ScioResult<CanonicalData> {
+        let (mut metadata, matrix) = self.load(source)?;
+        metadata.stats = MatrixStats::from_matrix(&matrix);
+        metadata.marginals = Marginals::from_matrix(&matrix);
+        self.remember_metadata(source, version, &metadata);
+        Ok(CanonicalData { metadata, matrix })
+    }
+
+    fn remember_metadata(
+        &self,
+        source: &InputSource,
+        version: Option<SourceVersion>,
+        metadata: &InputMetadata,
+    ) {
+        // Never cache a parse if a selected file changed during the read.
+        // Every lookup resolves the source again, including directory inputs.
+        if let Some(version) = version
+            && source.metadata_version().as_ref() == Some(&version)
+            && let Ok(mut cache) = self.metadata.lock()
+        {
+            *cache = Some((version, metadata.clone()));
+        }
+    }
+
+    /// Common parse and filtering path, including validation and diagnostics.
+    fn load(&self, source: &InputSource) -> ScioResult<(InputMetadata, SoaCscMatrix)> {
+        let strict = self.options.strict;
+        let (mut metadata, mut matrix) = match source {
+            InputSource::Mtx(dataset) => {
+                crate::formats::mtx10x::read_mtx(dataset, strict, self.limits)?
+            }
+            InputSource::Bd(path) => {
+                crate::formats::bd_rhapsody::read_resolved(path, strict, self.limits)?
+            }
+            InputSource::Dense(path) => {
+                crate::formats::dense::parse_dense_full(path, strict, self.limits)?
+            }
+            InputSource::H5ad(path) => crate::formats::h5ad::read_all(
+                path,
+                strict,
+                &self.options.h5ad_source,
+                self.limits,
+            )?,
+            InputSource::TenxH5(path) => {
+                crate::formats::tenx_h5::read_all(path, strict, self.limits)?
+            }
+            InputSource::Loom(path) => {
+                // Stub backend; surfaces FeatureDisabled.
+                let m = crate::formats::loom::read_metadata(path, strict)?;
+                let mx = crate::formats::loom::read_matrix(path, strict)?;
+                (m, mx)
+            }
+        };
+        if metadata.n_cells != matrix.n_cells() || metadata.n_genes != matrix.n_genes() {
+            return Err(ScioError::new(
+                ErrorCode::DimensionMismatch,
+                format!(
+                    "metadata/matrix dimensions mismatch: metadata={}x{}, matrix={}x{}",
+                    metadata.n_cells,
+                    metadata.n_genes,
+                    matrix.n_cells(),
+                    matrix.n_genes()
+                ),
+            )
+            .with_path(self.input.clone()));
+        }
+        self.apply_feature_filter(&mut metadata, &mut matrix)?;
+        self.finalize_labels(&mut metadata);
+        Ok((metadata, matrix))
+    }
+
+    /// Ensembl version stripping, duplicate-label detection (uniform across
+    /// formats) and optional de-duplication of gene labels.
+    fn finalize_labels(&self, metadata: &mut InputMetadata) {
+        if self.options.strip_ensembl_versions {
+            for label in metadata
+                .gene_ids
+                .iter_mut()
+                .chain(metadata.gene_symbols.iter_mut())
+            {
+                let stripped = strip_ensembl_version(label);
+                if stripped.len() != label.len() {
+                    *label = stripped.to_string();
+                }
+            }
+        }
+        metadata.report.duplicate_gene_ids = duplicates(&metadata.gene_ids);
+        metadata.report.duplicate_barcodes = duplicates(&metadata.barcodes);
+        if self.options.make_gene_labels_unique {
+            make_labels_unique(&mut metadata.gene_ids);
+            make_labels_unique(&mut metadata.gene_symbols);
+        }
+        if !metadata.report.duplicate_gene_ids.is_empty() {
+            tracing::warn!(
+                path = %self.input.display(),
+                count = metadata.report.duplicate_gene_ids.len(),
+                renamed = self.options.make_gene_labels_unique,
+                "duplicate gene ids"
+            );
+        }
+        if !metadata.report.duplicate_barcodes.is_empty() {
+            tracing::warn!(
+                path = %self.input.display(),
+                count = metadata.report.duplicate_barcodes.len(),
+                "duplicate barcodes kept as separate columns"
+            );
+        }
+    }
+
+    fn apply_feature_filter(
+        &self,
+        metadata: &mut InputMetadata,
+        matrix: &mut SoaCscMatrix,
+    ) -> ScioResult<()> {
+        if self.options.feature_types == FeatureTypeFilter::All {
+            return Ok(());
+        }
+        let Some(types) = metadata.feature_types.as_ref() else {
+            metadata.report.feature_type_filter_skipped = true;
+            return Ok(());
+        };
+        let keep: Vec<bool> = types
+            .iter()
+            .map(|t| self.options.feature_types.keeps(t))
+            .collect();
+        let excluded = keep.iter().filter(|k| !**k).count();
+        if excluded == 0 {
+            return Ok(());
+        }
+        *matrix = matrix
+            .retain_genes(&keep)
+            .map_err(|e| e.with_path(self.input.clone()))?;
+        let filter = |v: &Vec<String>| -> Vec<String> {
+            v.iter()
+                .zip(&keep)
+                .filter(|(_, k)| **k)
+                .map(|(s, _)| s.clone())
+                .collect()
+        };
+        metadata.gene_ids = filter(&metadata.gene_ids);
+        metadata.gene_symbols = filter(&metadata.gene_symbols);
+        metadata.feature_types = Some(filter(types));
+        metadata.n_genes = matrix.n_genes();
+        metadata.report.excluded_features = excluded;
+        Ok(())
+    }
+}
+
+/// Labels that occur more than once, one entry per repeated occurrence, in
+/// input order.
+fn duplicates(labels: &[String]) -> Vec<String> {
+    use rustc_hash::FxHashSet;
+    let mut seen: FxHashSet<&str> = FxHashSet::default();
+    labels
+        .iter()
+        .filter(|l| !seen.insert(l.as_str()))
+        .cloned()
+        .collect()
+}
+
+#[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+mod test_support;
+
+#[cfg(test)]
+mod tests {
+    use super::{FeatureTypeFilter, Reader, ReaderOptions, test_support::temp_dir};
+    use crate::model::qc_calls;
+
+    #[test]
+    fn matrix_only_skips_qc_and_metadata_reads_reuse_the_filtered_qc() {
+        let dir = temp_dir("reader_qc");
+        dir.file(
+            "matrix.mtx",
+            "%%MatrixMarket matrix coordinate integer general\n2 1 2\n1 1 2\n2 1 7\n",
+        );
+        dir.file(
+            "features.tsv",
+            "G1\tG1\tGene Expression\nG2\tG2\tAntibody Capture\n",
+        );
+        let reader = Reader::with_options(
+            &dir,
+            ReaderOptions {
+                strict: true,
+                feature_types: FeatureTypeFilter::GeneExpression,
+                ..ReaderOptions::default()
+            },
+        );
+        assert_eq!(reader.read_matrix().unwrap().values(), [2.0]);
+        assert_eq!(qc_calls::counts(), (0, 0));
+
+        let data = reader.read_all().unwrap();
+        assert_eq!(data.metadata.stats.total_counts, 2.0);
+        assert_eq!(data.metadata.marginals.cell_total_counts, [2.0]);
+        assert_eq!(qc_calls::counts(), (1, 1));
+
+        let metadata = reader.read_metadata().unwrap();
+        assert_eq!(metadata.stats.total_counts, 2.0);
+        assert_eq!(metadata.marginals.cell_top_fraction, [1.0]);
+        assert_eq!(qc_calls::counts(), (1, 1));
+
+        assert_eq!(reader.read_matrix().unwrap().values(), [2.0]);
+        assert_eq!(qc_calls::counts(), (1, 1));
+    }
+
+    #[test]
+    fn a_read_that_finishes_after_an_edit_cannot_replace_fresh_metadata() {
+        let dir = temp_dir("reader_cache_refill");
+        let path = dir.file("matrix.tsv", "gene\tC1\nG1\t1\n");
+        let reader = Reader::new(&path);
+        let old_source = reader.resolve_source().unwrap();
+        let old_version = old_source.metadata_version();
+        let old_metadata = reader
+            .load_with_metadata(&old_source, None)
+            .unwrap()
+            .metadata;
+        assert_eq!(old_metadata.stats.total_counts, 1.0);
+
+        super::test_support::write(&path, "gene\tC1\nG1\t12\n");
+        assert_eq!(reader.read_metadata().unwrap().stats.total_counts, 12.0);
+        let calls_before = qc_calls::counts();
+
+        reader.remember_metadata(&old_source, old_version, &old_metadata);
+        assert_eq!(reader.read_metadata().unwrap().stats.total_counts, 12.0);
+        assert_eq!(qc_calls::counts(), calls_before);
+    }
+}

@@ -54,7 +54,7 @@ impl<T: ExactFloat, I: Index, P: Index> MatrixOperator for SparseView<'_, T, I, 
         input: &[f64],
         output: &mut [f64],
     ) -> Result<(), Error> {
-        crate::check_hardware()?;
+        let kernel = kira_matrix_core::support::RowKernel::new()?;
         panel_shape(self.shape(), transpose, width, input, output)?;
         output.fill(0.0);
         if width == 0 {
@@ -64,7 +64,7 @@ impl<T: ExactFloat, I: Index, P: Index> MatrixOperator for SparseView<'_, T, I, 
         for (row, col, value) in view.entries() {
             let source = col as usize * width;
             let target = row as usize * width;
-            crate::spmm::add_scaled(
+            kernel.add_scaled(
                 &mut output[target..target + width],
                 &input[source..source + width],
                 value.exact_f64()?,
