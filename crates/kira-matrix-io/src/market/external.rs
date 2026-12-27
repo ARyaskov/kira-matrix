@@ -94,6 +94,11 @@ pub fn canonicalize_external_checked(
     if data_bytes > scratch.bytes {
         return Err(Error::LimitExceeded("external matrix temporary bytes").into());
     }
+    let exact_real = field == Field::Real
+        && matches!(
+            domain,
+            crate::MeasurementValidator::Counts | crate::MeasurementValidator::Binary
+        );
     let mut buffer = capacity(options.run_entries.get().min(header.count))?;
     let mut runs = Vec::new();
     let mut signed = false;
@@ -108,7 +113,11 @@ pub fn canonicalize_external_checked(
                 if !x.is_finite() {
                     return Err(lines.error("nonfinite real value"));
                 }
-                Ok(i128::from(x.to_bits()))
+                Ok(if exact_real {
+                    x as i128
+                } else {
+                    i128::from(x.to_bits())
+                })
             }
             Field::Pattern if token.is_none() => Ok(1),
             Field::Pattern => Err(lines.error("pattern record requires exactly two coordinates")),
@@ -174,6 +183,7 @@ pub fn canonicalize_external_checked(
         count: 0,
         available_bytes: scratch.bytes - data_bytes,
         field,
+        exact_real,
         layout: options.layout,
         signed,
         zeros: options.zeros,
@@ -186,9 +196,15 @@ pub fn canonicalize_external_checked(
                     let (row, col) = options.layout.order(record.key.0, record.key.1);
                     return Err(Error::Duplicate { row, col }.into());
                 }
-                current.value = combine(field, current.value, record.value)?;
+                current.value = combine(
+                    if exact_real { Field::Integer } else { field },
+                    current.value,
+                    record.value,
+                )?;
                 domain.check(match field {
-                    Field::Real => crate::Numeric::Float(f64::from_bits(current.value as u64)),
+                    Field::Real if !exact_real => {
+                        crate::Numeric::Float(f64::from_bits(current.value as u64))
+                    }
                     _ => crate::Numeric::Integer(current.value),
                 })?;
                 return Ok(());
@@ -306,6 +322,7 @@ struct Emitter<W> {
     count: u64,
     available_bytes: u64,
     field: Field,
+    exact_real: bool,
     layout: Layout,
     signed: bool,
     zeros: ZeroPolicy,
@@ -331,7 +348,11 @@ impl<W: Write> Emitter<W> {
                 format!("{row} {col} {}\n", record.value)
             }
             Field::Real => {
-                let value = f64::from_bits(record.value as u64);
+                let value = if self.exact_real {
+                    <f64 as crate::ExactCast>::from_numeric(crate::Numeric::Integer(record.value))?
+                } else {
+                    f64::from_bits(record.value as u64)
+                };
                 if self.zeros == ZeroPolicy::Drop && value == 0.0 {
                     return Ok(());
                 }

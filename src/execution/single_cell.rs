@@ -58,6 +58,22 @@ where
     }
     let report = &data.metadata.report;
     let provenance = &data.metadata.provenance;
+    if matches!(cli.input_state, Some(Scale::Counts | Scale::Binary))
+        && (provenance.dialect.starts_with("mtx") || provenance.dialect == "alevin-fry")
+        && !T::INTEGER
+    {
+        let mut source = BufReader::new(File::open(&provenance.source_path)?);
+        let reader: Box<dyn BufRead> = if source.fill_buf()?.starts_with(&[0x1f, 0x8b]) {
+            Box::new(BufReader::new(flate2::read::MultiGzDecoder::new(source)))
+        } else {
+            Box::new(source)
+        };
+        kira_matrix::market::validate_mex_tokens(
+            reader,
+            cli.max_entries,
+            plan::validator(cli.input_state),
+        )?;
+    }
     let _ = input.precision_losses.set(report.precision_loss_count);
     let _ = input.import_paths.set(
         [

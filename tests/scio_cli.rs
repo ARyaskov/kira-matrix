@@ -659,3 +659,48 @@ fn biological_axes_cannot_be_relabelled_by_shape() {
         assert!(data.lines().any(|l| l == "2 2 40"));
     }
 }
+
+#[test]
+fn checked_real_counts_reject_rounded_tokens_and_duplicate_totals() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("matrix.mtx");
+    let out = d.path().join("canonical.mtx");
+    for (values, ok) in [
+        ("1.000000000000000001 0", false),
+        ("9007199254740993.0 0", false),
+        ("9007199254740992 1", false),
+        ("1.25e2 1", true),
+    ] {
+        let (a, b) = values.split_once(' ').unwrap();
+        fs::write(
+            &p,
+            format!("%%MatrixMarket matrix coordinate real general\n1 1 2\n1 1 {a}\n1 1 {b}\n"),
+        )
+        .unwrap();
+        for fmt in ["matrix-market", "scio-f64"] {
+            let result = run(
+                &p,
+                &["sum", "--input-state", "counts", "--input-format", fmt],
+            );
+            assert_eq!(result.status.success(), ok, "{fmt} {values} {result:?}");
+            if ok {
+                assert_eq!(result.stdout, b"126\n");
+            }
+        }
+        let result = run(
+            &p,
+            &[
+                "canonicalize",
+                "--external",
+                "--run-entries",
+                "1",
+                "--output",
+                out.to_str().unwrap(),
+                "--input-state",
+                "counts",
+            ],
+        );
+        assert_eq!(result.status.success(), ok, "{values} {result:?}");
+        assert_eq!(out.exists(), ok);
+    }
+}

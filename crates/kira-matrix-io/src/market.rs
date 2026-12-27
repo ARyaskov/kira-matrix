@@ -173,7 +173,15 @@ pub fn read_matrix_market_checked(
                 |v| Some(-v),
                 |v| v == 0.0,
             )?;
-            build(shape, entries, Some, options).map(MarketMatrix::Real)
+            crate::compress_checked(
+                CooMatrix::new(shape, entries)?,
+                options.layout,
+                options.duplicates,
+                options.zeros,
+                domain,
+            )
+            .map(MarketMatrix::Real)
+            .map_err(Into::into)
         }
         Field::Pattern => {
             let entries = read_entries(
@@ -245,6 +253,27 @@ fn real_measurement<R: BufRead>(
         }
     }
     Ok(value)
+}
+
+/// Verify real MEX tokens before accepting counts returned by an external
+/// floating point reader. Integer and pattern readers need only the header.
+pub fn validate_mex_tokens(
+    reader: impl BufRead,
+    limit: usize,
+    domain: crate::MeasurementValidator,
+) -> Result<(), MarketError> {
+    let (mut lines, field, coordinates) = read_header(reader, limit)?;
+    if field != Field::Real {
+        return Ok(());
+    }
+    visit_entries(
+        &mut lines,
+        coordinates,
+        |l, t| real_measurement(l, t, domain),
+        |x| Some(-x),
+        |x| x == 0.0,
+        |_, _, x| Ok(domain.check(crate::Numeric::Float(x))?),
+    )
 }
 
 fn read_header<R: BufRead>(reader: R, limit: usize) -> Result<Header<R>, MarketError> {

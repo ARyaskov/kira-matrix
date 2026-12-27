@@ -25,7 +25,7 @@ def main():
     with tempfile.TemporaryDirectory() as directory:
         directory = Path(directory)
         raw = directory / "repeated.npz"
-        for pair in [(-1., 3.), (.5, .5), (1., 2.)]:
+        for pair in [(-1., 3.), (.5, .5), (float(2**53), 1.), (1., 2.)]:
             sparse.save_npz(raw, sparse.coo_matrix((pair, ([0, 0], [0, 0])), shape=(1, 1)))
             result = subprocess.run([binary, "sum", "--input", raw, "--input-state", "counts"],
                                     capture_output=True)

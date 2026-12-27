@@ -243,6 +243,7 @@ pub fn read_npz_checked<R: Read + Seek>(
                 },
                 duplicates,
                 zeros,
+                domain,
             )
             .map(NpzMatrix::$kind)
         };
@@ -263,6 +264,7 @@ pub fn read_npz_checked<R: Read + Seek>(
             },
             duplicates,
             zeros,
+            domain,
         )
         .map(NpzMatrix::I32),
         Kind::Number(DType::I32) => read!(i32, I32),
@@ -342,12 +344,13 @@ fn read_indexes<R: Read + Seek>(
     Ok(result)
 }
 
-fn finish_matrix<T: NpyValue>(
+fn finish_matrix<T: NpyValue + crate::ExactCast>(
     shape: Shape,
     structure: Structure,
     values: Vec<T>,
     duplicates: DuplicatePolicy,
     zeros: ZeroPolicy,
+    domain: crate::MeasurementValidator,
 ) -> Result<SparseMatrix<T, u64>, NpzError> {
     let (layout, entries) = match structure {
         Structure::Coordinate(rows, cols) => {
@@ -402,7 +405,13 @@ fn finish_matrix<T: NpyValue>(
             (layout, entries)
         }
     };
-    Ok(CooMatrix::new(shape, entries)?.compress(layout, duplicates, zeros)?)
+    Ok(crate::compress_checked(
+        CooMatrix::new(shape, entries)?,
+        layout,
+        duplicates,
+        zeros,
+        domain,
+    )?)
 }
 
 /// Writes a SciPy sparse archive. CSR or CSC output must have the matching
