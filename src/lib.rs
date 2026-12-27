@@ -60,7 +60,7 @@ pub use operator::{Centered, MatrixOperator, Scaled};
 pub use projection::{ProjectionModel, ProjectionPreprocessing};
 
 mod tfidf;
-pub use tfidf::{TfidfModel, TfidfProfile, tfidf};
+pub use tfidf::{FeatureAxis, LabelledTfidf, TfidfModel, TfidfProfile, tfidf};
 
 pub use tfidf::TfidfOperator;
 #[cfg(feature = "linalg")]

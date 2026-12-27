@@ -46,7 +46,11 @@ impl TfidfModel {
 
     /// Accepts effective weights, including any logarithm for Signac 2 or 3.
     /// Zero weights suppress features, including undetected reference features.
-    pub fn from_idf(idf: Vec<f64>, scale: f64, profile: TfidfProfile) -> Result<Self, Error> {
+    pub fn from_positional_idf(
+        idf: Vec<f64>,
+        scale: f64,
+        profile: TfidfProfile,
+    ) -> Result<Self, Error> {
         if !scale.is_finite() || scale <= 0.0 {
             return Err(Error::InvalidValue(
                 "TF-IDF scale must be finite and positive",
@@ -131,7 +135,7 @@ impl<'a> TfidfWeights<'a> {
                 TfidfProfile::Signac2 | TfidfProfile::Signac3 => (observations / *value).ln_1p(),
             };
         }
-        let model = Cow::Owned(TfidfModel::from_idf(idf, scale, profile)?);
+        let model = Cow::Owned(TfidfModel::from_positional_idf(idf, scale, profile)?);
         Ok(Self { row_sums, model })
     }
 
@@ -329,4 +333,65 @@ pub fn lsi<T: ExactFloat, I: Index, P: Index>(
     check_axis_budget(matrix.shape(), options.memory_bytes)?;
     let operator = TfidfOperator::new(matrix, scale, profile)?;
     crate::truncated_svd(&operator, options)
+}
+
+/// A non-ambiguous ordered feature dictionary. Repeated display symbols are not IDs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FeatureAxis(Vec<String>);
+impl FeatureAxis {
+    pub fn new(ids: Vec<String>) -> Result<Self, Error> {
+        let mut seen = std::collections::HashSet::new();
+        if ids
+            .iter()
+            .any(|id| id.trim().is_empty() || !seen.insert(id))
+        {
+            return Err(Error::InvalidValue(
+                "feature identifiers must be unique and nonempty",
+            ));
+        }
+        Ok(Self(ids))
+    }
+    pub fn ids(&self) -> &[String] {
+        &self.0
+    }
+}
+
+/// Reusable external weights with mandatory axis verification.
+pub struct LabelledTfidf {
+    axis: FeatureAxis,
+    model: TfidfModel,
+}
+impl LabelledTfidf {
+    pub fn from_idf(
+        axis: FeatureAxis,
+        weights: Vec<f64>,
+        scale: f64,
+        profile: TfidfProfile,
+    ) -> Result<Self, Error> {
+        if weights.len() != axis.ids().len() {
+            return Err(Error::InvalidStructure("IDF axis length mismatch"));
+        }
+        Ok(Self {
+            axis,
+            model: TfidfModel::from_positional_idf(weights, scale, profile)?,
+        })
+    }
+    pub fn verify(&self, query: &[String]) -> Result<(), Error> {
+        if query != self.axis.ids() {
+            return Err(Error::InvalidStructure("IDF feature order mismatch"));
+        }
+        Ok(())
+    }
+    pub fn transform<T: ExactFloat, I: Index, P: Index>(
+        &self,
+        matrix: SparseView<'_, T, I, P>,
+        query: &[String],
+    ) -> Result<SparseMatrix<f64, u64>, Error> {
+        self.verify(query)?;
+        self.model.transform(matrix)
+    }
+    pub fn into_verified_model(self, query: &[String]) -> Result<TfidfModel, Error> {
+        self.verify(query)?;
+        Ok(self.model)
+    }
 }

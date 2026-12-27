@@ -194,16 +194,17 @@ fn fitted_idf_is_reused_across_observations() {
     assert_eq!(calculated.view().data(), &[1.5, 12.0, 18.0]);
     assert_eq!(calculated.view().indices(), &[0, 1, 3]);
 
-    let supplied = TfidfModel::from_idf(vec![2.0, 3.0, 4.0, 5.0], 1.0, TfidfProfile::Signac2)
-        .unwrap()
-        .transform(query.view())
-        .unwrap();
+    let supplied =
+        TfidfModel::from_positional_idf(vec![2.0, 3.0, 4.0, 5.0], 1.0, TfidfProfile::Signac2)
+            .unwrap()
+            .transform(query.view())
+            .unwrap();
     for (&actual, expected) in supplied.view().data().iter().zip([6.0, 12.0, 20.0, 30.0]) {
         assert!((actual - expected / 18.0).abs() < 1e-15);
     }
-    let invalid = TfidfModel::from_idf(vec![1.0], 1.0, TfidfProfile::Signac4).unwrap();
+    let invalid = TfidfModel::from_positional_idf(vec![1.0], 1.0, TfidfProfile::Signac4).unwrap();
     assert!(invalid.transform(query.view()).is_err());
-    assert!(TfidfModel::from_idf(vec![-1.0], 1.0, TfidfProfile::Signac4).is_err());
+    assert!(TfidfModel::from_positional_idf(vec![-1.0], 1.0, TfidfProfile::Signac4).is_err());
 }
 
 #[test]
@@ -232,7 +233,14 @@ fn signac_method_four_cli_uses_unscaled_counts_and_supplied_idf() {
         .arg(&matrix)
         .arg("--output")
         .arg(&output)
-        .args(["--profile", "signac-4", "--scale", "20", "--idf"])
+        .args([
+            "--positional",
+            "--profile",
+            "signac-4",
+            "--scale",
+            "20",
+            "--idf",
+        ])
         .arg(&weights)
         .output()
         .unwrap();
@@ -249,4 +257,22 @@ fn signac_method_four_cli_uses_unscaled_counts_and_supplied_idf() {
         .map(|record| record.split_whitespace().nth(2).unwrap().parse().unwrap())
         .collect();
     assert_eq!(values, [12.0, 6.0, 10.0]);
+}
+
+#[test]
+fn labelled_idf_rejects_reordered_or_duplicate_features() {
+    use kira_matrix::{FeatureAxis, LabelledTfidf};
+    let ids: Vec<String> = ["a", "b", "c", "d"].map(String::from).to_vec();
+    let model = LabelledTfidf::from_idf(
+        FeatureAxis::new(ids.clone()).unwrap(),
+        vec![2., 3., 4., 5.],
+        1.,
+        TfidfProfile::Signac4,
+    )
+    .unwrap();
+    assert!(model.transform(input().view(), &ids).is_ok());
+    let mut wrong = ids;
+    wrong.swap(0, 1);
+    assert!(model.transform(input().view(), &wrong).is_err());
+    assert!(FeatureAxis::new(vec!["a".into(), "a".into()]).is_err());
 }

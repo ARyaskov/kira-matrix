@@ -18,6 +18,7 @@ where
     validate_values(cli, matrix.data())?;
     let shape = matrix.shape();
     let observations = plan::observations(cli, orientation);
+    identity::resolve(cli, shape, observations)?;
     match &cli.command {
         Command::Inspect(_) => {
             let mathematical = matrix.count_nonzero();
@@ -206,8 +207,7 @@ where
             check_axis_length(shape, Direction::Columns, cli.max_segments)?;
             let source = kira_matrix::observations_as_rows(matrix, observations.into());
             let result = if let Some(path) = idf {
-                let weights = read_lines::<f64>(path, source.shape().cols)?;
-                kira_matrix::TfidfModel::from_idf(weights, *scale, weighting(*profile))?
+                identity::weights(cli, path, source.shape().cols, *scale, weighting(*profile))?
                     .transform(source)?
             } else {
                 kira_matrix::tfidf(source, *scale, weighting(*profile))?
@@ -257,8 +257,7 @@ where
             let matrix = kira_matrix::observations_as_rows(matrix, observations.into());
             let options = svd_options(decomposition);
             let result = if let Some(path) = idf {
-                let weights = read_lines::<f64>(path, matrix.shape().cols)?;
-                kira_matrix::TfidfModel::from_idf(weights, *scale, weighting(*profile))?
+                identity::weights(cli, path, matrix.shape().cols, *scale, weighting(*profile))?
                     .decompose(matrix, options)?
             } else {
                 kira_matrix::lsi(matrix, *scale, weighting(*profile), options)?

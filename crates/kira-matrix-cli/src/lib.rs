@@ -428,6 +428,12 @@ pub struct Stack {
 
 #[derive(Args)]
 pub struct Binary {
+    /// Ordered row IDs for a Matrix Market right operand.
+    #[arg(long)]
+    pub right_row_ids: Option<PathBuf>,
+    /// Ordered column IDs for a Matrix Market right operand.
+    #[arg(long)]
+    pub right_column_ids: Option<PathBuf>,
     #[command(flatten)]
     pub output: Output,
     /// Right Matrix Market input, or an AnnData source of the same format for backed concatenation.
@@ -447,6 +453,9 @@ pub struct Product {
 
 #[derive(Args)]
 pub struct BinaryProduct {
+    /// Ordered row IDs for a Matrix Market right operand.
+    #[arg(long)]
+    pub right_row_ids: Option<PathBuf>,
     #[command(flatten)]
     pub product: Product,
     /// Right matrix in Matrix Market coordinate format.
@@ -456,6 +465,16 @@ pub struct BinaryProduct {
 
 #[derive(Clone, Args)]
 pub struct Input {
+    /// Ordered feature IDs. Must match embedded metadata when available.
+    #[arg(long)]
+    pub feature_ids: Option<PathBuf>,
+    #[arg(skip)]
+    pub resolved_features: std::sync::OnceLock<Vec<String>>,
+    #[arg(skip)]
+    pub resolved_observations: std::sync::OnceLock<Vec<String>>,
+    /// Explicitly accept positional matching of external weights or matrix operands.
+    #[arg(long)]
+    pub positional: bool,
     #[arg(long)]
     pub input: PathBuf,
     #[arg(long, value_enum, default_value_t = InputFormat::Auto)]

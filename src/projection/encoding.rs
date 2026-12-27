@@ -102,7 +102,9 @@ pub(super) fn read(mut input: impl Read, max_bytes: u64) -> io::Result<Projectio
     let preprocessing = if let Some(profile) = profile {
         let scale = get_f64(&mut bounded)?;
         let idf = get_values(&mut bounded, features_usize)?;
-        ProjectionPreprocessing::Lsi(TfidfModel::from_idf(idf, scale, profile).map_err(invalid)?)
+        ProjectionPreprocessing::Lsi(
+            TfidfModel::from_positional_idf(idf, scale, profile).map_err(invalid)?,
+        )
     } else {
         let mut centers = capacity(features_usize).map_err(invalid)?;
         for _ in 0..features {

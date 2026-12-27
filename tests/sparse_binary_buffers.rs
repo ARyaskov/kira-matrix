@@ -115,7 +115,13 @@ fn cli_binary_operations_preserve_values_with_native_csc_input() {
         ("spgemm", [3 * large, 5 * large, 69, 10]),
     ] {
         let result = Command::new(env!("CARGO_BIN_EXE_kira-matrix"))
-            .args([command, "--input-format", "scio-u64", "--input"])
+            .args([
+                command,
+                "--positional",
+                "--input-format",
+                "scio-u64",
+                "--input",
+            ])
             .arg(&mex)
             .arg("--right")
             .arg(&right)
@@ -141,5 +147,52 @@ fn cli_binary_operations_preserve_values_with_native_csc_input() {
                 "{command}"
             );
         }
+    }
+}
+
+#[cfg(feature = "kira")]
+#[test]
+fn labelled_operands_require_matching_barcodes_and_gene_ids() {
+    use std::{fs, process::Command};
+    let root = tempfile::tempdir().unwrap();
+    let file = |s: &str| root.path().join(s);
+    let matrix = "%%MatrixMarket matrix coordinate integer general\n2 2 2\n1 1 3\n2 2 5\n";
+    fs::write(file("matrix.mtx"), matrix).unwrap();
+    fs::write(file("rhs.mtx"), matrix).unwrap();
+    fs::write(file("barcodes.tsv"), "a\nb\n").unwrap();
+    fs::write(file("features.tsv"), "g1\tX\ng2\tY\n").unwrap();
+    let run = |rows: &str, cols: &str| {
+        fs::write(file("rows"), rows).unwrap();
+        fs::write(file("cols"), cols).unwrap();
+        Command::new(env!("CARGO_BIN_EXE_kira-matrix"))
+            .args(["add", "--input"])
+            .arg(root.path())
+            .arg("--right")
+            .arg(file("rhs.mtx"))
+            .arg("--right-row-ids")
+            .arg(file("rows"))
+            .arg("--right-column-ids")
+            .arg(file("cols"))
+            .arg("--output")
+            .arg(file("out.mtx"))
+            .output()
+            .unwrap()
+    };
+    assert!(!run("g2\ng1\n", "a\nb\n").status.success());
+    assert!(!run("g1\ng2\n", "b\na\n").status.success());
+    let ok = run("g1\ng2\n", "a\nb\n");
+    assert!(ok.status.success(), "{ok:?}");
+    for (id, valid) in [("g2\t2\ng1\t1\n", false), ("g1\t2\ng2\t1\n", true)] {
+        fs::write(file("idf"), id).unwrap();
+        let run = Command::new(env!("CARGO_BIN_EXE_kira-matrix"))
+            .args(["tfidf", "--input"])
+            .arg(root.path())
+            .args(["--input-state", "counts", "--idf"])
+            .arg(file("idf"))
+            .arg("--output")
+            .arg(file("weights.mtx"))
+            .output()
+            .unwrap();
+        assert_eq!(run.status.success(), valid, "{run:?}");
     }
 }

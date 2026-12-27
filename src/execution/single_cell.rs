@@ -15,6 +15,18 @@ where
 {
     let input = cli.command.input();
     let selection = input.feature_type.as_deref();
+    if identity::needed(cli) {
+        if data.metadata.report.synthesized_gene_ids > 0
+            && !input.positional
+            && input.feature_ids.is_none()
+            && cli.provenance.is_none()
+        {
+            return Err("supply --feature-ids for an unlabelled feature axis".into());
+        }
+        if data.metadata.report.synthesized_gene_ids == 0 {
+            identity::bind(cli, &data.metadata.gene_ids, &data.metadata.barcodes)?;
+        }
+    }
     if cli.command.reject_duplicates() && data.metadata.report.merged_duplicates != 0 {
         return Err("duplicate coordinates in single-cell input".into());
     }

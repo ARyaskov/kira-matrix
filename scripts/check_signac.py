@@ -84,7 +84,7 @@ def main():
             for method in range(1, 5):
                 for mode in ["inferred", "supplied"]:
                     output = directory / "kira.mtx"
-                    weight_args = ["--idf", idf] if mode == "supplied" else []
+                    weight_args = ["--positional", "--idf", idf] if mode == "supplied" else []
                     subprocess.run(
                         [
                             binary, "tfidf", "--input", source, "--output", output,

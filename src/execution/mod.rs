@@ -88,6 +88,7 @@ mod annotated;
 #[cfg(any(feature = "hdf5", feature = "zarr"))]
 use annotated::transfer_anndata;
 mod grouping;
+mod identity;
 #[cfg(any(feature = "hdf5", feature = "zarr"))]
 mod modalities;
 mod plan;
@@ -344,6 +345,7 @@ fn dispatch(cli: &Cli, plan: &ExecutionPlan, stdout: &mut impl Write) -> CliResu
                     .set(data.samples.ids().to_vec())
                     .map_err(|_| "duplicate sample assignment")?;
             }
+            identity::bind(cli, data.features.ids(), data.samples.ids())?;
             let axis = data.orientation();
             match data.matrix {
                 MarketMatrix::Unsigned(m) => execute(cli, m.view(), axis, stdout),
@@ -403,6 +405,7 @@ fn dispatch(cli: &Cli, plan: &ExecutionPlan, stdout: &mut impl Write) -> CliResu
         InputFormat::KiraCache => {
             use kira_matrix::integration::{kira_shared_sc_cache::mmap_shared_cache, shared_cache};
             let mapping = mmap_shared_cache(&input.input)?;
+            identity::bind(cli, &mapping.genes, &mapping.barcodes)?;
             if matches!(cli.command, Command::Obs(_) | Command::Var(_)) {
                 let axis = if matches!(cli.command, Command::Obs(_)) {
                     &mapping.barcodes

@@ -130,6 +130,25 @@ pub(super) fn read(
         return Ok(());
     }
     let slot = anndata_slot(input.layer.as_deref());
+    if identity::needed(cli) {
+        let features = access!(
+            axis_labels,
+            &input.input,
+            slot,
+            Axis::Columns,
+            cli.max_segments
+        )
+        .map_err(backed_error)?;
+        let obs = access!(
+            axis_labels,
+            &input.input,
+            slot,
+            Axis::Rows,
+            cli.max_segments
+        )
+        .map_err(backed_error)?;
+        identity::bind(cli, &features, &obs)?;
+    }
     if let Command::Pseudobulk { labels, .. } = &cli.command {
         if matches!(cli.observations, Some(Direction::Columns)) {
             return Err("AnnData pseudobulk requires observations on rows".into());
