@@ -399,3 +399,35 @@ fn rank_deficient_sketch_recovers_the_nonzero_projector_and_null_vectors() {
         }
     }
 }
+
+#[test]
+fn operator_compensates_forward_and_adjoint_cancellation_in_both_layouts() {
+    use kira_matrix::AccumulationMode;
+    let row = matrix(
+        Shape::new(1, 3),
+        vec![(0, 0, 1e16), (0, 1, 1.0), (0, 2, -1e16)],
+    );
+    for transpose in [false, true] {
+        let source = if transpose {
+            row.view().transpose()
+        } else {
+            row.view()
+        };
+        for layout in [Layout::Csr, Layout::Csc] {
+            let matrix = source.to_layout::<u64, u64>(layout).unwrap();
+            let op = matrix.view();
+            let mut output = [0.0];
+            op.apply(transpose, 1, &[1.0; 3], &mut output).unwrap();
+            assert_eq!(output, [1.0]);
+            op.apply_with_mode(transpose, 1, &[1.0; 3], &mut output, AccumulationMode::Fast)
+                .unwrap();
+            assert_eq!(output, [0.0]);
+            assert_eq!(op.workspace_bytes(1).unwrap(), 3 * size_of::<f64>());
+            assert_eq!(
+                op.workspace_bytes_with_mode(1, AccumulationMode::Fast)
+                    .unwrap(),
+                0
+            );
+        }
+    }
+}

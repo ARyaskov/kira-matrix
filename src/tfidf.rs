@@ -5,8 +5,9 @@ use std::borrow::Cow;
 use kira_matrix_core::support::CompensatedSum;
 
 use crate::{
-    Error, ExactFloat, Index, MatrixOperator, Shape, SparseMatrix, SparseView, capacity, filled,
-    operator::{panel_shape, validate_output},
+    AccumulationMode, Error, ExactFloat, Index, MatrixOperator, Shape, SparseMatrix, SparseView,
+    capacity, filled,
+    operator::{PanelSum, compensation_bytes, panel_shape},
 };
 
 /// Controls the weighting formula for an observations-by-features matrix.
@@ -303,23 +304,30 @@ impl<T: ExactFloat, I: Index, P: Index> MatrixOperator for TfidfOperator<'_, T, 
         self.matrix.shape()
     }
 
-    fn workspace_bytes(&self, _width: usize) -> Result<usize, Error> {
-        axis_bytes(self.matrix.shape())
+    fn workspace_bytes_with_mode(
+        &self,
+        width: usize,
+        mode: AccumulationMode,
+    ) -> Result<usize, Error> {
+        axis_bytes(self.shape())?
+            .checked_add(compensation_bytes(self.shape(), width, mode)?)
+            .ok_or(Error::Overflow("TF-IDF operator workspace"))
     }
 
-    fn apply(
+    fn apply_with_mode(
         &self,
         transpose: bool,
         width: usize,
         input: &[f64],
         output: &mut [f64],
+        mode: AccumulationMode,
     ) -> Result<(), Error> {
         panel_shape(self.shape(), transpose, width, input, output)?;
         output.fill(0.0);
         if width == 0 {
             return Ok(());
         }
-        let kernel = kira_matrix_core::support::RowKernel::new()?;
+        let mut sum = PanelSum::new(output, mode)?;
         for (row, col, value) in self.matrix.entries() {
             let weight = self.weights.weight(row, col, value.exact_f64()?)?;
             if weight == 0.0 {
@@ -328,13 +336,9 @@ impl<T: ExactFloat, I: Index, P: Index> MatrixOperator for TfidfOperator<'_, T, 
             let (target, source) = if transpose { (col, row) } else { (row, col) };
             let source = source as usize * width;
             let target = target as usize * width;
-            kernel.add_scaled(
-                &mut output[target..target + width],
-                &input[source..source + width],
-                weight,
-            );
+            sum.add(target, &input[source..source + width], weight)?;
         }
-        validate_output(output)
+        sum.finish()
     }
 }
 

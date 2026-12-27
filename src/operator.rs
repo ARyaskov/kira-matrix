@@ -1,4 +1,6 @@
-use crate::{Error, ExactFloat, Index, Shape, SparseView, capacity, filled};
+use kira_matrix_core::support::RowKernel;
+
+use crate::{AccumulationMode, Error, ExactFloat, Index, Shape, SparseView, capacity, filled};
 
 /// A matrix exposed by forward and transpose multiplication. Panels are
 /// row-major and contain `width` right-hand sides. Implementations overwrite
@@ -6,7 +8,16 @@ use crate::{Error, ExactFloat, Index, Shape, SparseView, capacity, filled};
 pub trait MatrixOperator {
     fn shape(&self) -> Shape;
 
-    fn workspace_bytes(&self, width: usize) -> Result<usize, Error>;
+    fn workspace_bytes(&self, width: usize) -> Result<usize, Error> {
+        self.workspace_bytes_with_mode(width, AccumulationMode::default())
+    }
+
+    /// Maximum auxiliary memory required by either direction.
+    fn workspace_bytes_with_mode(
+        &self,
+        width: usize,
+        mode: AccumulationMode,
+    ) -> Result<usize, Error>;
 
     fn apply(
         &self,
@@ -14,7 +25,71 @@ pub trait MatrixOperator {
         width: usize,
         input: &[f64],
         output: &mut [f64],
+    ) -> Result<(), Error> {
+        self.apply_with_mode(transpose, width, input, output, AccumulationMode::default())
+    }
+
+    fn apply_with_mode(
+        &self,
+        transpose: bool,
+        width: usize,
+        input: &[f64],
+        output: &mut [f64],
+        mode: AccumulationMode,
     ) -> Result<(), Error>;
+}
+
+/// Adds scaled rows with the same accumulation policy as sparse SpMM.
+pub(crate) struct PanelSum<'a> {
+    kernel: RowKernel,
+    panel: &'a mut [f64],
+    corrections: Vec<f64>,
+}
+
+impl<'a> PanelSum<'a> {
+    pub(crate) fn new(panel: &'a mut [f64], mode: AccumulationMode) -> Result<Self, Error> {
+        let kernel = RowKernel::new()?;
+        let corrections = if mode == AccumulationMode::Fast {
+            Vec::new()
+        } else {
+            filled(panel.len(), 0.0)?
+        };
+        Ok(Self {
+            kernel,
+            panel,
+            corrections,
+        })
+    }
+
+    pub(crate) fn add(&mut self, offset: usize, input: &[f64], weight: f64) -> Result<(), Error> {
+        let range = offset..offset + input.len();
+        let correction = if self.corrections.is_empty() {
+            &mut []
+        } else {
+            &mut self.corrections[range.clone()]
+        };
+        self.kernel
+            .accumulate_scaled(&mut self.panel[range], correction, input, weight)
+    }
+
+    pub(crate) fn finish(self) -> Result<(), Error> {
+        RowKernel::finish_accumulation(self.panel, &self.corrections)
+    }
+}
+
+pub(crate) fn compensation_bytes(
+    shape: Shape,
+    width: usize,
+    mode: AccumulationMode,
+) -> Result<usize, Error> {
+    if mode == AccumulationMode::Fast || width == 0 {
+        return Ok(0);
+    }
+    usize::try_from(shape.rows.max(shape.cols))
+        .ok()
+        .and_then(|extent| extent.checked_mul(width))
+        .and_then(|elements| elements.checked_mul(size_of::<f64>()))
+        .ok_or(Error::Overflow("operator compensation workspace"))
 }
 
 pub(crate) fn panel_shape(
@@ -43,34 +118,35 @@ impl<T: ExactFloat, I: Index, P: Index> MatrixOperator for SparseView<'_, T, I, 
         (*self).shape()
     }
 
-    fn workspace_bytes(&self, _width: usize) -> Result<usize, Error> {
-        Ok(0)
+    fn workspace_bytes_with_mode(
+        &self,
+        width: usize,
+        mode: AccumulationMode,
+    ) -> Result<usize, Error> {
+        compensation_bytes(self.shape(), width, mode)
     }
 
-    fn apply(
+    fn apply_with_mode(
         &self,
         transpose: bool,
         width: usize,
         input: &[f64],
         output: &mut [f64],
+        mode: AccumulationMode,
     ) -> Result<(), Error> {
-        let kernel = kira_matrix_core::support::RowKernel::new()?;
         panel_shape(self.shape(), transpose, width, input, output)?;
         output.fill(0.0);
         if width == 0 {
             return Ok(());
         }
+        let mut sum = PanelSum::new(output, mode)?;
         let view = if transpose { self.transpose() } else { *self };
         for (row, col, value) in view.entries() {
             let source = col as usize * width;
             let target = row as usize * width;
-            kernel.add_scaled(
-                &mut output[target..target + width],
-                &input[source..source + width],
-                value.exact_f64()?,
-            );
+            sum.add(target, &input[source..source + width], value.exact_f64()?)?;
         }
-        validate_output(output)
+        sum.finish()
     }
 }
 
@@ -99,36 +175,44 @@ impl<O: MatrixOperator> MatrixOperator for Centered<O> {
         self.inner.shape()
     }
 
-    fn workspace_bytes(&self, width: usize) -> Result<usize, Error> {
+    fn workspace_bytes_with_mode(
+        &self,
+        width: usize,
+        mode: AccumulationMode,
+    ) -> Result<usize, Error> {
         self.inner
-            .workspace_bytes(width)?
+            .workspace_bytes_with_mode(width, mode)?
             .checked_add(
                 width
-                    .checked_mul(size_of::<f64>())
+                    .checked_mul(
+                        size_of::<f64>() * if mode == AccumulationMode::Fast { 1 } else { 2 },
+                    )
                     .ok_or(Error::Overflow("centering workspace"))?,
             )
             .ok_or(Error::Overflow("centering workspace"))
     }
 
-    fn apply(
+    fn apply_with_mode(
         &self,
         transpose: bool,
         width: usize,
         input: &[f64],
         output: &mut [f64],
+        mode: AccumulationMode,
     ) -> Result<(), Error> {
         panel_shape(self.shape(), transpose, width, input, output)?;
-        self.inner.apply(transpose, width, input, output)?;
+        self.inner
+            .apply_with_mode(transpose, width, input, output, mode)?;
         if width == 0 {
             return Ok(());
         }
         let mut correction = filled(width, 0.0)?;
+        let mut sum = PanelSum::new(&mut correction, mode)?;
         if transpose {
             for row in input.chunks_exact(width) {
-                for (sum, &value) in correction.iter_mut().zip(row) {
-                    *sum += value;
-                }
+                sum.add(0, row, 1.0)?;
             }
+            sum.finish()?;
             for (&mean, feature) in self.means.iter().zip(output.chunks_exact_mut(width)) {
                 for (value, &sum) in feature.iter_mut().zip(&correction) {
                     *value -= mean * sum;
@@ -136,10 +220,9 @@ impl<O: MatrixOperator> MatrixOperator for Centered<O> {
             }
         } else {
             for (&mean, feature) in self.means.iter().zip(input.chunks_exact(width)) {
-                for (sum, &value) in correction.iter_mut().zip(feature) {
-                    *sum += mean * value;
-                }
+                sum.add(0, feature, mean)?;
             }
+            sum.finish()?;
             for row in output.chunks_exact_mut(width) {
                 for (value, &sum) in row.iter_mut().zip(&correction) {
                     *value -= sum;
@@ -174,7 +257,11 @@ impl<O: MatrixOperator> MatrixOperator for Scaled<O> {
         self.inner.shape()
     }
 
-    fn workspace_bytes(&self, width: usize) -> Result<usize, Error> {
+    fn workspace_bytes_with_mode(
+        &self,
+        width: usize,
+        mode: AccumulationMode,
+    ) -> Result<usize, Error> {
         let scaled = self
             .factors
             .len()
@@ -182,24 +269,26 @@ impl<O: MatrixOperator> MatrixOperator for Scaled<O> {
             .and_then(|length| length.checked_mul(size_of::<f64>()))
             .ok_or(Error::Overflow("scaling workspace"))?;
         self.inner
-            .workspace_bytes(width)?
+            .workspace_bytes_with_mode(width, mode)?
             .checked_add(scaled)
             .ok_or(Error::Overflow("scaling workspace"))
     }
 
-    fn apply(
+    fn apply_with_mode(
         &self,
         transpose: bool,
         width: usize,
         input: &[f64],
         output: &mut [f64],
+        mode: AccumulationMode,
     ) -> Result<(), Error> {
         panel_shape(self.shape(), transpose, width, input, output)?;
         if width == 0 {
             return Ok(());
         }
         if transpose {
-            self.inner.apply(true, width, input, output)?;
+            self.inner
+                .apply_with_mode(true, width, input, output, mode)?;
             for (&factor, row) in self.factors.iter().zip(output.chunks_exact_mut(width)) {
                 for value in row {
                     *value *= factor;
@@ -211,7 +300,8 @@ impl<O: MatrixOperator> MatrixOperator for Scaled<O> {
             for (&factor, row) in self.factors.iter().zip(input.chunks_exact(width)) {
                 scaled.extend(row.iter().map(|value| factor * value));
             }
-            self.inner.apply(false, width, &scaled, output)
+            self.inner
+                .apply_with_mode(false, width, &scaled, output, mode)
         }
     }
 }

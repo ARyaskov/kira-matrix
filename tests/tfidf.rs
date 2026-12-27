@@ -118,7 +118,10 @@ fn lazy_tfidf_matches_forward_and_adjoint_products() {
         ] {
             let explicit = tfidf(view, 10.0, profile).unwrap();
             let lazy = TfidfOperator::new(view, 10.0, profile).unwrap();
-            assert_eq!(lazy.workspace_bytes(2).unwrap(), (3 + 4) * size_of::<f64>());
+            assert_eq!(
+                lazy.workspace_bytes(2).unwrap(),
+                (3 + 4 + 4 * 2) * size_of::<f64>()
+            );
             for (transpose, input, len) in [
                 (false, &[1.0, -3.0, 0.0, 4.0, 2.0, 0.5, -1.0, 5.0][..], 6),
                 (true, &[2.0, 0.5, -3.0, 0.0, 1.0, 8.0][..], 8),
@@ -275,4 +278,24 @@ fn labelled_idf_rejects_reordered_or_duplicate_features() {
     wrong.swap(0, 1);
     assert!(model.transform(input().view(), &wrong).is_err());
     assert!(FeatureAxis::new(vec!["a".into(), "a".into()]).is_err());
+}
+
+#[test]
+fn lazy_weighted_operator_preserves_small_signed_panel_contributions() {
+    use kira_matrix::{MatrixOperator, TfidfModel};
+    let counts = SparseMatrix::<u64, u64>::new(
+        Shape::new(1, 3),
+        Layout::Csr,
+        vec![0u64, 3],
+        vec![0u64, 1, 2],
+        vec![1, 1, 1],
+    )
+    .unwrap();
+    let model = TfidfModel::from_positional_idf(vec![1.0; 3], 1.0, TfidfProfile::Signac4).unwrap();
+    let operator = model.operator(counts.view()).unwrap();
+    let mut result = [0.0];
+    operator
+        .apply(false, 1, &[1e16, 1.0, -1e16], &mut result)
+        .unwrap();
+    assert_eq!(result, [1.0]);
 }

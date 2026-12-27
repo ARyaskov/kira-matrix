@@ -1,6 +1,7 @@
 use crate::{
-    Error, ExactFloat, Index, MatrixOperator, Shape, SparseView, capacity, filled,
-    operator::{panel_shape, validate_output},
+    AccumulationMode, Error, ExactFloat, Index, MatrixOperator, Shape, SparseView, capacity,
+    filled,
+    operator::{PanelSum, compensation_bytes, panel_shape},
 };
 
 /// A mean represented by two terms so small deviations survive rounding.
@@ -150,29 +151,39 @@ impl<T: ExactFloat, I: Index, P: Index> MatrixOperator for SparseCentered<'_, '_
         self.matrix.shape()
     }
 
-    fn workspace_bytes(&self, width: usize) -> Result<usize, Error> {
+    fn workspace_bytes_with_mode(
+        &self,
+        width: usize,
+        mode: AccumulationMode,
+    ) -> Result<usize, Error> {
+        let compensation = compensation_bytes(self.shape(), width, mode)?;
         let column_bytes =
             size_of::<bool>() + usize::from(self.has_sparse_split_center) * size_of::<usize>();
         self.centers
             .len()
             .checked_mul(column_bytes)
-            .and_then(|bytes| bytes.checked_add(width.checked_mul(size_of::<f64>())?))
+            .and_then(|bytes| {
+                let copies = if mode == AccumulationMode::Fast { 1 } else { 2 };
+                bytes.checked_add(width.checked_mul(copies * size_of::<f64>())?)
+            })
+            .and_then(|bytes| bytes.checked_add(compensation))
             .ok_or(Error::Overflow("PCA centering workspace"))
     }
 
-    fn apply(
+    fn apply_with_mode(
         &self,
         transpose: bool,
         width: usize,
         input: &[f64],
         output: &mut [f64],
+        mode: AccumulationMode,
     ) -> Result<(), Error> {
         panel_shape(self.shape(), transpose, width, input, output)?;
         output.fill(0.0);
         if width == 0 {
             return Ok(());
         }
-        let kernel = kira_matrix_core::support::RowKernel::new()?;
+        let mut sum = PanelSum::new(output, mode)?;
         let mut next_implicit = if self.has_sparse_split_center {
             filled(self.centers.len(), 0_usize)?
         } else {
@@ -186,11 +197,7 @@ impl<T: ExactFloat, I: Index, P: Index> MatrixOperator for SparseCentered<'_, '_
             };
             let source = source * width;
             let target = target * width;
-            kernel.add_scaled(
-                &mut output[target..target + width],
-                &input[source..source + width],
-                weight,
-            );
+            sum.add(target, &input[source..source + width], weight)
         };
         for (row, col, value) in self.matrix.entries() {
             let row = row as usize;
@@ -200,7 +207,7 @@ impl<T: ExactFloat, I: Index, P: Index> MatrixOperator for SparseCentered<'_, '_
             if !self.fully_stored[column] && center.origin != 0.0 {
                 // Both layouts visit each column's stored row indices in order.
                 for missing in next_implicit[column]..row {
-                    add(missing, column, center.subtract_from(0.0));
+                    add(missing, column, center.subtract_from(0.0))?;
                 }
                 next_implicit[column] = row + 1;
             }
@@ -209,36 +216,39 @@ impl<T: ExactFloat, I: Index, P: Index> MatrixOperator for SparseCentered<'_, '_
             } else {
                 value
             };
-            add(row, column, weight);
+            add(row, column, weight)?;
         }
         for (column, first_missing) in next_implicit.into_iter().enumerate() {
             let center = self.centers[column];
             if !self.fully_stored[column] && center.origin != 0.0 {
                 for missing in first_missing..self.shape().rows as usize {
-                    add(missing, column, center.subtract_from(0.0));
+                    add(missing, column, center.subtract_from(0.0))?;
                 }
             }
         }
         let mut correction = filled(width, 0.0)?;
+        let mut correction_sum = PanelSum::new(&mut correction, mode)?;
         if transpose {
             for panel_row in input.chunks_exact(width) {
-                kernel.add_scaled(&mut correction, panel_row, 1.0);
+                correction_sum.add(0, panel_row, 1.0)?;
             }
-            for (col, panel_col) in output.chunks_exact_mut(width).enumerate() {
+            correction_sum.finish()?;
+            for col in 0..self.centers.len() {
                 if !self.center_entries_directly(col) {
-                    kernel.add_scaled(panel_col, &correction, -self.centers[col].mean());
+                    sum.add(col * width, &correction, -self.centers[col].mean())?;
                 }
             }
         } else {
             for (col, panel_col) in input.chunks_exact(width).enumerate() {
                 if !self.center_entries_directly(col) {
-                    kernel.add_scaled(&mut correction, panel_col, -self.centers[col].mean());
+                    correction_sum.add(0, panel_col, -self.centers[col].mean())?;
                 }
             }
-            for panel_row in output.chunks_exact_mut(width) {
-                kernel.add_scaled(panel_row, &correction, 1.0);
+            correction_sum.finish()?;
+            for row in 0..self.shape().rows as usize {
+                sum.add(row * width, &correction, 1.0)?;
             }
         }
-        validate_output(output)
+        sum.finish()
     }
 }
