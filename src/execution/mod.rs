@@ -268,6 +268,25 @@ fn dispatch(cli: &Cli, plan: &ExecutionPlan, stdout: &mut impl Write) -> CliResu
     {
         return Err("this metadata command requires AnnData H5AD or Zarr input".into());
     }
+    if matches!(format, InputFormat::MatrixMarket)
+        && (input.feature_ids.is_some() || input.observation_ids.is_some())
+        && matches!(
+            cli.command,
+            Command::Sum(Reduction {
+                stream_order: Some(_),
+                ..
+            }) | Command::Canonicalize { external: true, .. }
+        )
+    {
+        if !input.input.is_file() {
+            return Err("streaming with axis labels requires a seekable Matrix Market file".into());
+        }
+        let shape = kira_matrix::market::coordinate_shape(
+            open_coordinate(&input.input)?,
+            plan.resources.streamed,
+        )?;
+        identity::resolve(cli, shape, plan.axes.observations)?;
+    }
     if let Command::Sum(Reduction {
         stream_order: Some(order),
         ..
@@ -388,6 +407,15 @@ fn dispatch(cli: &Cli, plan: &ExecutionPlan, stdout: &mut impl Write) -> CliResu
                     )
                     .map_err(|_| "feature annotations already resolved")?;
             }
+            identity::bind(cli, data.features.ids(), data.samples.ids())?;
+            identity::resolve(
+                cli,
+                kira_matrix::Shape::new(
+                    data.features.ids().len() as u64,
+                    data.samples.ids().len() as u64,
+                ),
+                Direction::Columns,
+            )?;
             if matches!(cli.command, Command::Inspect(_)) {
                 writeln!(
                     stdout,
@@ -414,7 +442,7 @@ fn dispatch(cli: &Cli, plan: &ExecutionPlan, stdout: &mut impl Write) -> CliResu
                     .set(data.samples.ids().to_vec())
                     .map_err(|_| "duplicate sample assignment")?;
             }
-            identity::bind(cli, data.features.ids(), data.samples.ids())?;
+
             let axis = data.orientation();
             match data.matrix {
                 MarketMatrix::Unsigned(m) => execute(cli, m.view(), axis, stdout),
@@ -430,6 +458,7 @@ fn dispatch(cli: &Cli, plan: &ExecutionPlan, stdout: &mut impl Write) -> CliResu
                 ($matrix:ident) => {{
                     let orientation = if let Some(bundle) = bundle {
                         bundle.bind(cli, $matrix.view().shape())?;
+                        identity::resolve(cli, $matrix.view().shape(), Direction::Rows)?;
                         let axis = match cli.command {
                             Command::Obs(_) => Some(&bundle.obs),
                             Command::Var(_) => Some(&bundle.var),
@@ -508,6 +537,7 @@ fn dispatch(cli: &Cli, plan: &ExecutionPlan, stdout: &mut impl Write) -> CliResu
             use kira_matrix::integration::{kira_shared_sc_cache::mmap_shared_cache, shared_cache};
             let mapping = mmap_shared_cache(&input.input)?;
             identity::bind(cli, &mapping.genes, &mapping.barcodes)?;
+            identity::resolve(cli, shared_cache(&mapping)?.shape(), Direction::Columns)?;
             if matches!(cli.command, Command::Obs(_) | Command::Var(_)) {
                 let axis = if matches!(cli.command, Command::Obs(_)) {
                     &mapping.barcodes
@@ -620,6 +650,7 @@ fn dispatch(cli: &Cli, plan: &ExecutionPlan, stdout: &mut impl Write) -> CliResu
             if reader.detected_format()?
                 == kira_matrix::integration::kira_scio::DetectedFormat::H5ad
             {
+                annotated::check_sample_keys(cli, annotated::Backend::H5ad)?;
                 annotated::validate_measurement_metadata(
                     cli,
                     &input.input,

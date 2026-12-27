@@ -15,9 +15,11 @@ import random
 import shutil
 import signal
 import statistics
+import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 
@@ -59,6 +61,7 @@ cat(sprintf("%.0f", result), sep = "\\n")
 
 SYNTHETIC_MODES = ("uniform", "zipf", "long-segment", "duplicates")
 EXACT_F64_LIMIT = 1 << 53
+SCRATCH_SAMPLE_SECONDS = 0.01
 
 
 @dataclass
@@ -129,7 +132,8 @@ def inspect_input(path, operation, width):
         if min(rows, columns) < 1 or entries < 0:
             raise ValueError("invalid benchmark matrix dimensions")
         result_length = {"total": 1, "rows": rows, "columns": columns, "spmm": rows * width}
-        result = [0] * result_length[operation]
+        result = [0] * result_length.get(operation, 0)
+        coordinates = {}
         right = [panel_row(col, width) for col in range(columns)] if operation == "spmm" else []
         previous = (0, 0)
         csr_order = csc_order = True
@@ -147,7 +151,10 @@ def inspect_input(path, operation, width):
                 raise ValueError(f"negative count {value!r}")
             total += count
             observed += 1
-            if operation == "rows":
+            if operation == "canonicalize":
+                key = (row, col)
+                coordinates[key] = coordinates.get(key, 0) + count
+            elif operation == "rows":
                 result[row - 1] += count
             elif operation == "columns":
                 result[col - 1] += count
@@ -159,6 +166,10 @@ def inspect_input(path, operation, width):
             raise ValueError(f"header declares {entries} records, found {observed}")
         if operation == "total":
             result[0] = total
+        elif operation == "canonicalize":
+            result = [rows, columns, len(coordinates)]
+            for (row, col), count in sorted(coordinates.items()):
+                result.extend((row, col, count))
         if (field == "real" or operation == "spmm") and max(total, max(result)) > EXACT_F64_LIMIT:
             raise ValueError("this workload exceeds the exact integer domain of f64")
         order = "csr" if csr_order else "csc" if csc_order else None
@@ -172,25 +183,58 @@ def verify_output(output, reference):
     for position, (actual, expected) in enumerate(zip(observed, reference), 1):
         if nonnegative_integer(actual) != expected:
             raise ValueError(f"output position {position} got {actual} instead of {expected}")
+    return 0
 
 
-def timed_child(metrics, command):
+def scratch_bytes(path):
+    size = 0
+    for file in path.rglob("*"):
+        try:
+            attributes = file.lstat()
+        except FileNotFoundError:
+            # A sort can remove a run while the sampler lists the directory.
+            continue
+        if stat.S_ISREG(attributes.st_mode):
+            size += attributes.st_size
+    return size
+
+
+def timed_child(metrics, scratch, command):
     import resource
 
-    start = time.perf_counter_ns()
-    child = subprocess.run(command, check=False)
-    elapsed_ns = time.perf_counter_ns() - start
+    scratch = Path(scratch)
+    stopped = threading.Event()
+    peak_scratch = 0
+
+    def sample():
+        nonlocal peak_scratch
+        while not stopped.wait(SCRATCH_SAMPLE_SECONDS):
+            peak_scratch = max(peak_scratch, scratch_bytes(scratch))
+
+    peak_scratch = scratch_bytes(scratch)
+    sampler = threading.Thread(target=sample)
+    sampler.start()
+    try:
+        start = time.perf_counter_ns()
+        child = subprocess.run(command, check=False)
+        elapsed_ns = time.perf_counter_ns() - start
+    finally:
+        stopped.set()
+        sampler.join()
+    peak_scratch = max(peak_scratch, scratch_bytes(scratch))
     peak = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
     Path(metrics).write_text(json.dumps({
         "wall_seconds": elapsed_ns / 1e9,
+        "sampled_peak_scratch_bytes": peak_scratch,
         "peak_rss_bytes": peak if sys.platform == "darwin" else peak * 1024,
     }), encoding="ascii")
     return child.returncode
 
 
-def run_trial(command, metrics, env, timeout, result):
+def run_trial(command, metrics, env, timeout, result, scratch=None, canonical_output=None):
+    scratch = metrics.parent if scratch is None else scratch
     with subprocess.Popen(
-        [sys.executable, str(Path(__file__).resolve()), "--measure", str(metrics), *map(str, command)],
+        [sys.executable, str(Path(__file__).resolve()), "--measure", str(metrics), str(scratch), *map(str, command)],
         text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, start_new_session=True,
     ) as process:
         try:
@@ -204,8 +248,15 @@ def run_trial(command, metrics, env, timeout, result):
             raise
         if process.returncode:
             raise RuntimeError(f"command failed with status {process.returncode}: {stderr.strip()}")
-    verify_output(stdout, result)
-    return json.loads(metrics.read_text(encoding="ascii"))
+    if canonical_output is not None:
+        with canonical_output.open(encoding="ascii") as source:
+            banner = source.readline().strip().lower().split()
+            if (len(banner) != 5 or banner[:3] != ["%%matrixmarket", "matrix", "coordinate"]
+                    or banner[3] not in ("integer", "real") or banner[4] != "general"):
+                raise ValueError("expected canonical general Matrix Market output")
+            stdout = source.read()
+    error = verify_output(stdout, result)
+    return {"max_absolute_error": error, **json.loads(metrics.read_text(encoding="ascii"))}
 
 
 def summarize(samples, entries):
@@ -215,9 +266,12 @@ def summarize(samples, entries):
     return {
         "samples": samples,
         "median_wall_seconds": median,
+        "mad_wall_seconds": statistics.median(abs(value - median) for value in times),
         "p95_wall_seconds": times[math.ceil(0.95 * len(times)) - 1],
         "median_peak_rss_bytes": statistics.median(rss),
         "max_peak_rss_bytes": rss[-1],
+        "max_sampled_scratch_bytes": max(sample["sampled_peak_scratch_bytes"] for sample in samples),
+        "max_absolute_error": max(sample["max_absolute_error"] for sample in samples),
         "stored_entries_per_second": entries / median,
     }
 
@@ -231,6 +285,27 @@ def thread_environment(threads):
         VECLIB_MAXIMUM_THREADS=str(threads),
         BLIS_NUM_THREADS=str(threads),
     )
+
+
+def host_profile():
+    cpu = platform.processor()
+    if sys.platform == "linux":
+        info = Path("/proc/cpuinfo").read_text(encoding="utf-8")
+        cpu = next((line.split(":", 1)[1].strip() for line in info.splitlines()
+                    if line.startswith(("model name", "Hardware"))), cpu)
+    elif sys.platform == "darwin":
+        result = subprocess.run(["/usr/sbin/sysctl", "-n", "machdep.cpu.brand_string"],
+                                capture_output=True, text=True, check=False)
+        if result.returncode == 0:
+            cpu = result.stdout.strip()
+    return {
+        "os": platform.system(),
+        "architecture": platform.machine(),
+        "cpu_model": cpu,
+        "logical_cpus": os.cpu_count(),
+        "available_cpus": len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count(),
+        "runner_image": os.environ.get("ImageOS"),
+    }
 
 
 def implementation_versions(compare):
@@ -250,7 +325,15 @@ def implementation_versions(compare):
     return versions
 
 
-def commands(args, path, fixture, panel, scratch, threads):
+def commands(args, path, fixture, panel, scratch, canonical_output, threads):
+    if args.operation == "canonicalize":
+        yield "kira-external", [
+            args.binary, "canonicalize", "--input", path, "--output", canonical_output,
+            "--external", "--storage", "csr", "--temp-dir", scratch,
+            "--run-entries", str(args.run_entries), "--merge-fan-in", "8",
+            "--max-segments", str(max(fixture.rows, fixture.columns)),
+        ]
+        return
     if args.operation == "spmm":
         output_entries = max(fixture.rows, fixture.columns) * args.right_columns
         operation = ["spmm", "--right", panel, "--right-columns", str(args.right_columns)]
@@ -292,25 +375,24 @@ def benchmark(args, path, fixture, directory):
     for threads in dict.fromkeys(args.threads):
         env = thread_environment(threads)
         trial_dir = directory / "trial"
-        methods = list(commands(args, path, fixture, panel, trial_dir, threads))
+        trial_out = directory / "result.mtx"
+        methods = list(commands(args, path, fixture, panel, trial_dir, trial_out, threads))
         samples = {name: [] for name, _ in methods}
         for repetition in range(args.warmups + args.repetitions):
             rotation = repetition % len(methods)
             for name, command in methods[rotation:] + methods[:rotation]:
                 with tempfile.TemporaryDirectory(dir=directory) as temp:
-                    # Give BPCells a fresh output directory and remove it after
-                    # each trial, outside the timed region.
-                    scratch = Path(temp)
-                    actual = [scratch if part == trial_dir else part for part in command]
+                    workspace = Path(temp)
+                    scratch = workspace / "scratch"
+                    scratch.mkdir()
+                    canonical = workspace / "result.mtx" if args.operation == "canonicalize" else None
+                    actual = [scratch if part == trial_dir else canonical if part == trial_out else part
+                              for part in command]
                     try:
-                        sample = run_trial(actual, scratch / "metrics.json", env, args.timeout, fixture.result)
+                        sample = run_trial(actual, workspace / "metrics.json", env, args.timeout,
+                                           fixture.result, scratch, canonical)
                     except (ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
                         raise RuntimeError(f"{path.name}, {name}, threads={threads}, trial={repetition + 1}: {exc}") from exc
-                    if name == "bpcells":
-                        sample["retained_scratch_bytes"] = sum(
-                            file.stat().st_size for file in scratch.rglob("*")
-                            if file.is_file() and file.name != "metrics.json"
-                        )
                 if repetition >= args.warmups:
                     samples[name].append(sample)
         for name in samples:
@@ -330,8 +412,8 @@ def positive_int(value):
 
 
 def main():
-    if len(sys.argv) >= 4 and sys.argv[1] == "--measure":
-        return timed_child(sys.argv[2], sys.argv[3:])
+    if len(sys.argv) >= 5 and sys.argv[1] == "--measure":
+        return timed_child(sys.argv[2], sys.argv[3], sys.argv[4:])
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("--input", action="append", type=Path, default=[], help="general .mtx or .mtx.gz")
@@ -340,7 +422,8 @@ def main():
     parser.add_argument("--columns", type=positive_int, default=100_000)
     parser.add_argument("--width", type=positive_int, default=8)
     parser.add_argument("--seed", type=int, default=1729)
-    parser.add_argument("--axis", dest="operation", choices=("total", "rows", "columns", "spmm"), default="total")
+    parser.add_argument("--axis", dest="operation", choices=("total", "rows", "columns", "spmm", "canonicalize"), default="total")
+    parser.add_argument("--run-entries", type=positive_int, default=65536, help="records per external sort run")
     parser.add_argument("--right-columns", type=positive_int, default=8)
     parser.add_argument("--repetitions", type=positive_int, default=5)
     parser.add_argument("--warmups", type=int, default=1)
@@ -358,12 +441,19 @@ def main():
     args.compare = list(dict.fromkeys(args.compare))
     if max(args.threads) > 1 and args.operation not in ("rows", "columns", "spmm"):
         parser.error("KIRA parallel benchmarking requires --axis rows, columns or spmm")
+    if args.operation == "canonicalize" and args.compare:
+        parser.error("external canonicalization uses the independent Python oracle")
     sources = [(path.resolve(), None) for path in args.input]
     modes = args.synthetic or (SYNTHETIC_MODES if not sources else [])
     with args.binary.open("rb") as binary:
         binary_hash = hashlib.file_digest(binary, "sha256").hexdigest()
     report = {
+        "schema": 2,
         "host": platform.platform(),
+        "host_profile": host_profile(),
+        "build_profile": os.environ.get("KIRA_BENCH_BUILD_PROFILE"),
+        "scratch_sample_seconds": SCRATCH_SAMPLE_SECONDS,
+        "external_sort_run_entries": args.run_entries if args.operation == "canonicalize" else None,
         "host_cpu_count": os.cpu_count(),
         "binary_sha256": binary_hash,
         "comparison_versions": implementation_versions(args.compare),
@@ -386,7 +476,10 @@ def main():
                 with gzip.open(path, "rb") as compressed, benchmark_input.open("wb") as decoded:
                     shutil.copyfileobj(compressed, decoded)
             fixture = inspect_input(benchmark_input, args.operation, args.right_columns)
+            with benchmark_input.open("rb") as source:
+                data_hash = hashlib.file_digest(source, "sha256").hexdigest()
             report["datasets"].append({
+                "matrix_sha256": data_hash,
                 "input": str(path) if synthetic is None else path.name,
                 "synthetic": synthetic,
                 "input_bytes": path.stat().st_size,

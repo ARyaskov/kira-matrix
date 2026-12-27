@@ -218,6 +218,36 @@ macro_rules! access_backend {
             }
         }};
     }
+pub(super) fn check_sample_keys(cli: &Cli, backend: Backend) -> CliResult {
+    let Command::Pseudobulk {
+        sample_key: true,
+        cell_ids: Some(path),
+        ..
+    } = &cli.command
+    else {
+        return Ok(());
+    };
+    let Some(samples) = access_backend!(
+        backend,
+        observation_samples,
+        &cli.command.input().input,
+        cli.max_segments
+    )
+    .map_err(backed_error)?
+    else {
+        return Ok(());
+    };
+    let labels = identity::read_ids(path, samples.len() as u64)?;
+    if labels
+        .iter()
+        .zip(samples)
+        .any(|(pair, id)| pair.split_once('\t').map(|p| p.0) != Some(id.as_str()))
+    {
+        return Err("ordered sample IDs differ from AnnData obs/sample_id".into());
+    }
+    Ok(())
+}
+
 type OutputAxes = (Vec<String>, Vec<String>);
 pub(super) fn output_axes(path: &Path, cli: &Cli) -> Result<Option<OutputAxes>, Box<dyn Error>> {
     let backend = match path.extension().and_then(|v| v.to_str()) {
@@ -247,6 +277,7 @@ pub(super) fn output_axes(path: &Path, cli: &Cli) -> Result<Option<OutputAxes>, 
 }
 
 pub(super) fn resolve_axes(cli: &Cli, backend: Backend, plan: &ExecutionPlan) -> CliResult {
+    check_sample_keys(cli, backend)?;
     let input = cli.command.input();
     let limits = kira_matrix::SparseLimits {
         max_entries: cli.max_input_entries,

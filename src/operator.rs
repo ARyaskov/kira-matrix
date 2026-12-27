@@ -74,6 +74,7 @@ impl<'a> PanelSum<'a> {
 
     /// Exposes the terms separately to retain the compensation when scaling
     /// or combining several partial panels.
+    #[cfg(feature = "linalg")]
     pub(crate) fn parts(&self, offset: usize, len: usize) -> (&[f64], &[f64]) {
         let range = offset..offset + len;
         let corrections = if self.corrections.is_empty() {
@@ -84,6 +85,7 @@ impl<'a> PanelSum<'a> {
         (&self.panel[range], corrections)
     }
 
+    #[cfg(feature = "linalg")]
     pub(crate) fn add_parts(
         &mut self,
         offset: usize,

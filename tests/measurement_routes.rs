@@ -151,3 +151,70 @@ fn normalized_count_transforms_are_nonnegative_but_standardized_values_can_be_si
         }
     }
 }
+
+#[test]
+fn integer_and_real_binary_duplicates_reject_the_same_merged_value() {
+    use kira_matrix::{
+        MeasurementValidator,
+        market::{MarketOptions, read_matrix_market_checked},
+    };
+    for field in ["integer", "real"] {
+        let text =
+            format!("%%MatrixMarket matrix coordinate {field} general\n1 1 2\n1 1 1\n1 1 1\n");
+        for (domain, ok) in [
+            (MeasurementValidator::Binary, false),
+            (MeasurementValidator::Counts, true),
+        ] {
+            assert_eq!(
+                read_matrix_market_checked(text.as_bytes(), MarketOptions::default(), domain)
+                    .is_ok(),
+                ok
+            );
+        }
+    }
+}
+
+#[test]
+fn streamed_axis_checks_precede_writing() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("a.mtx"),
+        "%%MatrixMarket matrix coordinate integer general\n1 2 1\n1 1 7\n",
+    )
+    .unwrap();
+    for (index, op) in [
+        vec!["sum", "--stream-order", "csr"],
+        vec!["canonicalize", "--external", "--output", "out.mtx"],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let run = || {
+            Command::new(env!("CARGO_BIN_EXE_kira-matrix"))
+                .current_dir(root)
+                .args(&op)
+                .args([
+                    "--input",
+                    "a.mtx",
+                    "--observations",
+                    "rows",
+                    "--feature-ids",
+                    "ids",
+                    "--provenance",
+                    &format!("run-{index}"),
+                ])
+                .output()
+                .unwrap()
+        };
+        fs::write(root.join("ids"), "short\n").unwrap();
+        let bad = run();
+        assert!(!bad.status.success() && bad.stdout.is_empty() && !root.join("out.mtx").exists());
+        fs::write(root.join("ids"), "a\nb\n").unwrap();
+        let valid = run();
+        assert!(valid.status.success(), "{valid:?}");
+        let report: serde_json::Value =
+            serde_json::from_slice(&fs::read(root.join(format!("run-{index}"))).unwrap()).unwrap();
+        assert!(report["axes"]["features_sha256"].is_string());
+    }
+}

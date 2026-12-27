@@ -75,7 +75,30 @@ def write_mex(root, genes, cells, counts, symbols=None):
     )
 
 
-def check_count(matrix_bin, peer, root):
+def validate_readback(report, features, samples, expected, units):
+    """Compare decoded axes and 1-based coordinates without rounding large counts."""
+    require(report["features"] == features, "Consumer reordered or renamed features")
+    require(report["samples"] == samples, "Consumer reordered or renamed groups")
+    require(report["value_units"] == units, "Consumer changed assignment units")
+    entries = {}
+    for row, col, value in report["entries"]:
+        key = row, col
+        require(type(row) is int and type(col) is int and key not in entries, "Invalid coordinate")
+        require(isinstance(value, (str, Decimal)) or type(value) is int, "Expected exact counts")
+        entries[key] = Decimal(value)
+    require(entries == expected, "Consumer decoded unexpected counts")
+
+
+def check_readback(reader, directory, features, samples, expected, units):
+    if reader is None:
+        print(f"NOT RUN downstream readback of {directory.name}. No reader supplied.", flush=True)
+        return
+    report = json.loads(invoke(reader, directory).stdout, parse_float=Decimal)
+    validate_readback(report, features, samples, expected, units)
+    print(f"PASS downstream readback of {directory.name} with {reader.name}.", flush=True)
+
+
+def check_count(matrix_bin, peer, root, reader=None):
     annotation = root / "genes.gtf"
     annotation.write_text(
         'chr1\tfixture\texon\t101\t200\t.\t+\t.\tgene_id "G1";\n'
@@ -137,9 +160,11 @@ def check_count(matrix_bin, peer, root):
         restored = root / f"restored-{field}.mtx"
         invoke(matrix_bin, "convert", "--input", result, "--output", restored)
         check_mtx(restored, (3, 2), field, expected)
+        check_readback(reader, result, ["G1", "G2", "G3"], ["pseudobulk_1", "pseudobulk_2"],
+                       expected, units)
 
 
-def check_scg(matrix_bin, peer, root):
+def check_scg(matrix_bin, peer, root, reader=None):
     mex = root / "scg-input"
     genes, cells = ["g3", "g1", "g2"], ["cell-z", "cell-a"]
     large = 9_007_199_254_740_993
@@ -171,6 +196,7 @@ def check_scg(matrix_bin, peer, root):
         require(rows(bundle / table) == rows(out / table), f"SCG contract differs in {table}")
     for result in (matrix, out / "counts.mtx", bundle / "counts.mtx"):
         check_mtx(result, (3, 1), "integer", expected)
+    check_readback(reader, bundle, genes, ["pseudobulk_1"], expected, "integer_assignments")
 
 
 def read_splice_cache(path):
@@ -302,7 +328,13 @@ def main():
     parser.add_argument("--projects", type=Path, default=Path(__file__).resolve().parents[2])
     for peer in PEERS:
         parser.add_argument(f"--{peer}", type=Path, help=f"path to an already built {peer} executable")
+    for peer in ("kira-count", "kira-scg"):
+        parser.add_argument(f"--{peer}-reader", type=Path,
+                            help="consumer executable accepting a bundle path and emitting decoded JSON")
     args = parser.parse_args()
+    for name in ["kira_count", "kira_scg"]:
+        if getattr(args, name + "_reader") and not getattr(args, name):
+            parser.error("a downstream reader also requires its peer producer executable")
     checks = dict(zip(PEERS, (check_count, check_scg, check_spliceqc)))
     matrix = args.matrix.resolve(strict=True)
     print(invoke(matrix, "--version").stdout.strip(), flush=True)
@@ -336,7 +368,9 @@ def main():
                 print("VERSION DRIFT. The supplied binary does not identify the inspected checkout.", flush=True)
             peer_root = root / peer
             peer_root.mkdir()
-            checks[peer](matrix, binary, peer_root)
+            reader = getattr(args, peer.replace("-", "_") + "_reader", None)
+            readers = [reader.resolve(strict=True)] if reader else []
+            checks[peer](matrix, binary, peer_root, *readers)
             print(f"PASS {peer} serialized output checks.", flush=True)
 
 

@@ -72,12 +72,23 @@ Omit inputs and synthetic options to generate all four synthetic fixtures.
 Each warmup and sample runs in a fresh process and checks every reported
 value against an independent Python integer calculation. Each timed
 invocation includes runtime startup, matrix import, computation and output
-serialization. The report contains individual samples, median wall time,
-nearest-rank p95, peak resident memory in bytes and input entries processed
-per second. It identifies the binary by SHA-256 and records comparator
-versions, matrix extent, and thread settings. These runs use the ordinary OS
-file cache. They do not evict cached data. BPCells reports retained scratch
-file bytes after the import and reduction. Transient file peaks may be higher.
+serialization. Reports include raw samples, median wall time, median absolute
+deviation, nearest-rank p95, peak RSS in bytes and input entries processed
+per second. Counts and integer-valued outputs use an exact Python oracle.
+Successful reports record a maximum absolute error of zero. A mismatch
+fails the workload before publication.
+
+The sampler records the highest observed logical size of regular scratch
+files in a dedicated directory. It samples every 10 ms and again after the
+child exits. A shorter-lived file or growth between scans can escape
+measurement. The final output file, OS cache and allocations outside this
+directory are excluded. BPCells receives this directory for import files.
+The external canonicalization workload uses it for sorting and merge runs.
+
+Reports identify the measured binary and input bytes by SHA-256, and
+include host hardware, comparator versions, matrix extent and thread
+settings. Runs use the ordinary OS file cache.
+
 
 The KIRA streaming total runs only when the input is strictly ordered and
 duplicate-free. KIRA parallel runs apply to row and column sums and SpMM.
@@ -86,3 +97,33 @@ SciPy's Matrix Market reader receives the requested parallelism directly.
 R Matrix and BPCells may perform these operations serially. The selected
 optional comparator must be installed. Do not compare this end-to-end
 measurement with kernel-only timings above.
+
+## Weekly regression checks
+
+The performance workflow records kernel timings and repeats representative
+row sums, SpMM and external COO canonicalization in fresh processes.
+Canonicalization results are checked by individual matrix coordinates,
+including the exact sum of each duplicate record group.
+
+For each workload, the comparison finds the latest available successful
+artifact with the same CPU model and core availability, architecture,
+benchmark profile, inputs, operation, thread counts and trial settings.
+An incompatible or missing baseline starts a new series. Keep reports when
+comparing builds locally.
+
+```sh
+python scripts/compare_benchmark_workloads.py performance-results/*.json \
+  --baseline-dir performance-baselines --output comparison.json --fail-on-regressions
+```
+
+Place the previous workload reports in numbered run directories below
+`performance-baselines` and give each report the same basename as its
+current counterpart. Pass only raw workload reports, before adding the
+comparison report to the collected artifact.
+
+The gate uses a relative threshold of 20% and takes the maximum of that
+threshold and a noise floor for each metric. The time floor is three times
+the larger median absolute deviation from the current and baseline runs.
+The RSS floor is 4 MiB and the sampled scratch floor is 64 KiB. The comparison
+also records throughput deltas and flags increased numerical error. Timing
+and memory results remain dependent on the runner and data.

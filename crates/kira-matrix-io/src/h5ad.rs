@@ -884,6 +884,15 @@ pub fn axis_keys(
     read_text_key(&group, &key, limit, true)
 }
 
+/// Read the sample component of a composite observation identity when present.
+pub fn observation_samples(path: &Path, limit: usize) -> Result<Option<Vec<String>>, H5adError> {
+    let file = File::open(path)?;
+    if !file.link_exists("obs") || !file.group("obs")?.link_exists("sample_id") {
+        return Ok(None);
+    }
+    axis_keys(path, MatrixSlot::X, Axis::Rows, Some("sample_id"), limit).map(Some)
+}
+
 /// Reads modality labels for the variable axis belonging to the selected slot.
 pub fn feature_types(
     path: &Path,

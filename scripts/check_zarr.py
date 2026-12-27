@@ -10,7 +10,7 @@ import anndata
 from scipy import sparse
 import zarr
 
-from check_anndata import assert_backed, assert_metadata, assert_value, fixture
+from check_anndata import assert_backed, assert_copied_slot, assert_metadata, assert_value, fixture
 
 
 def main():
@@ -58,7 +58,7 @@ def main():
 
             invoke("eliminate-zeros", "--input", source, "--output", changed, "--output-layer", "nonzero")
             updated = anndata.read_zarr(changed)
-            assert_metadata(updated, expected)
+            assert_copied_slot(updated, expected)
             assert_value(updated.X, expected.X)
             assert_value(updated.layers["counts"], expected.layers["counts"])
             nonzero = expected.X.copy()

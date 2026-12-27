@@ -7,6 +7,11 @@ on:
 
 permissions:
   contents: read
+  actions: read
+
+defaults:
+  run:
+    shell: bash
 
 jobs:
   sparse:
@@ -18,5 +23,49 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: lscpu
-      - run: cargo bench --locked --bench workloads
+      - name: Test benchmark fixtures and comparison
+        run: python3 -m unittest discover -s scripts -p 'test*benchmark_workloads*.py'
+      - name: Measure sparse workloads
+        run: |
+          mkdir -p performance-results
+          lscpu
+          cargo bench --locked --bench workloads | tee performance-results/kernels.txt
+          cargo build --release --locked --bin kira-matrix
+          export KIRA_BENCH_BUILD_PROFILE="release/default/$(rustc --version)"
+          for axis in rows spmm; do
+            python3 scripts/benchmark_workloads.py target/release/kira-matrix \
+              --axis "$axis" --threads 1 --threads 4 --repetitions 7 --warmups 2 \
+              --synthetic uniform --synthetic zipf --rows 100000 --columns 100000 \
+              --output "performance-results/$axis.json"
+          done
+          python3 scripts/benchmark_workloads.py target/release/kira-matrix \
+            --axis canonicalize --synthetic duplicates --repetitions 7 --warmups 2 \
+            --rows 100000 --columns 100000 --output performance-results/canonicalize.json
+      - name: Retrieve recent baseline reports
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BENCH_BRANCH: ${{ github.ref_name }}
+        run: |
+          mkdir -p performance-baselines
+          past_runs="$(gh run list --workflow performance.yml --branch "$BENCH_BRANCH" \
+            --status success --limit 12 --json databaseId --jq '.[].databaseId')"
+          for run in $past_runs; do
+            if ! gh run download "$run" --name sparse-performance --dir "performance-baselines/$run"; then
+              printf 'Baseline artifact unavailable for run %s\n' "$run"
+            fi
+          done
+      - name: Compare matching runs
+        run: |
+          python3 scripts/compare_benchmark_workloads.py \
+            performance-results/{canonicalize,rows,spmm}.json \
+            --baseline-dir performance-baselines \
+            --output performance-results/comparison.json \
+            --fail-on-regressions | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Publish raw samples and comparison
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sparse-performance
+          path: performance-results/
+          retention-days: 90
+          if-no-files-found: ignore

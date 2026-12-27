@@ -65,6 +65,8 @@ pub fn write_concatenated(
             AnnDataFormat::H5ad => crate::h5ad::has_missing_coverage(path)?,
             #[cfg(feature = "zarr")]
             AnnDataFormat::Zarr => crate::zarr::has_missing_coverage(path)?,
+            #[cfg(not(all(feature = "hdf5", feature = "zarr")))]
+            _ => return Err("join source requires its corresponding build feature".into()),
         };
         if has_missing && !axes.zero_imputed_inputs[side] && !axes.composed_inputs[side] {
             return Err("join source has unavailable measurements".into());

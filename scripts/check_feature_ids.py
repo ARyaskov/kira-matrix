@@ -59,6 +59,22 @@ def check(binary, root, suffix):
     assert record["output_axes"]["features_sha256"] == ordered([b"G2", b"G1", b"G3"])
     meta = root / "meta.tsv"
     meta.write_text("barcode\tsample_id\na\tA\nb\tB\n")
+    sample_path = root / ("samples." + suffix)
+    sample_data = data.copy()
+    sample_data.obs_names = ["c", "c"]
+    sample_data.obs["sample_id"] = ["B", "A"]
+    (sample_data.write_h5ad if suffix == "h5ad" else sample_data.write_zarr)(sample_path)
+    pairs, table = root / "pairs", root / "samples.tsv"
+    table.write_text("barcode\tsample_id\nc\tA\nc\tB\n")
+    grouped = root / f"sample-{suffix}.mtx"
+    args = [binary, "pseudobulk", "--input", sample_path, "--metadata", table, "--output", grouped,
+            "--input-state", "counts", "--sample-key", "--cell-ids", pairs]
+    pairs.write_text("A\tc\nB\tc\n")
+    denied = subprocess.run(args, capture_output=True)
+    assert denied.returncode and b"ordered sample IDs differ" in denied.stderr and not grouped.exists()
+    pairs.write_text("B\tc\nA\tc\n")
+    subprocess.run(args, check=True)
+    np.testing.assert_array_equal(mmread(grouped, spmatrix=True).toarray(), [[0, 11, 3], [5, 0, 7]])
     labels = root / "expected.txt"
     for peer in ["kira-scg", "kira-count"]:
         output = root / f"{suffix}-{peer}"

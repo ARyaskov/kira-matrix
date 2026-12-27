@@ -21,6 +21,8 @@ class BenchmarkWorkloadsTest(unittest.TestCase):
             self.assertEqual(rows.result, [9007199254740994, 10])
             self.assertEqual(rows.total, 9007199254741004)
             self.assertIsNone(rows.order)
+            canonical = inspect_input(source, "canonicalize", 2)
+            self.assertEqual(canonical.result, [2, 3, 3, 1, 1, 9007199254740994, 2, 1, 2, 2, 3, 8])
             columns = inspect_input(source, "columns", 2)
             self.assertEqual(columns.result, [9007199254740996, 0, 8])
             verify_output("9007199254740994.0 10", rows.result)
@@ -69,14 +71,39 @@ class BenchmarkWorkloadsTest(unittest.TestCase):
             readings = run_trial(command, metrics, thread_environment(1), 10, [3])
             self.assertGreater(readings["wall_seconds"], 0)
             self.assertGreater(readings["peak_rss_bytes"], 0)
+            self.assertEqual(readings["max_absolute_error"], 0)
+            self.assertEqual(readings["sampled_peak_scratch_bytes"], 0)
             with self.assertRaises(ValueError):
                 run_trial(command, metrics, thread_environment(1), 10, [4])
 
+    @unittest.skipUnless(sys.platform in ("darwin", "linux"), "requires process RSS accounting")
+    def test_scratch_sampler_observes_a_removed_run(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            scratch = root / "scratch"
+            scratch.mkdir()
+            command = [sys.executable, "-c", (
+                "from pathlib import Path; import time; import sys; "
+                "path = Path(sys.argv[1]); "
+                "path.write_bytes(b'x' * 16384); time.sleep(0.2); path.unlink(); print(3)"
+            ), scratch / "run"]
+            sample = run_trial(command, root / "metrics.json", thread_environment(1),
+                               10, [3], scratch=scratch)
+            self.assertEqual(sample["sampled_peak_scratch_bytes"], 16384)
+            self.assertEqual(list(scratch.iterdir()), [])
+
     def test_summary_uses_nearest_rank_p95(self):
-        samples = [{"wall_seconds": value, "peak_rss_bytes": value * 10} for value in range(20, 0, -1)]
+        samples = [
+            {"wall_seconds": value, "peak_rss_bytes": value * 10,
+             "sampled_peak_scratch_bytes": 2 * value, "max_absolute_error": 0}
+            for value in range(20, 0, -1)
+        ]
         summary = summarize(samples, 21)
         self.assertEqual(summary["p95_wall_seconds"], 19)
         self.assertEqual(summary["median_wall_seconds"], 10.5)
+        self.assertEqual(summary["mad_wall_seconds"], 5)
+        self.assertEqual(summary["max_sampled_scratch_bytes"], 40)
+        self.assertEqual(summary["max_absolute_error"], 0)
         self.assertEqual(summary["max_peak_rss_bytes"], 200)
         self.assertEqual(summary["stored_entries_per_second"], 2)
 

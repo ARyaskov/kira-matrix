@@ -285,4 +285,17 @@ fn source_units_round_trip_and_mixed_assays_do_not_collapse() {
             .unwrap();
         assert_eq!(cmd.status.success(), unit == "umi", "{cmd:?}");
     }
+    fs::write(p.join("wrong.txt"), "g2\ng1\n").unwrap();
+    let mismatch = Command::new(env!("CARGO_BIN_EXE_kira-matrix"))
+        .current_dir(p)
+        .args(["var", "--input", "bundle", "--feature-ids", "wrong.txt"])
+        .output()
+        .unwrap();
+    assert!(!mismatch.status.success());
+    assert!(mismatch.stdout.is_empty());
+    let path = p.join("bundle/metadata.json");
+    let mut meta: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    meta["coverage"] = "missing".into();
+    fs::write(path, serde_json::to_vec(&meta).unwrap()).unwrap();
+    assert!(CountBundle::read(&p.join("bundle"), 8, 8).is_err());
 }

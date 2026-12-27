@@ -65,3 +65,37 @@ in `check_ecosystems.py`. They require the Scanpy validation environment and
 the requested R packages, and fail if a requested peer is unavailable.
 Run `python scripts/test_check_assays.py` to check the numerical comparator
 and bounded input reader with valid and malformed inputs.
+
+## Full sparse decomposition and held-out projection
+
+Use feature-by-observation count matrices without filtering, with enough
+memory for the sparse reference and the CLI matrix at the same time.
+
+```sh
+python scripts/check_sparse_projection.py target/release/kira-matrix \
+  --pbmc-mtx pbmc3k/matrix.mtx --atac-mtx atac/matrix.mtx --json projection.json
+python scripts/check_assay_contracts.py target/release/kira-matrix
+```
+
+The first command compares centered log-normalized PCA and TF-IDF LSI
+against independent SciPy sparse operators and ARPACK. The report includes
+the source and executable hashes, singular values' relative errors, residuals,
+subspace angles and reconstruction errors. The held-out comparison uses the
+saved loadings with independently computed reference centers or reference IDF.
+The default rank is two. A tie across the requested subspace boundary makes
+the comparison ambiguous and fails the check. The second command exercises
+deterministic synthetic panels, spatial annotations, shared display names
+across modalities, small sparse models and a 1.3 million observation stream.
+Synthetic checks do not establish accuracy on the corresponding real assays.
+
+## Bidirectional consumer checks
+
+`scripts/check_consumers.py` accepts `--kira-count` and `--kira-scg` producer
+executables. Once the consumers support reading matrix bundles, supply
+`--kira-count-reader` and `--kira-scg-reader` as well. Each reader adapter
+takes a bundle directory as its sole argument and prints a JSON object
+containing decoded `features`, `samples`, `value_units` and `entries`.
+Entries are triples of one-based row, one-based column and exact value.
+Use decimal text for values if the reader's JSON encoder rounds integers.
+Adapters must exercise the corresponding consumer's import implementation.
+The runner reports missing readers separately from producer comparisons.

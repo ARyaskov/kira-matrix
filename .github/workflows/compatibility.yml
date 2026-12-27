@@ -32,6 +32,11 @@ jobs:
       - run: python scripts/check_anndata_transfer.py target/release/kira-matrix
       - run: python scripts/check_anndata_memory.py target/release/kira-matrix
       - run: python scripts/check_alignment.py target/release/kira-matrix
+      - run: python scripts/check_feature_ids.py target/release/kira-matrix
+      - run: python scripts/check_anndata_resources.py target/release/kira-matrix --format h5ad
+      - run: python scripts/check_anndata_resources.py target/release/kira-matrix --format zarr
+      - run: python scripts/check_assay_contracts.py target/release/kira-matrix
+      - run: python -m unittest discover -s scripts -p 'test*.py'
       - run: python scripts/check_stream_limits.py target/release/kira-matrix
       - run: python scripts/check_scio_hdf5.py target/release/kira-matrix
       - run: python scripts/check_decomposition.py target/release/kira-matrix

@@ -159,9 +159,10 @@ pub fn read_matrix_market_checked(
                 |v| v == 0,
             )?;
             if entries.iter().any(|&(_, _, value)| value < 0) {
-                build(shape, entries, |v| i64::try_from(v).ok(), options).map(MarketMatrix::Integer)
+                build(shape, entries, |v| i64::try_from(v).ok(), options, domain)
+                    .map(MarketMatrix::Integer)
             } else {
-                build(shape, entries, |v| u64::try_from(v).ok(), options)
+                build(shape, entries, |v| u64::try_from(v).ok(), options, domain)
                     .map(MarketMatrix::Unsigned)
             }
         }
@@ -197,7 +198,7 @@ pub fn read_matrix_market_checked(
                 |_| None,
                 |v| !v,
             )?;
-            build(shape, entries, Some, options).map(MarketMatrix::Pattern)
+            build(shape, entries, Some, options, domain).map(MarketMatrix::Pattern)
         }
     }
 }
@@ -274,6 +275,11 @@ pub fn validate_mex_tokens(
         |x| x == 0.0,
         |_, _, x| Ok(domain.check(crate::Numeric::Float(x))?),
     )
+}
+
+/// Parse just the coordinate header for axis checks before a streaming pass.
+pub fn coordinate_shape(reader: impl BufRead, limit: usize) -> Result<Shape, MarketError> {
+    Ok(read_header(reader, limit)?.2.shape)
 }
 
 fn read_header<R: BufRead>(reader: R, limit: usize) -> Result<Header<R>, MarketError> {
@@ -428,11 +434,12 @@ fn visit_entries<T: Copy, R: BufRead>(
     Ok(())
 }
 
-fn build<T: Value, U>(
+fn build<T: crate::ExactCast, U>(
     shape: Shape,
     raw: Vec<(u64, u64, U)>,
     mut cast: impl FnMut(U) -> Option<T>,
     options: MarketOptions,
+    domain: crate::MeasurementValidator,
 ) -> Result<SparseMatrix<T, u64>, MarketError> {
     let mut entries = capacity(raw.len())?;
     for (row, col, value) in raw {
@@ -441,10 +448,12 @@ fn build<T: Value, U>(
         ))?;
         entries.push((row, col, value));
     }
-    Ok(CooMatrix::new(shape, entries)?.compress(
+    Ok(crate::compress_checked(
+        CooMatrix::new(shape, entries)?,
         options.layout,
         options.duplicates,
         options.zeros,
+        domain,
     )?)
 }
 

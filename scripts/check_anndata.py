@@ -3,6 +3,7 @@
 import argparse
 from collections.abc import Mapping
 import hashlib
+import json
 from importlib.metadata import version
 from pathlib import Path
 import subprocess
@@ -39,6 +40,17 @@ def assert_metadata(actual, expected):
     assert_value(actual.raw.X, expected.raw.X)
     assert_value(actual.raw.var, expected.raw.var)
     assert_value(actual.raw.varm, expected.raw.varm)
+
+
+def assert_copied_slot(actual, expected):
+    history = actual.uns.pop("kira_layer_history")
+    record, = (json.loads(data.tobytes()) for data in history.values())
+    assert record["schema"] == "kira.layer-transform/2"
+    assert record["operation"] == "copy"
+    assert record["source_slot"] == "X" and record["target_slot"] == "layers/nonzero"
+    assert record["target_measurement"] == record["source_measurement"] == {"state": None, "unit": None}
+    assert not record["replaced_existing_slot"]
+    assert_metadata(actual, expected)
 
 
 def assert_backed(invoke, source, expected, directory):
@@ -201,7 +213,7 @@ def main():
         expected_nonzero = source.X.copy()
         expected_nonzero.eliminate_zeros()
         assert_value(reread.layers["nonzero"], expected_nonzero)
-        assert_metadata(reread, source)
+        assert_copied_slot(reread, source)
         invoke("convert", "--input", input_path, "--layer", "raw/X", "--output", rewritten, "--storage", "csc")
         reread = anndata.read_h5ad(rewritten)
         assert sparse.isspmatrix_csc(reread.raw.X)

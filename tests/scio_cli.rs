@@ -551,6 +551,16 @@ fn shared_cache_uses_embedded_keys_for_metadata_and_pseudobulk() {
     .unwrap();
     assert_eq!(run(&cache, &["obs"]).stdout, b"\"B\"\n\"A\"\n");
     assert_eq!(run(&cache, &["var"]).stdout, b"\"g2\"\n\"g1\"\n");
+    let wrong = d.path().join("wrong-ids");
+    fs::write(&wrong, "A\nB\n").unwrap();
+    assert!(
+        !run(
+            &cache,
+            &["obs", "--observation-ids", wrong.to_str().unwrap()]
+        )
+        .status
+        .success()
+    );
     let meta = d.path().join("design.tsv");
     fs::write(&meta, "sample_id\tbarcode\nx\tA\ny\tB\n").unwrap();
     let out = d.path().join("out.mtx");

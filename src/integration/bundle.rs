@@ -51,6 +51,12 @@ impl CountBundle {
         {
             return Err("unsupported count bundle schema or axes".into());
         }
+        if metadata
+            .get("coverage")
+            .is_some_and(|policy| policy != "complete")
+        {
+            return Err("count bundle requires complete coverage".into());
+        }
         let version = metadata["tool_version"]
             .as_str()
             .filter(|s| !s.is_empty())

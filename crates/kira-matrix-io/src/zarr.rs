@@ -877,6 +877,14 @@ pub fn axis_keys(
     read_text_key(store, &format!("{group}/{key}"), limit, true)
 }
 
+/// Read the sample component of a composite observation identity when present.
+pub fn observation_samples(path: &Path, limit: usize) -> Result<Option<Vec<String>>, ZarrError> {
+    if !path.join("obs/sample_id").try_exists()? {
+        return Ok(None);
+    }
+    axis_keys(path, MatrixSlot::X, Axis::Rows, Some("sample_id"), limit).map(Some)
+}
+
 /// Reads modality labels for the variable axis belonging to the selected slot.
 pub fn feature_types(
     path: &Path,
