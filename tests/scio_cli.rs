@@ -422,6 +422,11 @@ fn strict_validation_sees_duplicates_hidden_by_zero_elision() {
             } else {
                 fs::write(&p, matrix).unwrap();
             }
+            let report = run(&p, &["inspect", "--input-format", "scio-u64"]);
+            assert!(
+                String::from_utf8_lossy(&report.stdout)
+                    .contains(&format!("merged_duplicates\t{}\n", usize::from(!valid)))
+            );
             let check = run(&p, &["validate", "--input-format", "scio-u64"]);
             assert_eq!(check.status.success(), valid, "{check:?}");
             if !valid {

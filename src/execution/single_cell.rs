@@ -19,13 +19,10 @@ where
         return Err("duplicate coordinates in single-cell input".into());
     }
     let report = &data.metadata.report;
-    if cli.command.reject_duplicates() {
-        if !report.duplicate_gene_ids.is_empty() || !report.duplicate_barcodes.is_empty() {
-            return Err("duplicate feature ID or barcode in single-cell input".into());
-        }
-        if data.metadata.format == "mtx10x" && report.explicit_zeros > 0 {
-            check_raw_coordinates(&data.metadata.provenance.source_path, cli.max_entries)?;
-        }
+    if cli.command.reject_duplicates()
+        && (!report.duplicate_gene_ids.is_empty() || !report.duplicate_barcodes.is_empty())
+    {
+        return Err("duplicate feature ID or barcode in single-cell input".into());
     }
     if matches!(cli.command, Command::Inspect(_)) {
         for (label, n) in [

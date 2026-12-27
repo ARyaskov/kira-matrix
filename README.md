@@ -113,3 +113,9 @@ are hashed recursively, including metadata. Keep inputs immutable during a run.
 Records contain local paths and arguments and should be treated as private.
 The sidecar is published after successful execution. A sidecar write failure
 does not roll back an already written matrix.
+
+### Local MEX dependency
+
+Until a release includes `kira-scio` commit `f05ff66`, build with that checkout
+at `../kira-scio`. The published 0.4.0 reader omits zero-valued repeats from
+its duplicate report. Switch to the registry only when that test passes.
