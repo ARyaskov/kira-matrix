@@ -35,6 +35,12 @@ def exercise(directory, suffix):
         else:
             return mmread(out, spmatrix=True).toarray()
 
+    store(left, ["a", "b"], [-1, 2])
+    for output_suffix in [".zarr", ".h5ad"]:
+        invalid = directory / ("invalid" + output_suffix)
+        run = subprocess.run([sys.argv[1], "convert", "--input", left, "--output", invalid,
+                              "--input-state", "counts"], capture_output=True)
+        assert run.returncode and b"measurement" in run.stderr and not invalid.exists(), run
     store(left, ["a", "b", "d"], [1, 2, 3])
     store(right, ["b", "c", "a"], [4, 5, 6])
     join(fail=True)

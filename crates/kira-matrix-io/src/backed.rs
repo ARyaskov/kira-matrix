@@ -39,17 +39,16 @@ pub(crate) struct Backing<'a, T> {
 }
 
 impl<T: Value> Backing<'_, T> {
-    pub fn validate_counts(
+    pub fn validate_measurements(
         &self,
         block: NonZeroUsize,
-        fractional: bool,
-        binary: bool,
+        domain: crate::MeasurementValidator,
     ) -> Result<(), BackedError>
     where
         T: ExactCast,
     {
         self.visit(0..self.layout.major_len(self.shape)?, block, |_, _, v| {
-            Ok(v.numeric().validate_count(fractional, binary)?)
+            Ok(domain.check(v.numeric())?)
         })
     }
     fn visit(

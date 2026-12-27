@@ -1184,21 +1184,20 @@ fn copy_directory(source: &Path, destination: &Path, depth: usize) -> Result<(),
     Ok(())
 }
 
-pub fn validate_counts_backed(
+pub fn validate_measurements_backed(
     path: &Path,
     slot: MatrixSlot<'_>,
     limits: ZarrLimits,
 
     block: NonZeroUsize,
-    fractional: bool,
-    binary: bool,
+    domain: crate::MeasurementValidator,
 ) -> Result<(), BackedError> {
     let sparse = open_sparse(&open(path)?, slot, limits)?;
     macro_rules! sum {
         ($type:ty, $kind:ident) => {
             sparse
                 .backing::<$type>()
-                .validate_counts(block, fractional, binary)
+                .validate_measurements(block, domain)
         };
     }
     dispatch_dtype!(value_dtype(&sparse.data)?, sum)

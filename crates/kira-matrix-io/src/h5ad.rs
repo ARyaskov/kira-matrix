@@ -810,21 +810,20 @@ fn read_text_key(
     Ok(labels)
 }
 
-pub fn validate_counts_backed(
+pub fn validate_measurements_backed(
     path: &Path,
     slot: MatrixSlot<'_>,
     limits: H5adLimits,
 
     block: NonZeroUsize,
-    fractional: bool,
-    binary: bool,
+    domain: crate::MeasurementValidator,
 ) -> Result<(), BackedError> {
     let sparse = open_sparse(path, slot, limits)?;
     macro_rules! sum {
         ($type:ty, $kind:ident) => {
             sparse
                 .backing::<$type>()
-                .validate_counts(block, fractional, binary)
+                .validate_measurements(block, domain)
         };
     }
     dispatch_dtype!(dtype(&sparse.data)?, sum)

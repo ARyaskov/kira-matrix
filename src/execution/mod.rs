@@ -114,6 +114,12 @@ pub(super) fn run(cli: &Cli, stdout: &mut impl Write) -> CliResult {
 fn dispatch(cli: &Cli, plan: &ExecutionPlan, stdout: &mut impl Write) -> CliResult {
     let input = cli.command.input();
     let format = plan.source.format;
+    #[cfg(any(feature = "hdf5", feature = "zarr"))]
+    if let Some(state) = plan.measurement.state
+        && matches!(format, InputFormat::H5ad | InputFormat::Zarr)
+    {
+        annotated::validate_slot(plan, &input.input, input.layer.as_deref(), state)?;
+    }
     #[cfg(feature = "kira")]
     let custom_columns = plan.source.custom_columns;
     if let Some(output) = cli.command.output() {
@@ -235,10 +241,11 @@ fn dispatch(cli: &Cli, plan: &ExecutionPlan, stdout: &mut impl Write) -> CliResu
             return Err("--stream-order requires Matrix Market input".into());
         }
         let input = open_coordinate(&input.input)?;
-        let result = kira_matrix::market::stream_matrix_market_sum(
+        let result = kira_matrix::market::stream_matrix_market_sum_checked(
             input,
             order.layout().ok_or("--stream-order requires csr or csc")?,
             plan.resources.streamed,
+            plan::validator(plan.measurement.state),
         )?;
         writeln!(stdout, "{result}")?;
         return Ok(());
@@ -274,7 +281,7 @@ fn dispatch(cli: &Cli, plan: &ExecutionPlan, stdout: &mut impl Write) -> CliResu
             .and_then(Storage::layout)
             .unwrap_or(Layout::Csr);
         return atomic_output(&output.output, |writer| {
-            kira_matrix::market::canonicalize_external(
+            kira_matrix::market::canonicalize_external_checked(
                 source,
                 writer,
                 temp_dir.as_deref(),
@@ -287,6 +294,7 @@ fn dispatch(cli: &Cli, plan: &ExecutionPlan, stdout: &mut impl Write) -> CliResu
                     max_records: plan.resources.streamed,
                     max_temp_bytes: *max_temp_bytes,
                 },
+                plan::validator(plan.measurement.state),
             )?;
             Ok(())
         });
@@ -685,6 +693,7 @@ fn execute_expression(
     matrix: kira_matrix::integration::ExpressionView<'_>,
     stdout: &mut impl Write,
 ) -> CliResult {
+    validate_values(cli, matrix.data)?;
     let shape = matrix.shape;
     match &cli.command {
         Command::Shape(_) => writeln!(stdout, "{}\t{}", shape.rows, shape.cols)?,

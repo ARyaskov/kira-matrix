@@ -9,7 +9,7 @@ use std::{
 
 use tempfile::{NamedTempFile, TempPath};
 
-use super::{Field, MarketError, Symmetry, parse, read_header, visit_entries};
+use super::{Field, MarketError, Symmetry, read_header, visit_entries};
 use crate::{DuplicatePolicy, Error, Layout, Value, ZeroPolicy, capacity};
 
 /// Controls run size, number of active merge streams, and temporary bytes.
@@ -51,9 +51,25 @@ impl Scratch {
 /// been validated. Temporary files are scoped to the call.
 pub fn canonicalize_external(
     input: impl BufRead,
+    output: impl Write,
+    temp_dir: Option<&Path>,
+    options: ExternalOptions,
+) -> Result<(), MarketError> {
+    canonicalize_external_checked(
+        input,
+        output,
+        temp_dir,
+        options,
+        crate::MeasurementValidator::Finite,
+    )
+}
+
+pub fn canonicalize_external_checked(
+    input: impl BufRead,
     mut output: impl Write,
     temp_dir: Option<&Path>,
     options: ExternalOptions,
+    domain: crate::MeasurementValidator,
 ) -> Result<(), MarketError> {
     if !(2..=128).contains(&options.merge_fan_in) {
         return Err(Error::InvalidValue("external merge fan-in must be between 2 and 128").into());
@@ -86,9 +102,9 @@ pub fn canonicalize_external(
         &mut lines,
         header,
         |lines, token| match field {
-            Field::Integer => parse::<i128, _>(lines, token, "invalid integer"),
+            Field::Integer => super::integer_measurement(lines, token, domain),
             Field::Real => {
-                let x = parse::<f64, _>(lines, token, "invalid real value")?;
+                let x = super::real_measurement(lines, token, domain)?;
                 if !x.is_finite() {
                     return Err(lines.error("nonfinite real value"));
                 }
@@ -171,6 +187,10 @@ pub fn canonicalize_external(
                     return Err(Error::Duplicate { row, col }.into());
                 }
                 current.value = combine(field, current.value, record.value)?;
+                domain.check(match field {
+                    Field::Real => crate::Numeric::Float(f64::from_bits(current.value as u64)),
+                    _ => crate::Numeric::Integer(current.value),
+                })?;
                 return Ok(());
             }
             emitter.emit(*current)?;

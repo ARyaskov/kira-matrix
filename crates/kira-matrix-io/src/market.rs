@@ -2,7 +2,7 @@
 
 use std::io::{self, BufRead, Read, Write};
 mod external;
-pub use external::{ExternalOptions, canonicalize_external};
+pub use external::{ExternalOptions, canonicalize_external, canonicalize_external_checked};
 
 use crate::{
     CooMatrix, DuplicatePolicy, Error, Index, Layout, Shape, SparseMatrix, SparseView, Value,
@@ -488,6 +488,20 @@ pub fn stream_matrix_market_sum(
     layout: Layout,
     max_records: usize,
 ) -> Result<StreamSum, MarketError> {
+    stream_matrix_market_sum_checked(
+        reader,
+        layout,
+        max_records,
+        crate::MeasurementValidator::Finite,
+    )
+}
+
+pub fn stream_matrix_market_sum_checked(
+    reader: impl BufRead,
+    layout: Layout,
+    max_records: usize,
+    domain: crate::MeasurementValidator,
+) -> Result<StreamSum, MarketError> {
     let (mut lines, field, coordinates) = read_header(reader, max_records)?;
     if coordinates.symmetry != Symmetry::General {
         return Err(lines.error("streaming sum requires a general coordinate matrix"));
@@ -511,7 +525,7 @@ pub fn stream_matrix_market_sum(
             visit_entries(
                 &mut lines,
                 coordinates,
-                |lines, token| parse::<i128, _>(lines, token, "invalid integer"),
+                |lines, token| integer_measurement(lines, token, domain),
                 |v| v.checked_neg(),
                 |v| v == 0,
                 |row, col, value| {
@@ -540,7 +554,7 @@ pub fn stream_matrix_market_sum(
             visit_entries(
                 &mut lines,
                 coordinates,
-                |lines, token| parse::<f64, _>(lines, token, "invalid real value"),
+                |lines, token| real_measurement(lines, token, domain),
                 |v| Some(-v),
                 |v| v == 0.0,
                 |row, col, value| {

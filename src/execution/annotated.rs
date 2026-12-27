@@ -67,6 +67,37 @@ pub(super) fn check_missing_coverage(cli: &Cli, format: InputFormat) -> CliResul
     Ok(())
 }
 
+/// Check the selected slot even when the output is a direct container copy.
+pub(super) fn validate_slot(
+    plan: &ExecutionPlan,
+    path: &Path,
+    layer: Option<&str>,
+    state: Scale,
+) -> CliResult {
+    let r = &plan.resources;
+    let limits = kira_matrix::SparseLimits {
+        max_entries: r.streamed,
+        max_segments: r.segments,
+    };
+    let block = r
+        .block
+        .unwrap_or(std::num::NonZeroUsize::new(65536).unwrap());
+    let domain = plan::validator(Some(state));
+    let slot = anndata_slot(layer);
+    match plan.source.format {
+        #[cfg(feature = "hdf5")]
+        InputFormat::H5ad => {
+            kira_matrix::h5ad::validate_measurements_backed(path, slot, limits, block, domain)
+        }
+        #[cfg(feature = "zarr")]
+        InputFormat::Zarr => {
+            kira_matrix::zarr::validate_measurements_backed(path, slot, limits, block, domain)
+        }
+        _ => return Err("expected an AnnData source".into()),
+    }
+    .map_err(backed_error)
+}
+
 pub(super) fn read(
     cli: &Cli,
     backend: Backend,
@@ -135,20 +166,6 @@ pub(super) fn read(
         return Ok(());
     }
     if let Some(block) = plan.resources.block {
-        if let Some(scale @ (Scale::Counts | Scale::FractionalCounts | Scale::Binary)) =
-            cli.input_state
-        {
-            access!(
-                validate_counts_backed,
-                &input.input,
-                slot,
-                limits,
-                block,
-                scale == Scale::FractionalCounts,
-                scale == Scale::Binary
-            )
-            .map_err(backed_error)?;
-        }
         if let Command::Vstack(binary) | Command::Hstack(binary) = &cli.command {
             let right_slot = anndata_slot(binary.right_layer.as_deref().or(input.layer.as_deref()));
             return concatenate_backed(
