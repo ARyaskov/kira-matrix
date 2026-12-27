@@ -183,7 +183,7 @@ fn lsi_accounts_for_axis_buffers_and_matches_materialized_decomposition() {
 fn fitted_idf_is_reused_across_observations() {
     use kira_matrix::TfidfModel;
 
-    let model = TfidfModel::fit(input().view(), 10.0, TfidfProfile::Signac4).unwrap();
+    let model = TfidfModel::fit_positional(input().view(), 10.0, TfidfProfile::Signac4).unwrap();
     assert_eq!(model.idf(), &[0.5, 3.0, 0.0, 3.0]);
     let query = SparseMatrix::<u32>::new(
         Shape::new(1, 4),
@@ -298,4 +298,55 @@ fn lazy_weighted_operator_preserves_small_signed_panel_contributions() {
         .apply(false, 1, &[1e16, 1.0, -1e16], &mut result)
         .unwrap();
     assert_eq!(result, [1.0]);
+}
+
+#[test]
+fn fitted_labelled_idf_checks_every_application() {
+    use kira_matrix::{FeatureAxis, LabelledTfidf, MatrixOperator};
+    let ids: Vec<String> = ["peak-A", "peak-B", "peak-C", "peak-D"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    let reference = input();
+    let model = LabelledTfidf::fit(
+        reference.view(),
+        FeatureAxis::new(ids.clone()).unwrap(),
+        1.0,
+        TfidfProfile::Signac4,
+    )
+    .unwrap();
+    let query = SparseMatrix::<u32>::new(
+        Shape::new(1, 4),
+        Layout::Csr,
+        vec![0, 2],
+        vec![0, 1],
+        vec![2, 4],
+    )
+    .unwrap();
+    let weighted = model.transform(query.view(), &ids).unwrap();
+    assert_eq!(
+        weighted.view().entries().collect::<Vec<_>>(),
+        [(0, 0, 1.0), (0, 1, 12.0)]
+    );
+    let mut sum = [0.0];
+    model
+        .operator(query.view(), &ids)
+        .unwrap()
+        .apply(false, 1, &[1.0; 4], &mut sum)
+        .unwrap();
+    assert_eq!(sum, [13.0]);
+    let mut reordered = ids.clone();
+    reordered.swap(0, 1);
+    assert!(model.transform(query.view(), &reordered).is_err());
+    assert!(model.operator(query.view(), &reordered).is_err());
+    #[cfg(feature = "linalg")]
+    {
+        let options = kira_matrix::SvdOptions {
+            rank: 1,
+            ..Default::default()
+        };
+        assert!(model.decompose(query.view(), &reordered, options).is_err());
+        let actual = model.decompose(query.view(), &ids, options).unwrap();
+        assert!((actual.singular_values[0] - 145.0_f64.sqrt()).abs() < 1e-12);
+    }
 }

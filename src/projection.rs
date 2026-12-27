@@ -120,7 +120,7 @@ impl ProjectionModel {
         }
         context.validate_values(reference.data())?;
         crate::tfidf::check_axis_budget(reference.shape(), options.memory_bytes)?;
-        let model = TfidfModel::fit(reference, scale, profile)?;
+        let model = TfidfModel::fit_positional(reference, scale, profile)?;
         let factor = model.decompose(reference, options)?;
         Self::from_factor(
             features,

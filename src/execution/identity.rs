@@ -156,20 +156,49 @@ fn check_operands(cli: &Cli, obs: Direction) -> CliResult {
     }
 }
 
-pub(super) fn weights(
-    cli: &Cli,
+pub(super) enum ExternalIdf<'a> {
+    Positional(TfidfModel),
+    Labelled(LabelledTfidf, &'a [String]),
+}
+
+impl ExternalIdf<'_> {
+    pub(super) fn transform<T: kira_matrix::ExactFloat, I: kira_matrix::Index>(
+        &self,
+        matrix: SparseView<'_, T, I>,
+    ) -> Result<kira_matrix::SparseMatrix<f64, u64>, kira_matrix::Error> {
+        match self {
+            Self::Positional(model) => model.transform(matrix),
+            Self::Labelled(model, ids) => model.transform(matrix, ids),
+        }
+    }
+
+    #[cfg(feature = "linalg")]
+    pub(super) fn decompose<T: kira_matrix::ExactFloat, I: kira_matrix::Index>(
+        &self,
+        matrix: SparseView<'_, T, I>,
+        options: kira_matrix::SvdOptions,
+    ) -> Result<kira_matrix::TruncatedSvd, kira_matrix::PcaError> {
+        match self {
+            Self::Positional(model) => model.decompose(matrix, options),
+            Self::Labelled(model, ids) => model.decompose(matrix, ids, options),
+        }
+    }
+}
+
+pub(super) fn weights<'a>(
+    cli: &'a Cli,
     path: &Path,
     n: u64,
     scale: f64,
     profile: TfidfProfile,
-) -> Result<TfidfModel, Box<dyn Error>> {
+) -> Result<ExternalIdf<'a>, Box<dyn Error>> {
     let input = cli.command.input();
     if input.positional {
-        return Ok(TfidfModel::from_positional_idf(
+        return Ok(ExternalIdf::Positional(TfidfModel::from_positional_idf(
             read_lines(path, n)?,
             scale,
             profile,
-        )?);
+        )?));
     }
     let expected = input
         .resolved_features
@@ -184,8 +213,8 @@ pub(super) fn weights(
         ids.push(id.to_owned());
         weights.push(v.parse()?);
     }
-    Ok(
-        LabelledTfidf::from_idf(FeatureAxis::new(ids)?, weights, scale, profile)?
-            .into_verified_model(expected)?,
-    )
+    Ok(ExternalIdf::Labelled(
+        LabelledTfidf::from_idf(FeatureAxis::new(ids)?, weights, scale, profile)?,
+        expected,
+    ))
 }

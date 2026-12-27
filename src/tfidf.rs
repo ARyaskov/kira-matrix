@@ -26,7 +26,8 @@ pub enum TfidfProfile {
     Signac4,
 }
 
-/// A reusable TF-IDF transformation with fixed feature weights.
+/// A positional TF-IDF transformation with fixed weights.
+/// Use [LabelledTfidf] to require ordered feature IDs on every application.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TfidfModel {
     idf: Vec<f64>,
@@ -35,8 +36,8 @@ pub struct TfidfModel {
 }
 
 impl TfidfModel {
-    /// Fits the effective IDF vector on a reference matrix.
-    pub fn fit<T: ExactFloat, I: Index, P: Index>(
+    /// Fits an IDF vector for a caller-managed feature order.
+    pub fn fit_positional<T: ExactFloat, I: Index, P: Index>(
         matrix: SparseView<'_, T, I, P>,
         scale: f64,
         profile: TfidfProfile,
@@ -376,12 +377,28 @@ impl FeatureAxis {
     }
 }
 
-/// Reusable external weights with mandatory axis verification.
+/// Fitted or external TF-IDF weights with mandatory axis verification.
 pub struct LabelledTfidf {
     axis: FeatureAxis,
     model: TfidfModel,
 }
 impl LabelledTfidf {
+    /// Fits effective weights for the reference's ordered feature identifiers.
+    pub fn fit<T: ExactFloat, I: Index, P: Index>(
+        reference: SparseView<'_, T, I, P>,
+        axis: FeatureAxis,
+        scale: f64,
+        profile: TfidfProfile,
+    ) -> Result<Self, Error> {
+        if axis.ids().len() as u64 != reference.shape().cols {
+            return Err(Error::InvalidStructure(
+                "reference feature axis length mismatch",
+            ));
+        }
+        let model = TfidfModel::fit_positional(reference, scale, profile)?;
+        Ok(Self { axis, model })
+    }
+
     pub fn from_idf(
         axis: FeatureAxis,
         weights: Vec<f64>,
@@ -410,8 +427,25 @@ impl LabelledTfidf {
         self.verify(query)?;
         self.model.transform(matrix)
     }
-    pub fn into_verified_model(self, query: &[String]) -> Result<TfidfModel, Error> {
+    /// Returns a lazy operator bound to the verified query.
+    pub fn operator<'a, T: ExactFloat, I: Index, P: Index>(
+        &'a self,
+        matrix: SparseView<'a, T, I, P>,
+        query: &[String],
+    ) -> Result<TfidfOperator<'a, T, I, P>, Error> {
         self.verify(query)?;
-        Ok(self.model)
+        self.model.operator(matrix)
+    }
+
+    /// Decomposes a query weighted by the fitted or supplied IDF.
+    #[cfg(feature = "linalg")]
+    pub fn decompose<T: ExactFloat, I: Index, P: Index>(
+        &self,
+        matrix: SparseView<'_, T, I, P>,
+        query: &[String],
+        options: crate::SvdOptions,
+    ) -> Result<crate::TruncatedSvd, crate::PcaError> {
+        self.verify(query)?;
+        self.model.decompose(matrix, options)
     }
 }
