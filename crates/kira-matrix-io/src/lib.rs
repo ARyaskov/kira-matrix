@@ -54,8 +54,8 @@ pub mod npz;
 pub mod zarr;
 #[cfg(any(feature = "hdf5", feature = "zarr"))]
 pub use backed::{
-    BackedError, BackedSums, ComputeLimits, ConcatenateOptions, MarketExport, SelectionOptions,
-    SliceOptions,
+    BackedError, BackedExecution, BackedSums, ComputeLimits, ConcatenateOptions, MarketExport,
+    SelectionOptions, SliceOptions,
 };
 
 /// Shared sparse array bounds for AnnData backends.

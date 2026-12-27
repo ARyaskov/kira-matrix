@@ -21,13 +21,13 @@ impl From<NonZeroUsize> for Parallelism {
     }
 }
 
-pub(crate) enum Workload {
+pub enum Workload {
     Reduction,
     Product(AccumulationMode),
 }
 
 impl Workload {
-    fn startup_work(self) -> u128 {
+    pub fn startup_work(self) -> u128 {
         match self {
             Self::Reduction => 32_768,
             Self::Product(AccumulationMode::Fast) => 65_536,
@@ -46,13 +46,26 @@ pub(crate) fn for_each_chunk_mut<T: Send, P: Index>(
     parallelism: Parallelism,
     operation: impl Fn(usize, &mut [T]) -> Result<(), Error> + Sync,
 ) -> Result<(), Error> {
+    execute_chunks(output, stride, offsets, workload, parallelism, operation).map(|_| ())
+}
+
+/// Applies a fallible operation to disjoint output segments and counts workers.
+pub fn execute_chunks<T: Send, P: Index, E: From<Error> + Send>(
+    output: &mut [T],
+    stride: usize,
+    offsets: &[P],
+    workload: Workload,
+    parallelism: Parallelism,
+    operation: impl Fn(usize, &mut [T]) -> Result<(), E> + Sync,
+) -> Result<usize, E> {
     if output.is_empty() {
-        return Ok(());
+        return Ok(1);
     }
     debug_assert_eq!(output.len() / stride, offsets.len() - 1);
     let available = thread::available_parallelism().map_or(1, NonZeroUsize::get);
     let Some(ends) = plan_chunks(offsets, stride, workload, parallelism, available)? else {
-        return operation(0, output);
+        operation(0, output)?;
+        return Ok(1);
     };
     let workers = ends.len();
     thread::scope(|scope| {
@@ -76,7 +89,7 @@ pub(crate) fn for_each_chunk_mut<T: Send, P: Index>(
                 .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
             result = result.and(next);
         }
-        result
+        result.map(|()| workers)
     })
 }
 

@@ -63,6 +63,12 @@ impl ResourceBudget {
             .checked_sub(fixed)
             .filter(|&n| n >= 1024)
             .ok_or("--max-memory-bytes is too small for fixed buffers and worker scratch")?;
+        if matches!(cli.command, Command::Sum(_) | Command::Spmm { .. }) {
+            // Every worker needs at least one entry in its read window.
+            cli.threads = cli
+                .threads
+                .min(NonZeroUsize::new(available / 1024).unwrap());
+        }
         // Half for input, conversion, intermediate and output entries. Include
         // triplets, sorted copies, both compressed operands and hash table slack.
         let per_entry = match cli.command {
@@ -180,7 +186,14 @@ pub(super) fn window(cli: &Cli, requested: NonZeroUsize) -> NonZeroUsize {
         let free = n
             .get()
             .saturating_sub(fixed_bytes(cli).unwrap_or(usize::MAX));
-        requested.min(NonZeroUsize::new((free / 8 / 128).max(1)).unwrap())
+        let workers = match cli.command {
+            Command::Sum(_) | Command::Spmm { .. } => cli
+                .threads
+                .get()
+                .min(std::thread::available_parallelism().map_or(1, NonZeroUsize::get)),
+            _ => 1,
+        };
+        requested.min(NonZeroUsize::new((free / 8 / 128 / workers).max(1)).unwrap())
     })
 }
 

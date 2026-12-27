@@ -134,6 +134,7 @@ fn dispatch(cli: &Cli, plan: &ExecutionPlan, stdout: &mut impl Write) -> CliResu
     #[cfg(any(feature = "hdf5", feature = "zarr"))]
     if let Some(state) = plan.measurement.state
         && matches!(format, InputFormat::H5ad | InputFormat::Zarr)
+        && !annotated::validates_during_scan(cli)
     {
         annotated::validate_slot(plan, &input.input, input.layer.as_deref(), state)?;
     }

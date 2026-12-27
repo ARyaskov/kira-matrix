@@ -211,6 +211,7 @@ pub(super) fn source_hash(path: &Path) -> Result<String, Box<dyn Error>> {
 pub(super) fn complete(cli: &Cli, record: &mut Json) -> CliResult {
     let input = cli.command.input();
     record["precision_losses"] = json!(input.precision_losses.get());
+    record["backed_workers"] = json!(input.backed_workers.get());
     record["axes"] = json!({"features_sha256":input.resolved_features.get().map(|ids|ordered(ids)),"observations_sha256":input.resolved_observations.get().map(|ids|ordered(ids))});
     if let Some(paths) = input.import_paths.get() {
         let mut labels = BTreeMap::new();

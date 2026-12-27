@@ -3,8 +3,10 @@
 use std::{collections::HashMap, io::Write, num::NonZeroUsize, ops::Range};
 
 use kira_matrix_core::{
-    AccumulationMode,
-    support::{CompensatedSum, ReductionVector, RowKernel, WideAccumulator},
+    AccumulationMode, Parallelism,
+    support::{
+        CompensatedSum, ReductionVector, RowKernel, WideAccumulator, Workload, execute_chunks,
+    },
 };
 
 use crate::{
@@ -13,6 +15,24 @@ use crate::{
 };
 
 pub type BackedError = Box<dyn std::error::Error + Send + Sync>;
+
+/// Execution settings for complete backed numerical scans.
+#[derive(Clone, Copy, Debug)]
+pub struct BackedExecution {
+    pub block_entries: NonZeroUsize,
+    pub domain: crate::MeasurementValidator,
+    pub parallelism: Parallelism,
+}
+
+impl From<NonZeroUsize> for BackedExecution {
+    fn from(block_entries: NonZeroUsize) -> Self {
+        Self {
+            block_entries,
+            domain: crate::MeasurementValidator::Finite,
+            parallelism: Parallelism::from(NonZeroUsize::MIN),
+        }
+    }
+}
 
 pub(crate) struct PreparedConcatenation<S> {
     pub left: S,
@@ -30,7 +50,7 @@ pub enum BackedSums {
 }
 
 /// An adapter over flat offset, index and value arrays.
-type RangeReader<'a, T> = Box<dyn Fn(Range<usize>) -> Result<Vec<T>, BackedError> + 'a>;
+type RangeReader<'a, T> = Box<dyn Fn(Range<usize>) -> Result<Vec<T>, BackedError> + Sync + 'a>;
 
 pub(crate) struct Backing<'a, T> {
     pub shape: Shape,
@@ -42,6 +62,51 @@ pub(crate) struct Backing<'a, T> {
 }
 
 impl<T: Value> Backing<'_, T> {
+    pub fn with_domain(mut self, domain: crate::MeasurementValidator) -> Self
+    where
+        T: ExactCast,
+    {
+        if domain != crate::MeasurementValidator::Finite {
+            let read = self.values;
+            self.values = Box::new(move |range| {
+                let values = read(range)?;
+                for value in &values {
+                    domain.check(value.numeric())?;
+                }
+                Ok(values)
+            });
+        }
+        self
+    }
+
+    fn parallel_offsets(
+        &self,
+        majors: usize,
+        width: usize,
+        work: Workload,
+        parallelism: Parallelism,
+    ) -> Result<Option<Vec<u64>>, BackedError> {
+        let minimum = parallelism
+            .min_work_per_worker
+            .map_or_else(|| work.startup_work(), |count| count.get() as u128);
+        let work = (self.stored as u128 + majors as u128).saturating_mul(width as u128);
+        let workers = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
+        if majors < 2 || parallelism.max_workers.get().min(workers) < 2 || work < 2 * minimum {
+            return Ok(None);
+        }
+        let offsets = (self.offsets)(0..majors + 1)?;
+        if offsets.len() != majors + 1
+            || offsets.first() != Some(&0)
+            || offsets.last() != Some(&(self.stored as u64))
+            || !offsets.is_sorted()
+        {
+            return Err(
+                Error::InvalidStructure("invalid backed sparse offsets for parallel scan").into(),
+            );
+        }
+        Ok(Some(offsets))
+    }
+
     pub fn validate_measurements(
         &self,
         block: NonZeroUsize,
@@ -170,6 +235,54 @@ impl<T: Value> Backing<'_, T> {
             )?;
             Ok(BackedSums::Total(sum.finish()?))
         }
+    }
+
+    pub fn sum_with_parallelism(
+        &self,
+        axis: Option<Axis>,
+        block: NonZeroUsize,
+        max_axis: usize,
+        parallelism: Parallelism,
+    ) -> Result<(BackedSums, usize), BackedError>
+    where
+        T: ExactCast,
+    {
+        let major_axis = match self.layout {
+            Layout::Csr => Axis::Rows,
+            Layout::Csc => Axis::Columns,
+        };
+        let fallback = || self.sum(axis, block, max_axis).map(|value| (value, 1));
+        if axis != Some(major_axis) {
+            return fallback();
+        }
+        let majors = self.layout.major_len(self.shape)?;
+        if majors > max_axis {
+            return Err(Error::LimitExceeded("backed reduction axis length").into());
+        }
+        let Some(offsets) = self.parallel_offsets(majors, 1, Workload::Reduction, parallelism)?
+        else {
+            return fallback();
+        };
+        let mut sums = filled(majors, WideAccumulator::zero(T::DTYPE))?;
+        let workers = execute_chunks(
+            &mut sums,
+            1,
+            &offsets,
+            Workload::Reduction,
+            parallelism,
+            |start, sums| {
+                self.visit(start..start + sums.len(), block, |row, col, value| {
+                    let segment = major_axis.order(row, col).0 as usize;
+                    sums[segment - start].push(value.numeric())?;
+                    Ok(())
+                })
+            },
+        )?;
+        let values = sums
+            .into_iter()
+            .map(WideAccumulator::finish)
+            .collect::<Result<_, _>>()?;
+        Ok((BackedSums::Axis(values), workers))
     }
 
     pub fn moments(
@@ -603,39 +716,20 @@ impl<T: Value> Backing<'_, T> {
         )?)
     }
 
-    pub fn spmm(
-        &self,
-        right: &[f64],
-        columns: usize,
-        block: NonZeroUsize,
-        max_entries: usize,
-    ) -> Result<Vec<f64>, BackedError>
-    where
-        T: ExactCast,
-    {
-        self.spmm_with_mode(
-            right,
-            columns,
-            block,
-            max_entries,
-            AccumulationMode::default(),
-        )
-    }
-
     /// Compensated products use one extra dense row for CSR and one extra
     /// output-sized buffer for CSC. Block boundaries preserve addition order.
-    pub fn spmm_with_mode(
+    pub fn spmm_with_parallelism(
         &self,
         right: &[f64],
         columns: usize,
         block: NonZeroUsize,
         max_entries: usize,
-        mode: AccumulationMode,
-    ) -> Result<Vec<f64>, BackedError>
+        parallelism: Parallelism,
+    ) -> Result<(Vec<f64>, usize), BackedError>
     where
         T: ExactCast,
     {
-        let kernel = RowKernel::new()?;
+        let mode = AccumulationMode::default();
         let length = (self.shape.rows as u128) * (columns as u128);
         if length > max_entries as u128 {
             return Err(Error::LimitExceeded("dense product output entries").into());
@@ -650,8 +744,54 @@ impl<T: Value> Backing<'_, T> {
         }
         let mut output = filled(length as usize, 0.0)?;
         if output.is_empty() {
-            return Ok(output);
+            self.validate_measurements(block, crate::MeasurementValidator::Finite)?;
+            return Ok((output, 1));
         }
+        let majors = self.layout.major_len(self.shape)?;
+        let mut workers = 1;
+        if self.layout == Layout::Csr
+            && let Some(offsets) =
+                self.parallel_offsets(majors, columns, Workload::Product(mode), parallelism)?
+        {
+            workers = execute_chunks(
+                &mut output,
+                columns,
+                &offsets,
+                Workload::Product(mode),
+                parallelism,
+                |start, output| {
+                    self.multiply_panel(
+                        right,
+                        columns,
+                        (start..start + output.len() / columns, block),
+                        mode,
+                        output,
+                    )
+                },
+            )?;
+        } else {
+            self.multiply_panel(right, columns, (0..majors, block), mode, &mut output)?;
+        }
+        Ok((output, workers))
+    }
+
+    fn multiply_panel(
+        &self,
+        right: &[f64],
+        columns: usize,
+        (majors, block): (Range<usize>, NonZeroUsize),
+        mode: AccumulationMode,
+        output: &mut [f64],
+    ) -> Result<(), BackedError>
+    where
+        T: ExactCast,
+    {
+        let row_start = if self.layout == Layout::Csr {
+            majors.start
+        } else {
+            0
+        };
+        let kernel = RowKernel::new()?;
         let rolling = self.layout == Layout::Csr && mode != AccumulationMode::Fast;
         let mut corrections = filled(
             match (mode, rolling) {
@@ -662,45 +802,41 @@ impl<T: Value> Backing<'_, T> {
             0.0,
         )?;
         let mut previous_row: Option<usize> = None;
-        self.visit(
-            0..self.layout.major_len(self.shape)?,
-            block,
-            |row, col, value| {
-                let row = row as usize * columns;
-                let col = col as usize * columns;
-                if rolling && previous_row != Some(row) {
-                    if let Some(previous) = previous_row {
-                        RowKernel::finish_accumulation(
-                            &mut output[previous..previous + columns],
-                            &corrections,
-                        )?;
-                    }
-                    corrections.fill(0.0);
-                    previous_row = Some(row);
+        self.visit(majors, block, |row, col, value| {
+            let row = (row as usize - row_start) * columns;
+            let col = col as usize * columns;
+            if rolling && previous_row != Some(row) {
+                if let Some(previous) = previous_row {
+                    RowKernel::finish_accumulation(
+                        &mut output[previous..previous + columns],
+                        &corrections,
+                    )?;
                 }
-                let correction_row = if rolling || corrections.is_empty() {
-                    &mut corrections[..]
-                } else {
-                    &mut corrections[row..row + columns]
-                };
-                kernel.accumulate_scaled(
-                    &mut output[row..row + columns],
-                    correction_row,
-                    &right[col..col + columns],
-                    value.exact_f64()?,
-                )?;
-                Ok(())
-            },
-        )?;
+                corrections.fill(0.0);
+                previous_row = Some(row);
+            }
+            let correction_row = if rolling || corrections.is_empty() {
+                &mut corrections[..]
+            } else {
+                &mut corrections[row..row + columns]
+            };
+            kernel.accumulate_scaled(
+                &mut output[row..row + columns],
+                correction_row,
+                &right[col..col + columns],
+                value.exact_f64()?,
+            )?;
+            Ok(())
+        })?;
         if let Some(previous) = previous_row {
             RowKernel::finish_accumulation(
                 &mut output[previous..previous + columns],
                 &corrections,
             )?;
         } else if !rolling {
-            RowKernel::finish_accumulation(&mut output, &corrections)?;
+            RowKernel::finish_accumulation(output, &corrections)?;
         }
-        Ok(output)
+        Ok(())
     }
 
     pub fn slice(
@@ -854,7 +990,7 @@ mod tests {
         let offsets = [0_u64, 0, 7, 7, 9];
         let keys = [0_u64, 1, 2, 3, 4, 5, 7, 0, 1];
         let values = [1_u64; 9];
-        let calls = std::cell::RefCell::new(Vec::new());
+        let calls = std::sync::Mutex::new(Vec::new());
         let make = |keys: [u64; 9]| Backing {
             shape: Shape::new(4, 8),
             layout: Layout::Csr,
@@ -869,14 +1005,14 @@ mod tests {
             }),
             values: Box::new(|range: Range<usize>| {
                 assert!(range.len() <= 2);
-                calls.borrow_mut().push(range.clone());
+                calls.lock().unwrap().push(range.clone());
                 Ok(values[range].to_vec())
             }),
         };
         let block = NonZeroUsize::new(2).unwrap();
         let sliced = make(keys).slice(1..2, 3..8, block, 4).unwrap();
         assert_eq!(sliced.view().indices(), [0, 1, 2, 4]);
-        assert_eq!(*calls.borrow(), [0..2, 2..4, 4..6, 6..7]);
+        assert_eq!(*calls.lock().unwrap(), [0..2, 2..4, 4..6, 6..7]);
         let mut duplicate = keys;
         duplicate[2] = duplicate[1];
         assert!(make(duplicate).sum(None, block, 10).is_err());
@@ -908,7 +1044,16 @@ mod accumulation_tests {
             for size in [1, 2, 4] {
                 let block = NonZeroUsize::new(size).unwrap();
                 assert_eq!(
-                    store.spmm(&[1.0, 1.0, 1.0], 1, block, 3).unwrap(),
+                    store
+                        .spmm_with_parallelism(
+                            &[1.0, 1.0, 1.0],
+                            1,
+                            block,
+                            3,
+                            NonZeroUsize::MIN.into()
+                        )
+                        .unwrap()
+                        .0,
                     [1.0, 0.0, 7.0]
                 );
                 let grouped = store

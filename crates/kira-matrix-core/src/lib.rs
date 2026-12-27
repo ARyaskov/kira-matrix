@@ -31,6 +31,7 @@ pub use statistics::{ExactFloat, Moments};
 pub mod support {
     pub use crate::{
         operations::selection_positions,
+        parallel::{Workload, execute_chunks},
         reductions::{CompensatedSum, ReductionVector, WideAccumulator},
         spmm::RowKernel,
         statistics::Running,

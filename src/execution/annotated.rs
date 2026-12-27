@@ -269,6 +269,14 @@ pub(super) fn read(
         return Ok(());
     }
     if let Some(block) = plan.resources.block {
+        let execution = kira_matrix::BackedExecution {
+            block_entries: block,
+            domain: plan::validator(plan.measurement.state),
+            parallelism: kira_matrix::Parallelism {
+                max_workers: cli.threads,
+                min_work_per_worker: cli.parallel_min_work,
+            },
+        };
         if let Command::Vstack(binary) | Command::Hstack(binary) = &cli.command {
             let right_slot = anndata_slot(binary.right_layer.as_deref().or(input.layer.as_deref()));
             if let Some(state) = plan.measurement.state {
@@ -353,20 +361,19 @@ pub(super) fn read(
             let shape = access_backend!(backend, sparse_shape, &input.input, slot, limits)
                 .map_err(backed_error)?;
             let right = read_dense_panel(right, shape, *right_columns, cli.max_entries)?;
-            let product = access_backend!(
+            let (product, workers) = access_backend!(
                 backend,
-                spmm_backed,
+                spmm_backed_with_options,
                 &input.input,
                 slot,
                 limits,
                 &right,
                 *right_columns,
-                kira_matrix::ComputeLimits {
-                    block_entries: block,
-                    max_output_entries: cli.max_entries,
-                },
+                cli.max_entries,
+                execution,
             )
             .map_err(backed_error)?;
+            let _ = input.backed_workers.set(workers);
             return write_dense_panel(stdout, &product, *right_columns);
         }
         if let Command::Matvec { vector, .. } = &cli.command {
@@ -375,12 +382,12 @@ pub(super) fn read(
             let vector = read_reduction_vector(vector, shape, cli.max_segments)?;
             let result = access_backend!(
                 backend,
-                matvec_backed,
+                matvec_backed_with_options,
                 &input.input,
                 slot,
                 limits,
                 &vector,
-                block,
+                execution,
             )
             .map_err(backed_error)?;
             for value in result {
@@ -392,13 +399,13 @@ pub(super) fn read(
             return normalize_backed(output, |writer, layout| {
                 access_backend!(
                     backend,
-                    normalize_backed,
+                    normalize_backed_with_options,
                     &input.input,
                     slot,
                     limits,
                     writer,
                     (plan.axes.observations.into(), *target_sum,),
-                    block,
+                    execution,
                     layout,
                 )
             });
@@ -407,28 +414,30 @@ pub(super) fn read(
             cli,
             block,
             stdout,
-            |axis, entries| {
-                access_backend!(
+            |axis, _| {
+                let (result, workers) = access_backend!(
                     backend,
-                    sum_backed,
+                    sum_backed_with_options,
                     &input.input,
                     slot,
                     limits,
                     axis,
-                    entries
-                )
+                    execution
+                )?;
+                let _ = input.backed_workers.set(workers);
+                Ok(result)
             },
             |options| access_backend!(backend, slice_backed, &input.input, slot, limits, options),
-            |axis, ddof, entries| {
+            |axis, ddof, _| {
                 access_backend!(
                     backend,
-                    moments_backed,
+                    moments_backed_with_options,
                     &input.input,
                     slot,
                     limits,
                     axis,
                     ddof,
-                    entries,
+                    execution,
                 )
             },
             |writer, options| {
@@ -936,4 +945,17 @@ fn execute_backed(
         _ => return Err("unsupported backed execution command".into()),
     }
     Ok(())
+}
+
+/// These operations validate dense measurement domains in the same scan as computation.
+pub(super) fn validates_during_scan(cli: &Cli) -> bool {
+    match &cli.command {
+        Command::Sum(_) | Command::Stats { .. } | Command::Spmm { .. } | Command::Matvec { .. } => {
+            true
+        }
+        Command::Normalize { output, .. } => {
+            output.output.extension().is_some_and(|ext| ext == "mtx")
+        }
+        _ => false,
+    }
 }

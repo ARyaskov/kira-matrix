@@ -24,7 +24,7 @@ pub struct Cli {
     /// Write a reproducibility record with source checksums and resolved parameters.
     #[arg(long, global = true)]
     pub provenance: Option<PathBuf>,
-    /// Maximum workers for compressed-axis sums and CSR panel products.
+    /// Maximum workers for compressed-axis sums and CSR panel products, including backed inputs.
     #[arg(long, global = true, default_value = "1")]
     pub threads: std::num::NonZeroUsize,
     /// Override the estimated work that each extra worker must save.
@@ -595,6 +595,8 @@ pub struct Input {
     pub precision_losses: std::sync::OnceLock<usize>,
     #[arg(skip)]
     pub resolved_observations: std::sync::OnceLock<Vec<String>>,
+    #[arg(skip)]
+    pub backed_workers: std::sync::OnceLock<usize>,
     /// Explicitly accept positional matching of external weights or matrix operands.
     #[arg(long)]
     pub positional: bool,

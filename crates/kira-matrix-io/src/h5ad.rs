@@ -155,12 +155,30 @@ pub fn sum_backed(
     axis: Option<Axis>,
     block: NonZeroUsize,
 ) -> Result<BackedSums, BackedError> {
+    sum_backed_with_options(path, slot, limits, axis, block.into()).map(|(result, _)| result)
+}
+
+/// Validates each numerical block during the operation.
+/// Returns the result and the number of workers in the numerical scan.
+pub fn sum_backed_with_options(
+    path: &Path,
+    slot: MatrixSlot<'_>,
+    limits: H5adLimits,
+    axis: Option<Axis>,
+    execution: crate::BackedExecution,
+) -> Result<(BackedSums, usize), BackedError> {
     let sparse = open_sparse(path, slot, limits)?;
     macro_rules! sum {
         ($type:ty, $kind:ident) => {
             sparse
                 .backing::<$type>()
-                .sum(axis, block, limits.max_segments)
+                .with_domain(execution.domain)
+                .sum_with_parallelism(
+                    axis,
+                    execution.block_entries,
+                    limits.max_segments,
+                    execution.parallelism,
+                )
         };
     }
     dispatch_dtype!(dtype(&sparse.data)?, sum)
@@ -175,12 +193,25 @@ pub fn moments_backed(
     ddof: u64,
     block: NonZeroUsize,
 ) -> Result<Vec<crate::Moments>, BackedError> {
+    moments_backed_with_options(path, slot, limits, axis, ddof, block.into())
+}
+
+/// Validates each numerical block during the operation.
+pub fn moments_backed_with_options(
+    path: &Path,
+    slot: MatrixSlot<'_>,
+    limits: H5adLimits,
+    axis: Axis,
+    ddof: u64,
+    execution: crate::BackedExecution,
+) -> Result<Vec<crate::Moments>, BackedError> {
     let sparse = open_sparse(path, slot, limits)?;
     macro_rules! moments {
         ($type:ty, $kind:ident) => {
             sparse
                 .backing::<$type>()
-                .moments(axis, ddof, block, limits.max_segments)
+                .with_domain(execution.domain)
+                .moments(axis, ddof, execution.block_entries, limits.max_segments)
         };
     }
     dispatch_dtype!(dtype(&sparse.data)?, moments)
@@ -194,12 +225,24 @@ pub fn matvec_backed(
     vector: &[crate::Numeric],
     block: NonZeroUsize,
 ) -> Result<Vec<crate::market::StreamSum>, BackedError> {
+    matvec_backed_with_options(path, slot, limits, vector, block.into())
+}
+
+/// Validates each numerical block during the operation.
+pub fn matvec_backed_with_options(
+    path: &Path,
+    slot: MatrixSlot<'_>,
+    limits: H5adLimits,
+    vector: &[crate::Numeric],
+    execution: crate::BackedExecution,
+) -> Result<Vec<crate::market::StreamSum>, BackedError> {
     let sparse = open_sparse(path, slot, limits)?;
     macro_rules! matvec {
         ($type:ty, $kind:ident) => {
             sparse
                 .backing::<$type>()
-                .matvec(vector, block, limits.max_segments)
+                .with_domain(execution.domain)
+                .matvec(vector, execution.block_entries, limits.max_segments)
         };
     }
     dispatch_dtype!(dtype(&sparse.data)?, matvec)
@@ -215,16 +258,32 @@ pub fn normalize_backed(
     block: NonZeroUsize,
     layout: Option<Layout>,
 ) -> Result<(), BackedError> {
+    normalize_backed_with_options(path, slot, limits, writer, target, block.into(), layout)
+}
+
+/// Validates each numerical block during the operation.
+pub fn normalize_backed_with_options(
+    path: &Path,
+    slot: MatrixSlot<'_>,
+    limits: H5adLimits,
+    writer: impl std::io::Write,
+    target: (Axis, f64),
+    execution: crate::BackedExecution,
+    layout: Option<Layout>,
+) -> Result<(), BackedError> {
     let sparse = open_sparse(path, slot, limits)?;
     macro_rules! normalize {
         ($type:ty, $kind:ident) => {
-            sparse.backing::<$type>().normalize_rows(
-                writer,
-                target,
-                block,
-                limits.max_segments,
-                layout,
-            )
+            sparse
+                .backing::<$type>()
+                .with_domain(execution.domain)
+                .normalize_rows(
+                    writer,
+                    target,
+                    execution.block_entries,
+                    limits.max_segments,
+                    layout,
+                )
         };
     }
     dispatch_dtype!(dtype(&sparse.data)?, normalize)
@@ -369,15 +428,42 @@ pub fn spmm_backed(
     columns: usize,
     compute: crate::ComputeLimits,
 ) -> Result<Vec<f64>, BackedError> {
+    spmm_backed_with_options(
+        path,
+        slot,
+        limits,
+        right,
+        columns,
+        compute.max_output_entries,
+        compute.block_entries.into(),
+    )
+    .map(|(result, _)| result)
+}
+
+/// Validates each numerical block during the operation.
+/// Returns the result and the number of workers in the numerical scan.
+pub fn spmm_backed_with_options(
+    path: &Path,
+    slot: MatrixSlot<'_>,
+    limits: H5adLimits,
+    right: &[f64],
+    columns: usize,
+    max_output_entries: usize,
+    execution: crate::BackedExecution,
+) -> Result<(Vec<f64>, usize), BackedError> {
     let sparse = open_sparse(path, slot, limits)?;
     macro_rules! multiply {
         ($type:ty, $kind:ident) => {
-            sparse.backing::<$type>().spmm(
-                right,
-                columns,
-                compute.block_entries,
-                compute.max_output_entries,
-            )
+            sparse
+                .backing::<$type>()
+                .with_domain(execution.domain)
+                .spmm_with_parallelism(
+                    right,
+                    columns,
+                    execution.block_entries,
+                    max_output_entries,
+                    execution.parallelism,
+                )
         };
     }
     dispatch_dtype!(dtype(&sparse.data)?, multiply)
