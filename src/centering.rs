@@ -103,10 +103,10 @@ pub(crate) fn fit<T: ExactFloat, I: Index, P: Index>(
     Ok(centers)
 }
 
-/// Centers stored entries directly for fully stored columns. Remaining
-/// columns with zero origins use an implicit rank-one correction. For a split
-/// center with sparse query entries, visit only that column's implicit zeros
-/// separately so the subtraction at stored entries retains small deviations.
+/// Centers stored entries directly for fully stored columns and uses a
+/// shared correction panel for sparse columns. Sparse split centers remove
+/// the zero contribution at each stored coordinate before inserting the
+/// directly centered value, preserving small deviations.
 pub(crate) struct SparseCentered<'a, 'c, T, I, P> {
     matrix: SparseView<'a, T, I, P>,
     centers: &'c [FeatureCenter],
@@ -144,6 +144,111 @@ impl<'a, 'c, T: ExactFloat, I: Index, P: Index> SparseCentered<'a, 'c, T, I, P> 
     fn center_entries_directly(&self, column: usize) -> bool {
         self.fully_stored[column] || self.centers[column].origin != 0.0
     }
+
+    fn sparse_split_center(&self, column: usize) -> bool {
+        !self.fully_stored[column] && self.centers[column].origin != 0.0
+    }
+
+    fn apply_forward(
+        &self,
+        width: usize,
+        input: &[f64],
+        mut output: PanelSum<'_>,
+        mode: AccumulationMode,
+    ) -> Result<(), Error> {
+        if self.fully_stored.iter().any(|&stored| !stored) {
+            let mut zero_panel = filled(width, 0.0)?;
+            let mut baseline = PanelSum::new(&mut zero_panel, mode)?;
+            for (column, panel_row) in input.chunks_exact(width).enumerate() {
+                if !self.fully_stored[column] {
+                    baseline.add(0, panel_row, self.centers[column].subtract_from(0.0))?;
+                }
+            }
+            let baseline = baseline.parts(0, width);
+            for row in 0..self.shape().rows as usize {
+                output.add_parts(row * width, baseline, 1.0)?;
+            }
+        }
+        for (row, col, value) in self.matrix.entries() {
+            let target = row as usize * width;
+            let column = col as usize;
+            let source = &input[column * width..(column + 1) * width];
+            let center = self.centers[column];
+            let value = value.exact_f64()?;
+            if self.sparse_split_center(column) {
+                output.add(target, source, -center.subtract_from(0.0))?;
+            }
+            let weight = if self.center_entries_directly(column) {
+                center.subtract_from(value)
+            } else {
+                value
+            };
+            output.add(target, source, weight)?;
+        }
+        output.finish()
+    }
+
+    fn apply_transpose(
+        &self,
+        width: usize,
+        input: &[f64],
+        mut output: PanelSum<'_>,
+        mode: AccumulationMode,
+    ) -> Result<(), Error> {
+        let mut total_panel = filled(width, 0.0)?;
+        let mut total = PanelSum::new(&mut total_panel, mode)?;
+        if self.fully_stored.iter().any(|&stored| !stored) {
+            for panel_row in input.chunks_exact(width) {
+                total.add(0, panel_row, 1.0)?;
+            }
+        }
+        let totals = total.parts(0, width);
+        // Track the sums of input panel rows missing in each split column.
+        // Start at the shared total and subtract only the rows stored there.
+        let implicit_len = if self.has_sparse_split_center {
+            self.centers.len() * width
+        } else {
+            0
+        };
+        let mut implicit_panel = filled(implicit_len, 0.0)?;
+        let mut implicit = PanelSum::new(&mut implicit_panel, mode)?;
+        for (column, center) in self.centers.iter().enumerate() {
+            if self.sparse_split_center(column) {
+                implicit.add_parts(column * width, totals, 1.0)?;
+            } else if !self.fully_stored[column] {
+                output.add_parts(column * width, totals, center.subtract_from(0.0))?;
+            }
+        }
+        for (row, col, value) in self.matrix.entries() {
+            let column = col as usize;
+            let target = column * width;
+            let source = row as usize * width;
+            let source = &input[source..source + width];
+            if self.sparse_split_center(column) {
+                implicit.add(target, source, -1.0)?;
+            }
+            let value = value.exact_f64()?;
+            let weight = if self.center_entries_directly(column) {
+                self.centers[column].subtract_from(value)
+            } else {
+                value
+            };
+            output.add(target, source, weight)?;
+        }
+        if self.has_sparse_split_center {
+            for (column, center) in self.centers.iter().enumerate() {
+                if self.sparse_split_center(column) {
+                    let target = column * width;
+                    output.add_parts(
+                        target,
+                        implicit.parts(target, width),
+                        center.subtract_from(0.0),
+                    )?;
+                }
+            }
+        }
+        output.finish()
+    }
 }
 
 impl<T: ExactFloat, I: Index, P: Index> MatrixOperator for SparseCentered<'_, '_, T, I, P> {
@@ -157,15 +262,20 @@ impl<T: ExactFloat, I: Index, P: Index> MatrixOperator for SparseCentered<'_, '_
         mode: AccumulationMode,
     ) -> Result<usize, Error> {
         let compensation = compensation_bytes(self.shape(), width, mode)?;
-        let column_bytes =
-            size_of::<bool>() + usize::from(self.has_sparse_split_center) * size_of::<usize>();
+        let panels = if self.has_sparse_split_center {
+            self.centers.len() + 1
+        } else {
+            1
+        };
+        let copies = if mode == AccumulationMode::Fast { 1 } else { 2 };
+        let panel_bytes = panels
+            .checked_mul(width)
+            .and_then(|elements| elements.checked_mul(copies * size_of::<f64>()))
+            .ok_or(Error::Overflow("PCA centering workspace"))?;
         self.centers
             .len()
-            .checked_mul(column_bytes)
-            .and_then(|bytes| {
-                let copies = if mode == AccumulationMode::Fast { 1 } else { 2 };
-                bytes.checked_add(width.checked_mul(copies * size_of::<f64>())?)
-            })
+            .checked_mul(size_of::<bool>())
+            .and_then(|bytes| bytes.checked_add(panel_bytes))
             .and_then(|bytes| bytes.checked_add(compensation))
             .ok_or(Error::Overflow("PCA centering workspace"))
     }
@@ -183,72 +293,63 @@ impl<T: ExactFloat, I: Index, P: Index> MatrixOperator for SparseCentered<'_, '_
         if width == 0 {
             return Ok(());
         }
-        let mut sum = PanelSum::new(output, mode)?;
-        let mut next_implicit = if self.has_sparse_split_center {
-            filled(self.centers.len(), 0_usize)?
-        } else {
-            Vec::new()
-        };
-        let mut add = |row: usize, column: usize, weight: f64| {
-            let (target, source) = if transpose {
-                (column, row)
-            } else {
-                (row, column)
-            };
-            let source = source * width;
-            let target = target * width;
-            sum.add(target, &input[source..source + width], weight)
-        };
-        for (row, col, value) in self.matrix.entries() {
-            let row = row as usize;
-            let column = col as usize;
-            let value = value.exact_f64()?;
-            let center = self.centers[column];
-            if !self.fully_stored[column] && center.origin != 0.0 {
-                // Both layouts visit each column's stored row indices in order.
-                for missing in next_implicit[column]..row {
-                    add(missing, column, center.subtract_from(0.0))?;
-                }
-                next_implicit[column] = row + 1;
-            }
-            let weight = if self.center_entries_directly(column) {
-                center.subtract_from(value)
-            } else {
-                value
-            };
-            add(row, column, weight)?;
-        }
-        for (column, first_missing) in next_implicit.into_iter().enumerate() {
-            let center = self.centers[column];
-            if !self.fully_stored[column] && center.origin != 0.0 {
-                for missing in first_missing..self.shape().rows as usize {
-                    add(missing, column, center.subtract_from(0.0))?;
-                }
-            }
-        }
-        let mut correction = filled(width, 0.0)?;
-        let mut correction_sum = PanelSum::new(&mut correction, mode)?;
+        let output = PanelSum::new(output, mode)?;
         if transpose {
-            for panel_row in input.chunks_exact(width) {
-                correction_sum.add(0, panel_row, 1.0)?;
-            }
-            correction_sum.finish()?;
-            for col in 0..self.centers.len() {
-                if !self.center_entries_directly(col) {
-                    sum.add(col * width, &correction, -self.centers[col].mean())?;
-                }
-            }
+            self.apply_transpose(width, input, output, mode)
         } else {
-            for (col, panel_col) in input.chunks_exact(width).enumerate() {
-                if !self.center_entries_directly(col) {
-                    correction_sum.add(0, panel_col, -self.centers[col].mean())?;
-                }
-            }
-            correction_sum.finish()?;
-            for row in 0..self.shape().rows as usize {
-                sum.add(row * width, &correction, 1.0)?;
-            }
+            self.apply_forward(width, input, output, mode)
         }
-        sum.finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{CooMatrix, DuplicatePolicy, Layout, ZeroPolicy};
+
+    #[test]
+    fn sparse_split_center_uses_the_correct_stored_and_implicit_contributions() {
+        // The small first-row deviation in column 0 survives even though the
+        // shared zero contribution from this column is of order 1e16.
+        let centers = [
+            FeatureCenter {
+                origin: 1e16,
+                offset: 1.0,
+            },
+            FeatureCenter {
+                origin: 0.0,
+                offset: 2.0,
+            },
+            FeatureCenter {
+                origin: -3.0,
+                offset: 0.5,
+            },
+        ];
+        let entries = vec![
+            (0u64, 0u64, 1e16),
+            (0, 2, -3.0),
+            (1, 1, 2.0),
+            (2, 0, 1e16 + 2.0),
+        ];
+        for layout in [Layout::Csr, Layout::Csc] {
+            let query = CooMatrix::new(Shape::new(3, 3), entries.clone())
+                .unwrap()
+                .compress(layout, DuplicatePolicy::Reject, ZeroPolicy::Keep)
+                .unwrap();
+            let operator = SparseCentered::new(query.view(), &centers).unwrap();
+            let mut scores = [0.0; 3];
+            operator.apply(false, 1, &[1.0; 3], &mut scores).unwrap();
+            // Dense centered rows are [-1,-2,-0.5], [-1e16,0,2.5], [1,-2,2.5].
+            assert_eq!(scores, [-3.5, -9_999_999_999_999_998.0, 1.5]);
+            operator
+                .apply(true, 1, &[1.0, 0.0, 1.0], &mut scores)
+                .unwrap();
+            assert_eq!(scores, [0.0, -4.0, 2.0]);
+            operator
+                .apply(true, 1, &[1e16, 1.0, -1e16], &mut scores)
+                .unwrap();
+            // At column 0 the input on its sole implicit position is exactly 1.
+            assert_eq!(scores[0], -3e16);
+        }
     }
 }

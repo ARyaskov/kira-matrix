@@ -72,6 +72,31 @@ impl<'a> PanelSum<'a> {
             .accumulate_scaled(&mut self.panel[range], correction, input, weight)
     }
 
+    /// Exposes the terms separately to retain the compensation when scaling
+    /// or combining several partial panels.
+    pub(crate) fn parts(&self, offset: usize, len: usize) -> (&[f64], &[f64]) {
+        let range = offset..offset + len;
+        let corrections = if self.corrections.is_empty() {
+            &[]
+        } else {
+            &self.corrections[range.clone()]
+        };
+        (&self.panel[range], corrections)
+    }
+
+    pub(crate) fn add_parts(
+        &mut self,
+        offset: usize,
+        (sum, correction): (&[f64], &[f64]),
+        weight: f64,
+    ) -> Result<(), Error> {
+        self.add(offset, sum, weight)?;
+        if !correction.is_empty() {
+            self.add(offset, correction, weight)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn finish(self) -> Result<(), Error> {
         RowKernel::finish_accumulation(self.panel, &self.corrections)
     }
