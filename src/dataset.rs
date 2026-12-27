@@ -237,9 +237,21 @@ impl<T: Value, I: Index, P: Index> AnnotatedMatrix<T, I, P> {
 }
 
 impl<T: ExactCast, I: Index, P: Index> AnnotatedMatrix<T, I, P> {
-    /// Normalizes measured values of the primary layer. Retains other layers.
+    /// Normalizes the primary layer with complete coverage. Retains other layers.
     pub fn normalize_rows(self, target_sum: f64) -> Result<AnnotatedMatrix<f64, I, P>, Error> {
-        let primary = self.primary.normalize_rows(target_sum)?;
+        self.normalize_rows_with_policy(target_sum, CoveragePolicy::RequireComplete)
+    }
+
+    /// Normalizes the primary layer under an explicit coverage policy.
+    /// Retains other layers.
+    pub fn normalize_rows_with_policy(
+        self,
+        target_sum: f64,
+        policy: CoveragePolicy,
+    ) -> Result<AnnotatedMatrix<f64, I, P>, Error> {
+        let primary = self
+            .primary
+            .normalize_rows_with_policy(target_sum, policy)?;
         Ok(AnnotatedMatrix {
             primary,
             obs: self.obs,

@@ -69,15 +69,8 @@ impl<T: Value, I: Index, P: Index> MatrixLayer<T, I, P> {
     /// Borrows the raw values after verifying that all positions are measured.
     /// Resolve missing values before passing this view to PCA, SVD or TF-IDF.
     pub fn complete_view(&self) -> Result<crate::SparseView<'_, T, I, P>, Error> {
-        if self.masked()?.has_missing()
-            || self
-                .coverage()
-                .is_some_and(MeasurementCoverage::has_incomplete)
-        {
-            return Err(Error::InvalidValue(
-                "operation requires complete measurements",
-            ));
-        }
+        self.masked()?
+            .check_policy(CoveragePolicy::RequireComplete)?;
         Ok(self.matrix.view())
     }
 
@@ -324,19 +317,38 @@ impl<T: ExactCast, I: Index, P: Index> MatrixLayer<T, I, P> {
         Ok(layer)
     }
 
-    /// Normalizes each observation to the target sum for count layers.
+    /// Normalizes each observation to the target sum with complete coverage.
     pub fn normalize_rows(&self, target_sum: f64) -> Result<MatrixLayer<f64, I, P>, Error> {
+        self.normalize_rows_with_policy(target_sum, CoveragePolicy::RequireComplete)
+    }
+
+    /// Normalizes the observed counts with an explicit coverage policy.
+    pub fn normalize_rows_with_policy(
+        &self,
+        target_sum: f64,
+        policy: CoveragePolicy,
+    ) -> Result<MatrixLayer<f64, I, P>, Error> {
         self.require_count_state()?;
-        let measured = self.masked()?.measured_matrix()?;
+        let masked = self.masked()?;
+        masked.check_policy(policy)?;
+        let measured = masked.measured_matrix()?;
         let view = measured
             .as_ref()
             .map_or(self.matrix.view(), SparseMatrix::view);
         let matrix = view.normalize_on_axis(crate::Axis::Rows, target_sum)?;
-        self.transformed(
+        let mut transformed = self.transformed(
             matrix,
-            LayerOperation::NormalizeRows { target_sum },
+            LayerOperation::NormalizeRows {
+                target_sum,
+                coverage_policy: policy,
+            },
             self.missing.clone(),
-        )
+        )?;
+        if policy == CoveragePolicy::DropCoverage {
+            transformed.missing = None;
+            transformed.coverage = None;
+        }
+        Ok(transformed)
     }
 
     /// Applies the natural logarithm of one plus each value.

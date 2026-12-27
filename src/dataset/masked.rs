@@ -16,10 +16,11 @@ pub struct MaskedMatrixView<'a, T, I = u64, P = u64> {
     coverage: Option<&'a MeasurementCoverage>,
 }
 
-/// Policy for partial measurement coverage in a grouped layer.
+/// Policy for reducing or grouping measurements with incomplete coverage.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum CoveragePolicy {
-    /// Retain exact observed counts and expose sums over observed inputs.
+    /// Use observations with available measurements, retaining exact coverage.
+    /// Partial grouped values remain sums of their observed inputs.
     #[default]
     KeepPartial,
     /// Require every coordinate to have full coverage across a nonempty group.
@@ -29,7 +30,8 @@ pub enum CoveragePolicy {
         min_observed_count: u64,
         min_observed_fraction: f64,
     },
-    /// Retain the sums and explicitly treat wholly unmeasured coordinates as zero.
+    /// Interpret wholly unmeasured coordinates as zero and discard coverage
+    /// when producing a new layer. Partial grouped sums remain unchanged.
     DropCoverage,
 }
 
@@ -217,11 +219,62 @@ impl<'a, T: Value, I: Index, P: Index> MaskedMatrixView<'a, T, I, P> {
     }
 
     pub fn has_missing(&self) -> bool {
+        self.has_incomplete_coverage()
+    }
+
+    /// Reports both wholly unmeasured and partially covered coordinates.
+    pub fn has_incomplete_coverage(&self) -> bool {
         self.missing.is_some_and(|mask| mask.data().contains(&true))
-            || (self.shape().cols != 0
-                && self
-                    .coverage
-                    .is_some_and(|coverage| coverage.group_sizes.contains(&0)))
+            || self
+                .coverage
+                .is_some_and(MeasurementCoverage::has_incomplete)
+    }
+
+    pub(super) fn check_policy(&self, policy: CoveragePolicy) -> Result<(), Error> {
+        if let Some(coverage) = self.coverage {
+            return coverage.check_policy(policy);
+        }
+        match policy {
+            CoveragePolicy::RequireComplete if self.has_incomplete_coverage() => {
+                return Err(Error::InvalidValue(
+                    "operation requires complete measurements",
+                ));
+            }
+            CoveragePolicy::RequireMinimum {
+                min_observed_count,
+                min_observed_fraction,
+            } => {
+                if !(0.0..=1.0).contains(&min_observed_fraction) {
+                    return Err(Error::InvalidValue(
+                        "minimum observed fraction must be between zero and one",
+                    ));
+                }
+                let shape = self.shape();
+                if shape.rows != 0
+                    && shape.cols != 0
+                    && (min_observed_count > 1
+                        || ((min_observed_count > 0 || min_observed_fraction > 0.0)
+                            && self.has_incomplete_coverage()))
+                {
+                    return Err(Error::InvalidValue(
+                        "measurements are below minimum coverage",
+                    ));
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn counts_with_policy(&self, axis: Axis, policy: CoveragePolicy) -> Result<Vec<u64>, Error> {
+        self.check_policy(policy)?;
+        if policy == CoveragePolicy::DropCoverage {
+            let shape = self.shape();
+            let (length, count) = axis.order(shape.rows, shape.cols);
+            let length = usize::try_from(length).map_err(|_| Error::Overflow("axis length"))?;
+            return crate::filled(length, count);
+        }
+        self.observed_counts(axis)
     }
 
     /// Materializes measured values only, reusing the original sparse layout.
@@ -268,9 +321,19 @@ impl<'a, T: Value, I: Index, P: Index> MaskedMatrixView<'a, T, I, P> {
             .collect()
     }
 
-    /// Fraction of observed positions that have a mathematically nonzero value.
+    /// Fraction of positions that have a mathematically nonzero value.
+    /// Requires complete coverage.
     pub fn detection_fractions(&self, axis: Axis) -> Result<Vec<Option<f64>>, Error> {
-        let counts = self.observed_counts(axis)?;
+        self.detection_fractions_with_policy(axis, CoveragePolicy::RequireComplete)
+    }
+
+    /// Calculates detection fractions with an explicit denominator policy.
+    pub fn detection_fractions_with_policy(
+        &self,
+        axis: Axis,
+        policy: CoveragePolicy,
+    ) -> Result<Vec<Option<f64>>, Error> {
+        let counts = self.counts_with_policy(axis, policy)?;
         let mut detected = crate::filled(counts.len(), 0_u64)?;
         self.visit_observed(|row, col, value| {
             let (position, _) = axis.order(row, col);
@@ -410,9 +473,19 @@ impl<'a, T: Value, I: Index, P: Index> MaskedMatrixView<'a, T, I, P> {
 }
 
 impl<T: ExactFloat, I: Index, P: Index> MaskedMatrixView<'_, T, I, P> {
-    /// Per-axis moments over the measured values, including measured zeros.
+    /// Per-axis moments requiring complete measurements.
     pub fn moments(&self, axis: Axis, ddof: u64) -> Result<Vec<Moments>, Error> {
-        let counts = self.observed_counts(axis)?;
+        self.moments_with_policy(axis, ddof, CoveragePolicy::RequireComplete)
+    }
+
+    /// Calculates per-axis moments with an explicit denominator policy.
+    pub fn moments_with_policy(
+        &self,
+        axis: Axis,
+        ddof: u64,
+        policy: CoveragePolicy,
+    ) -> Result<Vec<Moments>, Error> {
+        let counts = self.counts_with_policy(axis, policy)?;
         let mut running = crate::filled(counts.len(), Running::default())?;
         self.visit_observed(|row, col, value| {
             let (position, _) = axis.order(row, col);
@@ -426,11 +499,22 @@ impl<T: ExactFloat, I: Index, P: Index> MaskedMatrixView<'_, T, I, P> {
             .collect()
     }
 
-    /// Fraction of observed row totals assigned to the selected features.
+    /// Fraction of row totals assigned to the selected features.
+    /// Requires complete coverage.
     ///
     /// A zero measured total leaves the fraction undefined. Signed
     /// measurements have no concentration fraction.
     pub fn fraction_in_features(&self, features: &[bool]) -> Result<Vec<Option<f64>>, Error> {
+        self.fraction_in_features_with_policy(features, CoveragePolicy::RequireComplete)
+    }
+
+    /// Calculates fractions of observed row totals under an explicit coverage policy.
+    pub fn fraction_in_features_with_policy(
+        &self,
+        features: &[bool],
+        policy: CoveragePolicy,
+    ) -> Result<Vec<Option<f64>>, Error> {
+        self.check_policy(policy)?;
         let shape = self.matrix.shape();
         if features.len() as u64 != shape.cols {
             return Err(Error::InvalidStructure(

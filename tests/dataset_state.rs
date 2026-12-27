@@ -93,7 +93,10 @@ fn state_transitions_record_source_and_parameters_and_reject_reapplication() {
     assert_eq!(
         lineage.history(),
         [
-            LayerOperation::NormalizeRows { target_sum: 4.0 },
+            LayerOperation::NormalizeRows {
+                target_sum: 4.0,
+                coverage_policy: kira_matrix::dataset::CoveragePolicy::RequireComplete,
+            },
             LayerOperation::Log1p,
             LayerOperation::BinarizeNonzero,
         ]

@@ -1,3 +1,4 @@
+use kira_matrix::dataset::CoveragePolicy;
 use kira_matrix::dataset::MaskedMatrixView;
 use kira_matrix::{
     AnnotatedMatrix, Axis, AxisMetadata, CooMatrix, DuplicatePolicy, Layout, MatrixLayer,
@@ -54,14 +55,18 @@ fn annotated_reductions_distinguish_missing_from_measured_zeros() {
         [Some(4), Some(8), Some(0)]
     );
     assert_eq!(
-        view.detection_fractions(Axis::Rows).unwrap(),
+        view.detection_fractions_with_policy(Axis::Rows, CoveragePolicy::KeepPartial)
+            .unwrap(),
         [Some(0.5), None, Some(1.0 / 3.0)]
     );
     assert_eq!(
-        view.fraction_in_features(&[true, false, false]).unwrap(),
+        view.fraction_in_features_with_policy(&[true, false, false], CoveragePolicy::KeepPartial)
+            .unwrap(),
         [Some(1.0), None, Some(0.0)]
     );
-    let rows = view.moments(Axis::Rows, 1).unwrap();
+    let rows = view
+        .moments_with_policy(Axis::Rows, 1, CoveragePolicy::KeepPartial)
+        .unwrap();
     assert_eq!(
         (
             rows[0].count,
@@ -134,7 +139,8 @@ fn concentration_fractions_reject_measured_negative_values() {
     let mask = matrix(shape, Layout::Csr, vec![(0, 0, true)]);
     let view = MaskedMatrixView::new(input.view(), Some(mask.view())).unwrap();
     assert_eq!(
-        view.fraction_in_features(&[false, true, false]).unwrap(),
+        view.fraction_in_features_with_policy(&[false, true, false], CoveragePolicy::KeepPartial)
+            .unwrap(),
         [Some(1.0)]
     );
     let mask = matrix(Shape::new(2, 3), Layout::Csr, vec![(0, 0, true)]);
@@ -196,7 +202,9 @@ fn layer_operations_preserve_mask_and_ignore_hidden_values() {
     assert_eq!(view.get(1, 1).unwrap(), None);
 
     let selected = dataset.select(&[2, 1, 0], &[1, 0], 20).unwrap();
-    let normalized = selected.normalize_rows(104.0).unwrap();
+    let normalized = selected
+        .normalize_rows_with_policy(104.0, CoveragePolicy::KeepPartial)
+        .unwrap();
     assert_eq!(normalized.obs().ids(), ["c", "b", "a"]);
     let view = normalized.masked_primary().unwrap();
     assert_eq!(
@@ -334,7 +342,9 @@ fn layer_coverage_survives_regroup_selection_and_transforms() {
     assert!(grouped.select(&[1, 2], &[0, 1], 1).is_err());
     let selected = grouped.select(&[2, 1], &[1, 0], 2).unwrap();
     assert!(selected.primary().complete_view().is_err());
-    let normalized = selected.normalize_rows(14.0).unwrap();
+    let normalized = selected
+        .normalize_rows_with_policy(14.0, CoveragePolicy::KeepPartial)
+        .unwrap();
     assert_eq!(
         normalized.masked_primary().unwrap().get(0, 1).unwrap(),
         None
@@ -352,7 +362,6 @@ fn layer_coverage_survives_regroup_selection_and_transforms() {
 
 #[test]
 fn group_coverage_policies_apply_to_empty_and_partial_groups() {
-    use kira_matrix::dataset::CoveragePolicy;
     let shape = Shape::new(2, 1);
     let raw = || {
         MatrixLayer::new(
@@ -366,7 +375,7 @@ fn group_coverage_policies_apply_to_empty_and_partial_groups() {
         .with_missing(matrix(shape, Layout::Csc, vec![(0, 0, true)]))
         .unwrap();
     let partial = layer.aggregate_counts_rows(&[0, 0], 1).unwrap();
-    assert!(!partial.masked().unwrap().has_missing());
+    assert!(partial.masked().unwrap().has_missing());
     assert!(partial.complete_view().is_err());
     assert!(
         layer
@@ -456,4 +465,79 @@ fn mask_filter_merges_long_sparse_segments_in_both_layouts() {
             assert_eq!(measured.get(0, 3).unwrap(), Some(0));
         }
     }
+}
+
+#[test]
+fn partial_coverage_requires_a_reduction_policy() {
+    let shape = Shape::new(2, 3);
+    let counts = matrix(
+        shape,
+        Layout::Csr,
+        vec![(0, 0, 10u64), (0, 1, 10), (1, 0, 10)],
+    );
+    let counts = MatrixLayer::new(counts, MatrixState::Counts, None)
+        .unwrap()
+        .with_missing(matrix(
+            shape,
+            Layout::Csc,
+            vec![(1, 1, true), (0, 2, true), (1, 2, true)],
+        ))
+        .unwrap();
+    let grouped = counts.aggregate_counts_rows(&[0, 0], 1).unwrap();
+    let view = grouped.masked().unwrap();
+
+    assert!(view.has_incomplete_coverage());
+    assert!(grouped.normalize_rows(30.0).is_err());
+    assert!(view.detection_fractions(Axis::Rows).is_err());
+    assert!(view.moments(Axis::Rows, 0).is_err());
+    assert!(view.fraction_in_features(&[false, true, false]).is_err());
+
+    let observed = CoveragePolicy::KeepPartial;
+    let imputed = CoveragePolicy::DropCoverage;
+    assert_eq!(
+        view.detection_fractions_with_policy(Axis::Rows, observed)
+            .unwrap(),
+        [Some(1.0)]
+    );
+    assert_eq!(
+        view.detection_fractions_with_policy(Axis::Rows, imputed)
+            .unwrap(),
+        [Some(2.0 / 3.0)]
+    );
+    assert_eq!(
+        view.fraction_in_features_with_policy(&[false, true, false], observed)
+            .unwrap(),
+        [Some(1.0 / 3.0)]
+    );
+    let normalized = grouped.normalize_rows_with_policy(30.0, observed).unwrap();
+    assert_eq!(normalized.masked().unwrap().get(0, 1).unwrap(), Some(10.0));
+    assert_eq!(
+        normalized.coverage().unwrap().observed_count(0, 1).unwrap(),
+        1
+    );
+    assert_eq!(normalized.masked().unwrap().get(0, 2).unwrap(), None);
+    let imputed = grouped.normalize_rows_with_policy(30.0, imputed).unwrap();
+    assert!(imputed.coverage().is_none());
+    assert_eq!(imputed.complete_view().unwrap().get(0, 2).unwrap(), 0.0);
+
+    let minimum = CoveragePolicy::RequireMinimum {
+        min_observed_count: 1,
+        min_observed_fraction: 0.5,
+    };
+    assert!(grouped.normalize_rows_with_policy(30.0, minimum).is_err());
+
+    let complete = MatrixLayer::new(
+        matrix(
+            Shape::new(2, 2),
+            Layout::Csr,
+            vec![(0, 0, 10u64), (0, 1, 10), (1, 0, 10)],
+        ),
+        MatrixState::Counts,
+        None,
+    )
+    .unwrap()
+    .aggregate_counts_rows(&[0, 0], 1)
+    .unwrap();
+    let normalized = complete.normalize_rows(30.0).unwrap();
+    assert_eq!(normalized.complete_view().unwrap().get(0, 1).unwrap(), 10.0);
 }

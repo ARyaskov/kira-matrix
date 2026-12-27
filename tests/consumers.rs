@@ -137,7 +137,13 @@ fn psi_style_table_keeps_missing_values_distinct_from_zero_by_event_and_cell() {
     assert_eq!(view.get(1, 0).unwrap(), Some(0.0));
     assert_eq!(view.get(0, 1).unwrap(), Some(0.75));
     assert_eq!(view.get(1, 1).unwrap(), Some(0.25));
-    let moments = view.moments(Axis::Columns, 1).unwrap();
+    let moments = view
+        .moments_with_policy(
+            Axis::Columns,
+            1,
+            kira_matrix::dataset::CoveragePolicy::KeepPartial,
+        )
+        .unwrap();
     assert_eq!(
         (moments[0].count, moments[0].mean, moments[0].variance),
         (1, Some(0.0), None)

@@ -43,6 +43,7 @@ pub enum LayerOperation {
     },
     NormalizeRows {
         target_sum: f64,
+        coverage_policy: CoveragePolicy,
     },
     Log1p,
     BinarizeNonzero,
