@@ -197,16 +197,129 @@ impl<T: Value, I: Index, P: Index> SparseView<'_, T, I, P> {
                 "expected one valid group ID per row",
             ));
         }
-        let mut entries = capacity(self.nnz())?;
-        entries.extend(
-            self.entries()
-                .map(|(row, col, value)| (groups[row as usize], col, value.widen())),
-        );
-        CooMatrix::new(Shape::new(group_count, self.shape().cols), entries)?.compress(
-            Layout::Csr,
-            DuplicatePolicy::Sum,
-            ZeroPolicy::Drop,
-        )
+        if self.layout() == Layout::Csc {
+            return self.group_rows_in_csc(groups, group_count);
+        }
+
+        let group_len = usize::try_from(group_count).map_err(|_| Error::Overflow("group count"))?;
+        let slots = group_len
+            .checked_add(1)
+            .ok_or(Error::Overflow("group offsets"))?;
+        let mut group_offsets = filled(slots, 0_usize)?;
+        for &group in groups {
+            group_offsets[group as usize + 1] += 1;
+        }
+        for group in 1..group_offsets.len() {
+            group_offsets[group] += group_offsets[group - 1];
+        }
+        let mut group_cursors = capacity(group_len)?;
+        group_cursors.extend_from_slice(&group_offsets[..group_len]);
+        let mut source_rows = filled(groups.len(), 0_usize)?;
+        for (source, &group) in groups.iter().enumerate() {
+            let position = &mut group_cursors[group as usize];
+            source_rows[*position] = source;
+            *position += 1;
+        }
+
+        let mut output = GroupSegments::<T::Sum>::new(slots)?;
+        let mut sums = HashMap::new();
+        for bounds in group_offsets.windows(2) {
+            for &row in &source_rows[bounds[0]..bounds[1]] {
+                let (columns, values) = self.segment(row).expect("validated row segment");
+                for (&column, &value) in columns.iter().zip(values) {
+                    accumulate(&mut sums, column.to_u64(), value.widen())?;
+                }
+            }
+            output.append(&mut sums)?;
+        }
+        output.finish(Shape::new(group_count, self.shape().cols), Layout::Csr)
+    }
+
+    /// Sums columns by group ID and retains empty groups in a CSC result.
+    pub fn group_columns(
+        self,
+        groups: &[u64],
+        group_count: u64,
+    ) -> Result<SparseMatrix<T::Sum, u64>, Error> {
+        let grouped = self.transpose().group_rows(groups, group_count)?;
+        let shape = grouped.view().shape().transpose();
+        let (offsets, indices, values) = grouped.into_parts();
+        SparseMatrix::new(shape, Layout::Csc, offsets, indices, values)
+    }
+
+    fn group_rows_in_csc(
+        self,
+        groups: &[u64],
+        group_count: u64,
+    ) -> Result<SparseMatrix<T::Sum, u64>, Error> {
+        let slots = self.indptr().len();
+        let mut output = GroupSegments::<T::Sum>::new(slots)?;
+        let mut sums = HashMap::new();
+        for column in 0..slots - 1 {
+            let (rows, values) = self.segment(column).expect("validated column segment");
+            for (&row, &value) in rows.iter().zip(values) {
+                accumulate(&mut sums, groups[row.to_u64() as usize], value.widen())?;
+            }
+            output.append(&mut sums)?;
+        }
+        let csc = output.finish(Shape::new(group_count, self.shape().cols), Layout::Csc)?;
+        csc.view().to_layout(Layout::Csr)
+    }
+}
+
+fn accumulate<T: Value>(sums: &mut HashMap<u64, T>, index: u64, value: T) -> Result<(), Error> {
+    if let Some(sum) = sums.get_mut(&index) {
+        *sum = sum.add(value)?;
+    } else if !value.is_zero() {
+        sums.try_reserve(1).map_err(|_| Error::Allocation)?;
+        sums.insert(index, value);
+    }
+    Ok(())
+}
+
+struct GroupSegments<T> {
+    offsets: Vec<u64>,
+    indices: Vec<u64>,
+    values: Vec<T>,
+    sorted: Vec<(u64, T)>,
+}
+
+impl<T: Value> GroupSegments<T> {
+    fn new(slots: usize) -> Result<Self, Error> {
+        let mut offsets = capacity(slots)?;
+        offsets.push(0);
+        Ok(Self {
+            offsets,
+            indices: Vec::new(),
+            values: Vec::new(),
+            sorted: Vec::new(),
+        })
+    }
+
+    fn append(&mut self, sums: &mut HashMap<u64, T>) -> Result<(), Error> {
+        self.sorted.clear();
+        self.sorted
+            .try_reserve(sums.len())
+            .map_err(|_| Error::Allocation)?;
+        self.sorted
+            .extend(sums.drain().filter(|(_, value)| !value.is_zero()));
+        self.sorted.sort_unstable_by_key(|&(index, _)| index);
+        self.indices
+            .try_reserve(self.sorted.len())
+            .map_err(|_| Error::Allocation)?;
+        self.values
+            .try_reserve(self.sorted.len())
+            .map_err(|_| Error::Allocation)?;
+        for &(index, value) in &self.sorted {
+            self.indices.push(index);
+            self.values.push(value);
+        }
+        self.offsets.push(self.values.len() as u64);
+        Ok(())
+    }
+
+    fn finish(self, shape: Shape, layout: Layout) -> Result<SparseMatrix<T, u64>, Error> {
+        SparseMatrix::new(shape, layout, self.offsets, self.indices, self.values)
     }
 }
 
@@ -252,6 +365,29 @@ pub fn concatenate<T: Value, I: Index, P: Index>(
             .checked_add(input.nnz())
             .ok_or(Error::Overflow("concatenated entry count"))?;
     }
+    let (rows, cols) = axis.order(length, fixed);
+    let shape = Shape::new(rows, cols);
+    if matches!(
+        (axis, layout),
+        (Axis::Rows, Layout::Csr) | (Axis::Columns, Layout::Csc)
+    ) && inputs.iter().all(|matrix| matrix.layout() == layout)
+    {
+        let slots = layout
+            .major_len(shape)?
+            .checked_add(1)
+            .ok_or(Error::Overflow("concatenation offsets"))?;
+        let mut offsets = capacity(slots)?;
+        let mut indices = capacity(nnz)?;
+        let mut values = capacity(nnz)?;
+        offsets.push(0);
+        for matrix in inputs {
+            let base = values.len() as u64;
+            offsets.extend(matrix.indptr()[1..].iter().map(|p| base + p.to_u64()));
+            indices.extend(matrix.indices().iter().map(|index| index.to_u64()));
+            values.extend_from_slice(matrix.data());
+        }
+        return SparseMatrix::new(shape, layout, offsets, indices, values);
+    }
     let mut entries = capacity(nnz)?;
     let mut offset = 0;
     for input in inputs {
@@ -262,10 +398,5 @@ pub fn concatenate<T: Value, I: Index, P: Index>(
         }));
         offset += axis.order(input.shape().rows, input.shape().cols).0;
     }
-    let (rows, cols) = axis.order(length, fixed);
-    CooMatrix::new(Shape::new(rows, cols), entries)?.compress(
-        layout,
-        DuplicatePolicy::Reject,
-        ZeroPolicy::Keep,
-    )
+    CooMatrix::new(shape, entries)?.compress(layout, DuplicatePolicy::Reject, ZeroPolicy::Keep)
 }
