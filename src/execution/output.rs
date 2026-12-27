@@ -5,15 +5,43 @@ pub(super) fn save<T: CliValue, I: kira_matrix::Index>(
     matrix: SparseView<'_, T, I>,
     max_segments: usize,
 ) -> CliResult {
+    save_with_transform(output, matrix, max_segments, None)
+}
+
+pub(super) fn save_derived<T: CliValue, I: kira_matrix::Index>(
+    output: &Output,
+    matrix: SparseView<'_, T, I>,
+    max_segments: usize,
+    operation: &'static str,
+    parameters: &str,
+) -> CliResult {
+    save_with_transform(
+        output,
+        matrix,
+        max_segments,
+        Some(kira_matrix::LayerTransform {
+            operation,
+            parameters,
+        }),
+    )
+}
+
+fn save_with_transform<T: CliValue, I: kira_matrix::Index>(
+    output: &Output,
+    matrix: SparseView<'_, T, I>,
+    max_segments: usize,
+    transform: Option<kira_matrix::LayerTransform<'_>>,
+) -> CliResult {
     let extension = output.output.extension().and_then(|ext| ext.to_str());
     #[cfg(feature = "hdf5")]
     if extension == Some("h5ad") {
-        return save_h5ad(output, matrix, max_segments);
+        return save_h5ad(output, matrix, max_segments, transform);
     }
     #[cfg(feature = "zarr")]
     if extension == Some("zarr") {
-        return save_zarr(output, matrix, max_segments);
+        return save_zarr(output, matrix, max_segments, transform);
     }
+    let _ = transform;
     let npz = match extension {
         Some("mtx") => false,
         Some("npz") if cfg!(feature = "npz") => true,
@@ -58,35 +86,62 @@ pub(super) fn anndata_slot(name: Option<&str>) -> kira_matrix::MatrixSlot<'_> {
     }
 }
 
-#[cfg(feature = "hdf5")]
-fn save_h5ad<T: CliValue, I: kira_matrix::Index>(
+#[cfg(any(feature = "hdf5", feature = "zarr"))]
+fn save_anndata<T: CliValue, I: kira_matrix::Index>(
     output: &Output,
     matrix: SparseView<'_, T, I>,
     max_segments: usize,
+    transform: Option<kira_matrix::LayerTransform<'_>>,
+    write: impl FnOnce(
+        SparseView<'_, T, u64>,
+        kira_matrix::SparseLimits,
+        kira_matrix::SparseEdit<'_>,
+    ) -> CliResult,
+    write_input: impl FnOnce(
+        SparseView<'_, T, I>,
+        kira_matrix::SparseLimits,
+        kira_matrix::SparseEdit<'_>,
+    ) -> CliResult,
 ) -> CliResult {
-    use kira_matrix::h5ad::{H5adLimits, MatrixSlot, write_sparse_copy};
+    use kira_matrix::{MatrixSlot, SparseEdit, SparseLimits};
     let source = anndata_slot(output.source.layer.as_deref());
-    let target = output
-        .output_layer
-        .as_deref()
-        .map_or(source, MatrixSlot::Layer);
+    let derived = transform.map(|transform| {
+        if transform.operation == "normalize" {
+            "kira_normalized".to_owned()
+        } else {
+            format!("kira_{}", transform.operation)
+        }
+    });
+    let target = if let Some(layer) = output.output_layer.as_deref() {
+        MatrixSlot::Layer(layer)
+    } else if let Some(layer) = derived.as_deref().filter(|_| !output.overwrite_slot) {
+        if source == MatrixSlot::RawX {
+            return Err(
+                "raw/X has independent variables; use --overwrite-slot or export a separate matrix"
+                    .into(),
+            );
+        }
+        MatrixSlot::Layer(layer)
+    } else {
+        source
+    };
+    let edit = SparseEdit {
+        source,
+        target,
+        overwrite: output.overwrite_slot
+            || (source == target && transform.is_none() && output.output_layer.is_none()),
+        transform,
+    };
     let layout = output
         .storage
         .and_then(Storage::layout)
         .unwrap_or(matrix.layout());
-    let limits = H5adLimits {
+    let limits = SparseLimits {
         max_entries: usize::MAX,
         max_segments,
     };
     if layout == matrix.layout() {
-        write_sparse_copy(
-            &output.source.input,
-            &output.output,
-            source,
-            target,
-            matrix,
-            limits,
-        )?;
+        write_input(matrix, limits, edit)
     } else {
         let axis = if layout == Layout::Csr {
             Direction::Rows
@@ -95,16 +150,42 @@ fn save_h5ad<T: CliValue, I: kira_matrix::Index>(
         };
         check_axis_length(matrix.shape(), axis, max_segments)?;
         let converted = matrix.to_layout::<u64, u64>(layout)?;
-        write_sparse_copy(
-            &output.source.input,
-            &output.output,
-            source,
-            target,
-            converted.view(),
-            limits,
-        )?;
+        write(converted.view(), limits, edit)
     }
-    Ok(())
+}
+
+#[cfg(feature = "hdf5")]
+fn save_h5ad<T: CliValue, I: kira_matrix::Index>(
+    output: &Output,
+    matrix: SparseView<'_, T, I>,
+    max_segments: usize,
+    transform: Option<kira_matrix::LayerTransform<'_>>,
+) -> CliResult {
+    use kira_matrix::h5ad::write_sparse_copy_with_edit;
+    save_anndata(
+        output,
+        matrix,
+        max_segments,
+        transform,
+        |matrix, limits, edit| {
+            Ok(write_sparse_copy_with_edit(
+                &output.source.input,
+                &output.output,
+                matrix,
+                limits,
+                edit,
+            )?)
+        },
+        |matrix, limits, edit| {
+            Ok(write_sparse_copy_with_edit(
+                &output.source.input,
+                &output.output,
+                matrix,
+                limits,
+                edit,
+            )?)
+        },
+    )
 }
 
 #[cfg(feature = "zarr")]
@@ -112,53 +193,23 @@ fn save_zarr<T: CliValue, I: kira_matrix::Index>(
     output: &Output,
     matrix: SparseView<'_, T, I>,
     max_segments: usize,
+    transform: Option<kira_matrix::LayerTransform<'_>>,
 ) -> CliResult {
-    use kira_matrix::{
-        MatrixSlot,
-        zarr::{ZarrLimits, write_sparse_copy},
-    };
-    let source = anndata_slot(output.source.layer.as_deref());
-    let target = output
-        .output_layer
-        .as_deref()
-        .map_or(source, MatrixSlot::Layer);
-    let layout = output
-        .storage
-        .and_then(Storage::layout)
-        .unwrap_or(matrix.layout());
-    let limits = ZarrLimits {
-        max_entries: usize::MAX,
+    use kira_matrix::zarr::write_sparse_copy_with_edit;
+    save_anndata(
+        output,
+        matrix,
         max_segments,
-    };
-    if layout == matrix.layout() {
-        write_sparse_copy(
-            &output.source.input,
-            &output.output,
-            source,
-            target,
-            matrix,
-            limits,
-        )
-        .map_err(zarr_error)?;
-    } else {
-        let axis = if layout == Layout::Csr {
-            Direction::Rows
-        } else {
-            Direction::Columns
-        };
-        check_axis_length(matrix.shape(), axis, max_segments)?;
-        let converted = matrix.to_layout::<u64, u64>(layout)?;
-        write_sparse_copy(
-            &output.source.input,
-            &output.output,
-            source,
-            target,
-            converted.view(),
-            limits,
-        )
-        .map_err(zarr_error)?;
-    }
-    Ok(())
+        transform,
+        |matrix, limits, edit| {
+            write_sparse_copy_with_edit(&output.source.input, &output.output, matrix, limits, edit)
+                .map_err(zarr_error)
+        },
+        |matrix, limits, edit| {
+            write_sparse_copy_with_edit(&output.source.input, &output.output, matrix, limits, edit)
+                .map_err(zarr_error)
+        },
+    )
 }
 
 #[cfg(feature = "zarr")]

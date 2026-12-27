@@ -35,7 +35,7 @@ pub fn anndata_layout(encoding: &str) -> Option<kira_matrix_core::Layout> {
     }
 }
 
-pub use slot::MatrixSlot;
+pub use slot::{LayerTransform, MatrixSlot, SparseEdit};
 #[cfg(any(feature = "hdf5", feature = "zarr"))]
 mod alignment;
 #[cfg(any(feature = "hdf5", feature = "zarr"))]

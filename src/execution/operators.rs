@@ -82,15 +82,29 @@ where
                 TargetDtype::F64 => cast!(f64),
             }
         }
-        Command::Scale { output, factor } => {
-            save(output, matrix.scale(*factor)?.view(), cli.max_segments)?
-        }
-        Command::Clip { output, min, max } => {
-            save(output, matrix.clip(*min, *max)?.view(), cli.max_segments)?
-        }
+        Command::Scale { output, factor } => save_derived(
+            output,
+            matrix.scale(*factor)?.view(),
+            cli.max_segments,
+            "scale",
+            &format!("factor={factor}"),
+        )?,
+        Command::Clip { output, min, max } => save_derived(
+            output,
+            matrix.clip(*min, *max)?.view(),
+            cli.max_segments,
+            "clip",
+            &format!("min={min}; max={max}"),
+        )?,
         Command::Run { output, operations } => {
             let plan = kira_matrix::TransformPlan::new(operations.clone())?;
-            save(output, plan.execute(matrix)?.view(), cli.max_segments)?;
+            save_derived(
+                output,
+                plan.execute(matrix)?.view(),
+                cli.max_segments,
+                "transform",
+                &format!("{:?}", plan.operations()),
+            )?;
         }
         Command::Explain { operations, .. } => {
             let plan = kira_matrix::TransformPlan::new(operations.clone())?;
@@ -117,7 +131,7 @@ where
         Command::EliminateZeros(output) => {
             save(output, matrix.eliminate_zeros()?.view(), cli.max_segments)?
         }
-        Command::Binarize(output) => save(
+        Command::Binarize(output) => save_derived(
             output,
             matrix
                 .map_zero_preserving(|v| Ok(!v.is_zero()))?
@@ -125,6 +139,8 @@ where
                 .eliminate_zeros()?
                 .view(),
             cli.max_segments,
+            "binarize",
+            "",
         )?,
         Command::Sum(reduction) => {
             if let Some(axis) = reduction.axis {
@@ -172,12 +188,17 @@ where
         }
         Command::Normalize { output, target_sum } => {
             check_axis_length(shape, observations, cli.max_segments)?;
-            save(
+            save_derived(
                 output,
                 matrix
                     .normalize_on_axis(observations.into(), *target_sum)?
                     .view(),
                 cli.max_segments,
+                "normalize",
+                &format!(
+                    "target_sum={target_sum}; observations={}",
+                    observation_axis_name(observations)
+                ),
             )?;
         }
         Command::Tfidf {
@@ -196,10 +217,16 @@ where
             } else {
                 kira_matrix::tfidf(source, *scale, weighting(*profile))?
             };
-            save(
+            save_derived(
                 output,
                 kira_matrix::observations_as_rows(result.view(), observations.into()),
                 cli.max_segments,
+                "tfidf",
+                &format!(
+                    "scale={scale}; profile={:?}; observations={}",
+                    weighting(*profile),
+                    observation_axis_name(observations)
+                ),
             )?;
         }
         #[cfg(not(feature = "linalg"))]
@@ -243,8 +270,16 @@ where
             };
             write_decomposition(stdout, &result, None, decomposition)?;
         }
-        Command::Log1p(output) => save(output, matrix.log1p()?.view(), cli.max_segments)?,
-        Command::Sqrt(output) => save(output, matrix.sqrt()?.view(), cli.max_segments)?,
+        Command::Log1p(output) => save_derived(
+            output,
+            matrix.log1p()?.view(),
+            cli.max_segments,
+            "log1p",
+            "",
+        )?,
+        Command::Sqrt(output) => {
+            save_derived(output, matrix.sqrt()?.view(), cli.max_segments, "sqrt", "")?
+        }
         Command::Pseudobulk { output, .. } | Command::Aggregate { output, .. } => {
             check_axis_length(shape, observations, cli.max_segments)?;
             let design = grouping::resolve(
@@ -273,10 +308,10 @@ where
             design.write(stdout)?;
         }
         Command::Add(binary) | Command::Subtract(binary) | Command::Multiply(binary) => {
-            let op = match cli.command {
-                Command::Add(_) => kira_matrix::Elementwise::Add,
-                Command::Subtract(_) => kira_matrix::Elementwise::Subtract,
-                _ => kira_matrix::Elementwise::Multiply,
+            let (op, operation) = match cli.command {
+                Command::Add(_) => (kira_matrix::Elementwise::Add, "add"),
+                Command::Subtract(_) => (kira_matrix::Elementwise::Subtract, "subtract"),
+                _ => (kira_matrix::Elementwise::Multiply, "multiply"),
             };
             let right = read_rhs::<T::Sum>(cli, &binary.right, matrix.layout())?;
             let result = kira_matrix::elementwise_limited(
@@ -286,7 +321,13 @@ where
                 ZeroPolicy::Drop,
                 cli.max_entries,
             )?;
-            save(&binary.output, result.view(), cli.max_segments)?;
+            save_derived(
+                &binary.output,
+                result.view(),
+                cli.max_segments,
+                operation,
+                &format!("right={}", binary.right.display()),
+            )?;
         }
         Command::Vstack(binary) | Command::Hstack(binary) => {
             let axis = if matches!(cli.command, Command::Vstack(_)) {
@@ -385,6 +426,13 @@ fn write_optional_value(output: &mut impl Write, value: Option<f64>) -> io::Resu
     match value {
         Some(observed) => writeln!(output, "{observed}"),
         None => writeln!(output, "NA"),
+    }
+}
+
+fn observation_axis_name(axis: Direction) -> &'static str {
+    match axis {
+        Direction::Rows => "rows",
+        Direction::Columns => "columns",
     }
 }
 

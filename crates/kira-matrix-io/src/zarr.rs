@@ -13,7 +13,7 @@ use zarrs::{
 
 use crate::{
     Axis, BackedError, BackedSums, DType, Error, Index, Layout, MatrixSlot, SelectionOptions,
-    Shape, SliceOptions, SparseMatrix, SparseView, TypedSparseMatrix, Value,
+    Shape, SliceOptions, SparseEdit, SparseMatrix, SparseView, TypedSparseMatrix, Value,
     backed::{Backing, PreparedConcatenation, dispatch_dtype, dispatch_sum_dtype},
     capacity,
 };
@@ -812,6 +812,29 @@ pub fn write_sparse_copy<T: ZarrValue, I: Index, P: Index>(
     matrix: SparseView<'_, T, I, P>,
     limits: ZarrLimits,
 ) -> Result<(), ZarrError> {
+    write_sparse_copy_with_edit(
+        source,
+        destination,
+        matrix,
+        limits,
+        SparseEdit {
+            source: source_slot,
+            target: target_slot,
+            overwrite: true,
+            transform: None,
+        },
+    )
+}
+
+/// Sparse copy with explicit overwrite policy and provenance.
+pub fn write_sparse_copy_with_edit<T: ZarrValue, I: Index, P: Index>(
+    source: &Path,
+    destination: &Path,
+    matrix: SparseView<'_, T, I, P>,
+    limits: ZarrLimits,
+    edit: SparseEdit<'_>,
+) -> Result<(), ZarrError> {
+    let (source_slot, target_slot) = (edit.source, edit.target);
     if source_slot != target_slot
         && (!matches!(target_slot, MatrixSlot::Layer(_)) || matches!(source_slot, MatrixSlot::RawX))
     {
@@ -839,7 +862,14 @@ pub fn write_sparse_copy<T: ZarrValue, I: Index, P: Index>(
         }
         let path = root.join(&target);
         let v3 = root.join("zarr.json").is_file();
-        let mut attrs = if path.exists() {
+        let replaced = path.exists();
+        if replaced && !edit.overwrite {
+            return Err(Error::InvalidStructure(
+                "output slot already exists; choose another layer or use --overwrite-slot",
+            )
+            .into());
+        }
+        let mut attrs = if replaced {
             let group = Group::open(store.clone(), &format!("/{target}"))?;
             let existing = open_sparse(&store, target_slot, limits)?;
             if existing.shape != shape {
@@ -907,28 +937,107 @@ pub fn write_sparse_copy<T: ZarrValue, I: Index, P: Index>(
                 write_index_chunks(&array, matrix.indptr())?;
             }
         }
-        // Consolidation is a derived directory index. Evict stale summaries
-        // at the modified slot and all ancestor groups.
-        for parent in path.ancestors().take_while(|item| item.starts_with(root)) {
-            if v3 {
-                let metadata = parent.join("zarr.json");
-                let mut encoded: Json = serde_json::from_slice(&fs::read(&metadata)?)?;
-                if encoded
-                    .as_object_mut()
-                    .and_then(|group| group.remove("consolidated_metadata"))
-                    .is_some()
-                {
-                    fs::write(metadata, serde_json::to_vec(&encoded)?)?;
-                }
-            } else {
-                let metadata = parent.join(".zmetadata");
-                if metadata.exists() {
-                    fs::remove_file(metadata)?;
-                }
-            }
+        invalidate_consolidation(root, &path, v3)?;
+        if let Some(record) = crate::anndata::encode_layer_history(edit, replaced)? {
+            write_layer_history(&store, root, &record, v3)?;
         }
         Ok(())
     })
+}
+
+fn write_layer_history(
+    store: &Store,
+    root: &Path,
+    record: &[u8],
+    v3: bool,
+) -> Result<(), ZarrError> {
+    fn dict(store: &Store, root: &Path, group: &str, v3: bool) -> Result<(), ZarrError> {
+        let path = root.join(group);
+        if path.exists() {
+            let group = Group::open(store.clone(), &format!("/{group}"))?;
+            if group
+                .attributes()
+                .get("encoding-type")
+                .and_then(Json::as_str)
+                != Some("dict")
+            {
+                return Err(
+                    Error::InvalidStructure("layer history requires an AnnData dict").into(),
+                );
+            }
+        } else {
+            fs::create_dir(&path)?;
+            let attributes = json!({"encoding-type": "dict", "encoding-version": "0.1.0"});
+            if v3 {
+                fs::write(
+                    path.join("zarr.json"),
+                    serde_json::to_vec(
+                        &json!({"zarr_format": 3, "node_type": "group", "attributes": attributes}),
+                    )?,
+                )?;
+            } else {
+                fs::write(path.join(".zgroup"), b"{\"zarr_format\":2}")?;
+                fs::write(path.join(".zattrs"), serde_json::to_vec(&attributes)?)?;
+            }
+        }
+        Ok(())
+    }
+    const HISTORY: &str = "uns/kira_layer_history";
+    dict(store, root, "uns", v3)?;
+    dict(store, root, HISTORY, v3)?;
+    let directory = root.join(HISTORY);
+    let mut index = 0_usize;
+    let name = loop {
+        let candidate = format!("record_{index}");
+        if !directory.join(&candidate).exists() {
+            break candidate;
+        }
+        index = index
+            .checked_add(1)
+            .ok_or(Error::Overflow("layer history index"))?;
+    };
+    let key = format!("/{HISTORY}/{name}");
+    let mut array = create_array::<u8>(store, root, &key, record.len(), v3)?;
+    let attributes: Map<String, Json> = [
+        ("encoding-type".into(), json!("array")),
+        ("encoding-version".into(), json!("0.2.0")),
+    ]
+    .into_iter()
+    .collect();
+    if v3 {
+        *array.attributes_mut() = attributes;
+        array.store_metadata()?;
+    } else {
+        fs::write(
+            directory.join(name).join(".zattrs"),
+            serde_json::to_vec(&attributes)?,
+        )?;
+    }
+    write_chunks(&array, record)?;
+    invalidate_consolidation(root, &directory, v3)
+}
+
+/// Consolidation is a derived index and must be evicted when descendants change.
+fn invalidate_consolidation(root: &Path, path: &Path, v3: bool) -> Result<(), ZarrError> {
+    for parent in path.ancestors().take_while(|item| item.starts_with(root)) {
+        if v3 {
+            let metadata = parent.join("zarr.json");
+            let mut encoded: Json = serde_json::from_slice(&fs::read(&metadata)?)?;
+            if encoded
+                .as_object_mut()
+                .and_then(|group| group.remove("consolidated_metadata"))
+                .is_some()
+            {
+                fs::write(metadata, serde_json::to_vec(&encoded)?)?;
+            }
+        } else {
+            let metadata = parent.join(".zmetadata");
+            if metadata.exists() {
+                fs::remove_file(metadata)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 const WRITE_CHUNK: usize = 65_536;

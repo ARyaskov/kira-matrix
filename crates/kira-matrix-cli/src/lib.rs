@@ -466,6 +466,9 @@ pub struct Output {
     /// Write the result to a named AnnData layer while retaining the input layers.
     #[arg(long)]
     pub output_layer: Option<String>,
+    /// Allow a transformed result to replace an existing AnnData slot in the output copy.
+    #[arg(long)]
+    pub overwrite_slot: bool,
     /// Write fixed-width UTF-8 compound fields as AnnData-readable HDF5 strings.
     #[arg(long)]
     pub anndata_compatible: bool,

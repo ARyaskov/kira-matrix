@@ -1,5 +1,6 @@
-"""Test annotation-aware joins using independently written sparse AnnData inputs."""
+"""Exercise joins and derived layers using independently written sparse AnnData inputs."""
 import csv
+import json
 import subprocess
 import sys
 import tempfile
@@ -113,8 +114,62 @@ def check_annotated_result(directory, suffix, left, right):
     assert read_tsv("join.tsv") == [["stacked_axis", "fill_policy"], ["obs", "missing"]]
 
 
+def check_transform_layers(directory, suffix):
+    source, normalized, replaced, chained, collision = (
+        directory / (name + suffix)
+        for name in ("layers", "normalized", "replaced", "chained", "collision")
+    )
+    data = ad.AnnData(sparse.csr_matrix([[1, 3]], dtype=np.int32))
+    data.layers["counts"] = data.X.copy()
+    data.obsm["X_pca"] = np.array([[9.0, 8.0]])
+    data.uns["annotation"] = "preserve"
+    write = data.write_h5ad if suffix == ".h5ad" else data.write_zarr
+    read = ad.read_h5ad if suffix == ".h5ad" else ad.read_zarr
+    write(source)
+    command = [sys.argv[1], "normalize", "--input", source, "--input-state", "counts",
+               "--layer", "counts", "--target-sum", "10000"]
+    subprocess.run([*command, "--output", normalized], check=True)
+    checked = read(normalized)
+    np.testing.assert_array_equal(checked.X.toarray(), [[1, 3]])
+    np.testing.assert_array_equal(checked.layers["counts"].toarray(), [[1, 3]])
+    np.testing.assert_allclose(checked.layers["kira_normalized"].toarray(), [[2500, 7500]])
+    np.testing.assert_array_equal(checked.obsm["X_pca"], [[9.0, 8.0]])
+    assert checked.uns["annotation"] == "preserve"
+
+    def records(dataset):
+        return [json.loads(value.tobytes()) for value in dataset.uns["kira_layer_history"].values()]
+
+    history, = records(checked)
+    assert history["operation"] == "normalize"
+    assert history["source_slot"] == "layers/counts"
+    assert history["target_slot"] == "layers/kira_normalized"
+    assert history["replaced_existing_slot"] is False
+    assert history["dependent_results_may_be_stale"] is False
+    assert "target_sum=10000" in history["parameters"]
+
+    failed = subprocess.run([*command, "--output", collision, "--output-layer", "counts"],
+                            capture_output=True)
+    assert failed.returncode != 0 and b"already exists" in failed.stderr
+    assert not collision.exists()
+    subprocess.run([*command, "--output", replaced, "--overwrite-slot"], check=True)
+    checked = read(replaced)
+    np.testing.assert_allclose(checked.layers["counts"].toarray(), [[2500, 7500]])
+    np.testing.assert_array_equal(read(source).layers["counts"].toarray(), [[1, 3]])
+    history, = records(checked)
+    assert history["target_slot"] == history["source_slot"] == "layers/counts"
+    assert history["replaced_existing_slot"] is True
+    assert history["dependent_results_may_be_stale"] is True
+
+    subprocess.run([sys.argv[1], "scale", "--input", normalized,
+                    "--layer", "kira_normalized", "--factor", "2", "--output", chained], check=True)
+    checked = read(chained)
+    np.testing.assert_allclose(checked.layers["kira_scale"].toarray(), [[5000, 15000]])
+    assert {record["operation"] for record in records(checked)} == {"normalize", "scale"}
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         for suffix in (".h5ad", ".zarr"):
             exercise(Path(tmp), suffix)
+            check_transform_layers(Path(tmp), suffix)
             print(suffix, "ordered, intersected, union and positional joins passed")

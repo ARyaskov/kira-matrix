@@ -5,7 +5,7 @@
 
 mod write;
 
-pub use write::{H5adValue, copy_h5ad, write_sparse_copy};
+pub use write::{H5adValue, copy_h5ad, write_sparse_copy, write_sparse_copy_with_edit};
 
 use std::{fmt, io, num::NonZeroUsize, ops::Range, path::Path};
 

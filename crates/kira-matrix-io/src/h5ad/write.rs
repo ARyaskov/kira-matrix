@@ -5,7 +5,7 @@ use hdf5_metno::{
     types::{TypeDescriptor, VarLenAscii, VarLenUnicode},
 };
 
-use crate::{Error, Index, Layout, SparseView, Value, capacity};
+use crate::{Error, Index, Layout, SparseEdit, SparseView, Value, capacity};
 
 use super::{H5adError, H5adLimits, MatrixSlot, sparse_group, string_attribute};
 
@@ -28,6 +28,29 @@ pub fn write_sparse_copy<T: H5adValue, I: Index, P: Index>(
     matrix: SparseView<'_, T, I, P>,
     limits: H5adLimits,
 ) -> Result<(), H5adError> {
+    write_sparse_copy_with_edit(
+        source,
+        destination,
+        matrix,
+        limits,
+        SparseEdit {
+            source: source_slot,
+            target: target_slot,
+            overwrite: true,
+            transform: None,
+        },
+    )
+}
+
+/// Sparse copy with explicit overwrite policy and provenance.
+pub fn write_sparse_copy_with_edit<T: H5adValue, I: Index, P: Index>(
+    source: &Path,
+    destination: &Path,
+    matrix: SparseView<'_, T, I, P>,
+    limits: H5adLimits,
+    edit: SparseEdit<'_>,
+) -> Result<(), H5adError> {
+    let (source_slot, target_slot) = (edit.source, edit.target);
     if source_slot != target_slot
         && (!matches!(target_slot, MatrixSlot::Layer(_)) || matches!(source_slot, MatrixSlot::RawX))
     {
@@ -60,7 +83,13 @@ pub fn write_sparse_copy<T: H5adValue, I: Index, P: Index>(
             Some((parent, name)) => (local_group(&file, parent)?, name),
             None => (file.group("/")?, path.as_str()),
         };
-        let group = if parent.link_exists(name) {
+        let replaced = parent.link_exists(name);
+        if replaced && !edit.overwrite {
+            return Err(H5adError::Unsupported(
+                "output slot already exists; choose another layer or use --overwrite-slot",
+            ));
+        }
+        let group = if replaced {
             let group = local_group(&parent, name)?;
             let stored = sparse_group(group.clone(), limits)?;
             if stored.info.shape != expected {
@@ -119,12 +148,59 @@ pub fn write_sparse_copy<T: H5adValue, I: Index, P: Index>(
             .create("data")?;
         write_indexes(&group, "indices", matrix.indices())?;
         write_indexes(&group, "indptr", matrix.indptr())?;
+        if let Some(record) = crate::anndata::encode_layer_history(edit, replaced)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?
+        {
+            write_layer_history(&file, &record)?;
+        }
         file.flush()?;
         drop(group);
         drop(parent);
         file.close()?;
         Ok(())
     })
+}
+
+fn write_layer_history(file: &File, record: &[u8]) -> Result<(), H5adError> {
+    fn dict(parent: &Group, name: &str) -> Result<Group, H5adError> {
+        if parent.link_exists(name) {
+            let group = local_group(parent, name)?;
+            if string_attribute(&group, "encoding-type")? != "dict" {
+                return Err(H5adError::Unsupported(
+                    "layer history requires an AnnData dict",
+                ));
+            }
+            return Ok(group);
+        }
+        let group = parent.create_group(name)?;
+        add_string(&group, "encoding-type", "dict")?;
+        add_string(&group, "encoding-version", "0.1.0")?;
+        Ok(group)
+    }
+    let uns = dict(&file.group("/")?, "uns")?;
+    let history = dict(&uns, "kira_layer_history")?;
+    let mut index = history.member_names()?.len();
+    let name = loop {
+        let candidate = format!("record_{index}");
+        if !history.link_exists(&candidate) {
+            break candidate;
+        }
+        index = index
+            .checked_add(1)
+            .ok_or(Error::Overflow("layer history index"))?;
+    };
+    let dataset = history
+        .new_dataset_builder()
+        .with_data(record)
+        .create(name.as_str())?;
+    for (key, value) in [("encoding-type", "array"), ("encoding-version", "0.2.0")] {
+        dataset
+            .new_attr::<VarLenUnicode>()
+            .shape(())
+            .create(key)?
+            .write_scalar(&unicode(value)?)?;
+    }
+    Ok(())
 }
 
 fn publish_copy(

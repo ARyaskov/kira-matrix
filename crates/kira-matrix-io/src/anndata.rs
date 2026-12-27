@@ -19,6 +19,26 @@ mod zarr;
 pub use joined::write_concatenated;
 pub use select::{AxisSelection, SelectionLimits};
 
+/// A compact interoperable payload using UTF-8 JSON encoded in a uint8 array.
+pub(crate) fn encode_layer_history(
+    edit: crate::SparseEdit<'_>,
+    replaced: bool,
+) -> Result<Option<Vec<u8>>, serde_json::Error> {
+    edit.transform
+        .map(|transform| {
+            serde_json::to_vec(&serde_json::json!({
+                "schema": "kira.layer-transform/1",
+                "operation": transform.operation,
+                "parameters": transform.parameters,
+                "source_slot": edit.source.hdf5_lookup_path(),
+                "target_slot": edit.target.hdf5_lookup_path(),
+                "replaced_existing_slot": replaced,
+                "dependent_results_may_be_stale": replaced,
+            }))
+        })
+        .transpose()
+}
+
 pub type TransferError = Box<dyn std::error::Error + Send + Sync>;
 
 type Attrs = serde_json::Map<String, Json>;

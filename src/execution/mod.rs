@@ -251,6 +251,9 @@ pub(super) fn run(cli: &Cli, stdout: &mut impl Write) -> CliResult {
                 "--anndata-compatible requires convert, slice or select with H5AD output".into(),
             );
         }
+        if !h5ad && !zarr && output.overwrite_slot {
+            return Err("--overwrite-slot requires AnnData H5AD or Zarr output".into());
+        }
         if !h5ad && !zarr && output.output_layer.is_some() {
             return Err("--output-layer requires AnnData H5AD or Zarr output".into());
         }

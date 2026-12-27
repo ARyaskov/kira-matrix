@@ -296,6 +296,7 @@ pub(super) fn transfer_anndata(
 
     if input.layer.is_some()
         || output.output_layer.is_some()
+        || output.overwrite_slot
         || output.storage.is_some()
         || output.reject_duplicates
     {
@@ -412,8 +413,8 @@ fn concatenate_backed(
 ) -> CliResult {
     use kira_matrix::anndata::{self, AnnDataFormat, WriteOptions};
     let output = &binary.output;
-    if output.output_layer.is_some() {
-        return Err("concatenation writes the joined matrix to X".into());
+    if output.output_layer.is_some() || output.overwrite_slot {
+        return Err("concatenation writes the joined matrix to X in a standalone dataset".into());
     }
     let extension = output.output.extension().and_then(|ext| ext.to_str());
     let source_format = match backend {

@@ -37,3 +37,18 @@ impl<'a> MatrixSlot<'a> {
         Ok(self.hdf5_lookup_path())
     }
 }
+
+/// Operation and arguments recorded in an AnnData copy containing derived data.
+#[derive(Clone, Copy)]
+pub struct LayerTransform<'a> {
+    pub operation: &'a str,
+    pub parameters: &'a str,
+}
+/// A sparse replacement policy for an axis-preserving AnnData copy.
+#[derive(Clone, Copy)]
+pub struct SparseEdit<'a> {
+    pub source: MatrixSlot<'a>,
+    pub target: MatrixSlot<'a>,
+    pub overwrite: bool,
+    pub transform: Option<LayerTransform<'a>>,
+}

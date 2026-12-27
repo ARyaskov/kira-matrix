@@ -4,10 +4,23 @@ Build with `--features hdf5` to read modern canonical sparse CSR and CSC encodin
 
 ## H5AD output
 
-`convert --input source.h5ad --output copy.h5ad` copies a standalone AnnData file byte for byte. An explicit `--storage csr|csc` rewrites the sparse slot in the copy. Axis-preserving transforms support H5AD output directly. `--output-layer NAME` writes a new layer or replaces an existing layer on the primary axes. Without this flag the operation updates the selected slot. Transforming `raw/X` retains the independent raw variable axis.
+`convert --input source.h5ad --output copy.h5ad` copies a standalone AnnData file byte for byte. An explicit `--storage csr|csc` rewrites the sparse slot in the copy. Axis-preserving transforms support H5AD output directly. A value-changing
+operation writes a new layer by default, such as `kira_normalized` or
+`kira_log1p`. Use `--output-layer NAME` to choose a new name. An existing
+destination slot requires `--overwrite-slot`. With that flag and no named
+destination, the operation replaces the selected slot in the output copy.
+Since `raw/X` can have independent variables, transform it with explicit
+overwrite or export a separate numerical matrix.
+
+Value-changing writes append a versioned record to
+`uns/kira_layer_history`. Records are UTF-8 JSON stored as standard AnnData
+`uint8` arrays and can be decoded with `json.loads(record.tobytes())`.
+Explicit replacements flag that copied dependent analyses may be stale.
+Recompute dependent embeddings, graphs or statistics from the new values.
+Other annotations remain available in the resulting object.
 
 ```sh
-kira-matrix normalize --input source.h5ad --layer counts --target-sum 10000 \
+kira-matrix normalize --input source.h5ad --layer counts --input-state counts --target-sum 10000 \
   --output normalized.h5ad --output-layer normalized
 ```
 

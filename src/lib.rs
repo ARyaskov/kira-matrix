@@ -45,7 +45,7 @@ pub use kira_matrix_io::{
     Alignment, BackedError, BackedSums, ComputeLimits, ConcatenateOptions, ConcatenationAxes,
     FillPolicy, Join, JoinKeys, MarketExport, SelectionOptions, SliceOptions, anndata,
 };
-pub use kira_matrix_io::{MatrixSlot, SparseLimits, market};
+pub use kira_matrix_io::{LayerTransform, MatrixSlot, SparseEdit, SparseLimits, market};
 
 pub use algebra::{
     Arithmetic, Elementwise, ProductLimits, elementwise, elementwise_limited, matvec, spgemm,
