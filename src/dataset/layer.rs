@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use super::{
-    LayerOperation, LayerProvenance, LayerSource, MaskedMatrixView, MatrixState, MeasurementUnit,
-    ScaleEvidence,
+    CoveragePolicy, LayerOperation, LayerProvenance, LayerSource, MaskedMatrixView, MatrixState,
+    MeasurementCoverage, MeasurementUnit, ScaleEvidence,
 };
 use crate::{Error, ExactCast, Index, Numeric, SparseMatrix, Value};
 
@@ -12,6 +12,7 @@ pub struct MatrixLayer<T, I = u64, P = u64> {
     state: MatrixState,
     provenance: Option<LayerProvenance>,
     missing: Option<Arc<SparseMatrix<bool, I, P>>>,
+    coverage: Option<Arc<MeasurementCoverage>>,
 }
 
 impl<T, I, P> MatrixLayer<T, I, P> {
@@ -20,7 +21,7 @@ impl<T, I, P> MatrixLayer<T, I, P> {
         &self.matrix
     }
 
-    /// Extracts the numerical storage, discarding the missing-value mask.
+    /// Extracts numerical storage, discarding the missing-value mask and coverage.
     pub fn into_matrix(self) -> SparseMatrix<T, I, P> {
         self.matrix
     }
@@ -29,8 +30,15 @@ impl<T, I, P> MatrixLayer<T, I, P> {
         self.state
     }
 
+    /// Coordinate mask for wholly unmeasured features, excluding empty groups.
+    /// Use `masked()` or `coverage()` to identify empty groups.
     pub fn missing(&self) -> Option<&SparseMatrix<bool, I, P>> {
         self.missing.as_deref()
+    }
+
+    /// Exact coverage for a grouped layer, unless explicitly dropped.
+    pub fn coverage(&self) -> Option<&MeasurementCoverage> {
+        self.coverage.as_deref()
     }
 
     pub fn provenance(&self) -> Option<&LayerProvenance> {
@@ -41,19 +49,31 @@ impl<T, I, P> MatrixLayer<T, I, P> {
 impl<T: Value, I: Index, P: Index> MatrixLayer<T, I, P> {
     /// Attaches a mask owned by this layer. A true value means unmeasured.
     pub fn with_missing(mut self, mask: SparseMatrix<bool, I, P>) -> Result<Self, Error> {
+        if self.coverage.is_some() {
+            return Err(Error::InvalidStructure(
+                "cannot replace a grouped layer's measurement coverage with a mask",
+            ));
+        }
         MaskedMatrixView::new(self.matrix.view(), Some(mask.view()))?;
         self.missing = Some(Arc::new(mask));
         Ok(self)
     }
 
     pub fn masked(&self) -> Result<MaskedMatrixView<'_, T, I, P>, Error> {
-        MaskedMatrixView::new(self.matrix.view(), self.missing().map(SparseMatrix::view))
+        Ok(
+            MaskedMatrixView::new(self.matrix.view(), self.missing().map(SparseMatrix::view))?
+                .with_coverage(self.coverage()),
+        )
     }
 
     /// Borrows the raw values after verifying that all positions are measured.
     /// Resolve missing values before passing this view to PCA, SVD or TF-IDF.
     pub fn complete_view(&self) -> Result<crate::SparseView<'_, T, I, P>, Error> {
-        if self.masked()?.has_missing() {
+        if self.masked()?.has_missing()
+            || self
+                .coverage()
+                .is_some_and(MeasurementCoverage::has_incomplete)
+        {
             return Err(Error::InvalidValue(
                 "operation requires complete measurements",
             ));
@@ -69,6 +89,15 @@ impl<T: Value, I: Index, P: Index> MatrixLayer<T, I, P> {
     ) -> Result<MatrixLayer<T>, Error> {
         let matrix = self.matrix.view().select(obs, var, max_entries)?;
         let remaining = max_entries - matrix.view().nnz();
+        let missing = self
+            .missing()
+            .map(|mask| mask.view().select(obs, var, remaining).map(Arc::new))
+            .transpose()?;
+        let remaining = remaining - missing.as_ref().map_or(0, |mask| mask.view().nnz());
+        let coverage = self
+            .coverage()
+            .map(|coverage| coverage.select(obs, var, remaining).map(Arc::new))
+            .transpose()?;
         let mut provenance = match &self.provenance {
             Some(p) => p.clone(),
             None if self.state == MatrixState::General => {
@@ -89,11 +118,17 @@ impl<T: Value, I: Index, P: Index> MatrixLayer<T, I, P> {
             matrix,
             state: self.state,
             provenance: Some(provenance),
-            missing: self
-                .missing()
-                .map(|mask| mask.view().select(obs, var, remaining).map(Arc::new))
-                .transpose()?,
+            missing,
+            coverage,
         })
+    }
+
+    pub(super) fn stored_entries(&self) -> usize {
+        self.matrix.view().nnz()
+            + self.missing().map_or(0, |mask| mask.view().nnz())
+            + self
+                .coverage()
+                .map_or(0, |coverage| coverage.missing_counts().view().nnz())
     }
 
     /// Records presence using the mathematical nonzero test.
@@ -135,6 +170,7 @@ impl<T: Value, I: Index, P: Index> MatrixLayer<T, I, P> {
             state: provenance.current_state(),
             provenance: Some(provenance),
             missing,
+            coverage: self.coverage.clone(),
         })
     }
 
@@ -187,6 +223,7 @@ impl<T: ExactCast, I: Index, P: Index> MatrixLayer<T, I, P> {
             state,
             provenance,
             missing: None,
+            coverage: None,
         })
     }
 
@@ -205,31 +242,28 @@ impl<T: ExactCast, I: Index, P: Index> MatrixLayer<T, I, P> {
         groups: &[u64],
         group_count: u64,
     ) -> Result<MatrixLayer<u64>, Error> {
+        self.aggregate_counts_rows_with_policy(groups, group_count, CoveragePolicy::KeepPartial)
+    }
+
+    pub fn aggregate_counts_rows_with_policy(
+        &self,
+        groups: &[u64],
+        group_count: u64,
+        policy: CoveragePolicy,
+    ) -> Result<MatrixLayer<u64>, Error> {
         if self.state != MatrixState::Counts {
             return Err(Error::InvalidValue(
                 "operation requires declared integer counts",
             ));
         }
-        let masked = self.masked()?;
-        let convert = |value: T| u64::from_numeric(value.numeric());
-        let (matrix, missing) = if masked.has_missing() {
-            masked
-                .group_rows_map(groups, group_count, convert)?
-                .into_masked_matrix()?
-        } else {
-            (
-                self.matrix
-                    .view()
-                    .group_rows_map(groups, group_count, None, convert)?,
-                None,
-            )
-        };
-        self.aggregate_result(matrix, missing, groups, group_count)
+        self.aggregate_rows_map(groups, group_count, policy, |value| {
+            u64::from_numeric(value.numeric())
+        })
     }
 
-    /// Sums observations in supplied group order for count layers. Integer
-    /// counts are added exactly and the result must fit the widened output
-    /// type. Use `aggregate_counts_rows` to receive u64 directly.
+    /// Sums observations in group order, retaining exact measurement coverage.
+    /// Integer sums must fit the widened output type. Use
+    /// `aggregate_counts_rows` to return u64 directly.
     pub fn aggregate_rows(
         &self,
         groups: &[u64],
@@ -238,44 +272,56 @@ impl<T: ExactCast, I: Index, P: Index> MatrixLayer<T, I, P> {
     where
         T::Sum: ExactCast,
     {
+        self.aggregate_rows_with_policy(groups, group_count, CoveragePolicy::KeepPartial)
+    }
+
+    pub fn aggregate_rows_with_policy(
+        &self,
+        groups: &[u64],
+        group_count: u64,
+        policy: CoveragePolicy,
+    ) -> Result<MatrixLayer<T::Sum>, Error>
+    where
+        T::Sum: ExactCast,
+    {
         self.require_count_state()?;
         if self.state == MatrixState::Counts && T::Sum::DTYPE != crate::DType::U64 {
-            let exact = self.aggregate_counts_rows(groups, group_count)?;
+            let exact = self.aggregate_counts_rows_with_policy(groups, group_count, policy)?;
             return Ok(MatrixLayer {
                 matrix: exact.matrix.view().cast::<T::Sum>()?,
                 state: exact.state,
                 provenance: exact.provenance,
                 missing: exact.missing,
+                coverage: exact.coverage,
             });
         }
-        let masked = self.masked()?;
-        let (matrix, missing) = if masked.has_missing() {
-            masked
-                .group_rows(groups, group_count)?
-                .into_masked_matrix()?
-        } else {
-            (self.matrix.view().group_rows(groups, group_count)?, None)
-        };
-        self.aggregate_result(matrix, missing, groups, group_count)
+        self.aggregate_rows_map(groups, group_count, policy, |value| Ok(value.widen()))
     }
 
-    fn aggregate_result<U>(
+    fn aggregate_rows_map<U: Value>(
         &self,
-        matrix: SparseMatrix<U, u64>,
-        missing: Option<SparseMatrix<bool, u64>>,
         groups: &[u64],
         group_count: u64,
+        policy: CoveragePolicy,
+        convert: impl FnMut(T) -> Result<U, Error>,
     ) -> Result<MatrixLayer<U>, Error> {
+        let (matrix, missing, coverage) = self
+            .masked()?
+            .group_rows_map(groups, group_count, convert)?
+            .into_layer_storage(policy)?;
         let mut group_ids = crate::capacity(groups.len())?;
         group_ids.extend_from_slice(groups);
-        self.transformed(
+        let mut layer = self.transformed(
             matrix,
             LayerOperation::AggregateRows {
                 groups: group_ids,
                 group_count,
+                coverage_policy: policy,
             },
             missing.map(Arc::new),
-        )
+        )?;
+        layer.coverage = coverage.map(Arc::new);
+        Ok(layer)
     }
 
     /// Normalizes each observation to the target sum for count layers.

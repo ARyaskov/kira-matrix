@@ -1,4 +1,4 @@
-use super::{LayerProvenance, MatrixLayer, MatrixState};
+use super::{LayerProvenance, MatrixLayer, MatrixState, MeasurementCoverage};
 use crate::{DType, Error, Index, Shape, SparseMatrix};
 
 macro_rules! typed_layers {
@@ -18,7 +18,7 @@ macro_rules! typed_layers {
 
         impl<I: Index, P: Index> TypedMatrixLayer<I, P> {
             pub fn stored_entries(&self)->usize{
-                match self {$(Self::$kind(layer)=> layer.matrix().view().nnz()+layer.missing().map_or(0,|mask|mask.view().nnz())),+}
+                match self {$(Self::$kind(layer)=> layer.stored_entries()),+}
             }
             pub fn dtype(&self) -> DType {
                 match self {
@@ -29,6 +29,12 @@ macro_rules! typed_layers {
             pub fn shape(&self) -> Shape {
                 match self {
                     $(Self::$kind(layer) => layer.matrix().view().shape()),+
+                }
+            }
+
+            pub fn coverage(&self) -> Option<&MeasurementCoverage> {
+                match self {
+                    $(Self::$kind(layer) => layer.coverage()),+
                 }
             }
 

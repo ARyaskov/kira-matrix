@@ -265,3 +265,150 @@ fn compressed_grouping_merges_masks_across_layouts() {
         }
     }
 }
+
+#[test]
+fn layer_coverage_survives_regroup_selection_and_transforms() {
+    let shape = Shape::new(3, 3);
+    let layer = MatrixLayer::new(
+        matrix(
+            shape,
+            Layout::Csc,
+            vec![(0, 0, 9_u64), (1, 0, 7), (2, 1, 5)],
+        ),
+        MatrixState::Counts,
+        None,
+    )
+    .unwrap()
+    .with_missing(matrix(
+        shape,
+        Layout::Csr,
+        vec![(0, 0, true), (0, 2, true), (1, 2, true), (2, 2, true)],
+    ))
+    .unwrap();
+    let annotations = |names: &[&str]| {
+        AxisMetadata::new(
+            names.iter().map(|name| (*name).to_owned()).collect(),
+            Default::default(),
+        )
+        .unwrap()
+    };
+    let data = AnnotatedMatrix::new(
+        layer,
+        annotations(&["cell-a", "cell-b", "cell-c"]),
+        annotations(&["gene-a", "gene-b", "gene-c"]),
+        None,
+    )
+    .unwrap();
+    let grouped = data
+        .aggregate_primary_counts_rows(&[1, 1, 0], annotations(&["control", "case", "empty"]))
+        .unwrap();
+    let coverage = grouped.primary().coverage().unwrap();
+    assert_eq!(coverage.group_sizes(), [1, 2, 0]);
+    assert_eq!(coverage.observed_count(1, 0).unwrap(), 1);
+    assert_eq!(coverage.observed_count(1, 1).unwrap(), 2);
+    assert_eq!(coverage.observed_count(1, 2).unwrap(), 0);
+    assert_eq!(coverage.observed_count(2, 0).unwrap(), 0);
+    assert_eq!(coverage.missing_counts().view().nnz(), 3);
+    assert_eq!(
+        grouped.masked_primary().unwrap().get(1, 0).unwrap(),
+        Some(7)
+    );
+    assert_eq!(grouped.masked_primary().unwrap().get(2, 2).unwrap(), None);
+    assert_eq!(
+        grouped
+            .masked_primary()
+            .unwrap()
+            .sums(Axis::Columns)
+            .unwrap(),
+        [Some(7), Some(5), None],
+    );
+
+    let regrouped = grouped
+        .aggregate_primary_counts_rows(&[0, 0, 0], annotations(&["all"]))
+        .unwrap();
+    let coverage = regrouped.primary().coverage().unwrap();
+    assert_eq!(coverage.group_sizes(), [3]);
+    assert_eq!(coverage.observed_count(0, 0).unwrap(), 2);
+    assert_eq!(coverage.observed_count(0, 2).unwrap(), 0);
+
+    assert!(grouped.select(&[1, 2], &[0, 1], 1).is_err());
+    let selected = grouped.select(&[2, 1], &[1, 0], 2).unwrap();
+    assert!(selected.primary().complete_view().is_err());
+    let normalized = selected.normalize_rows(14.0).unwrap();
+    assert_eq!(
+        normalized.masked_primary().unwrap().get(0, 1).unwrap(),
+        None
+    );
+    assert_eq!(
+        normalized.masked_primary().unwrap().get(1, 1).unwrap(),
+        Some(14.0)
+    );
+    let logged = normalized.log1p().unwrap();
+    let binary = logged.primary().binarize_nonzero().unwrap();
+    assert_eq!(binary.coverage().unwrap().group_sizes(), [0, 2]);
+    assert_eq!(binary.coverage().unwrap().observed_count(1, 0).unwrap(), 2);
+    assert_eq!(binary.coverage().unwrap().observed_count(1, 1).unwrap(), 1);
+}
+
+#[test]
+fn group_coverage_policies_apply_to_empty_and_partial_groups() {
+    use kira_matrix::dataset::CoveragePolicy;
+    let shape = Shape::new(2, 1);
+    let raw = || {
+        MatrixLayer::new(
+            matrix(shape, Layout::Csr, vec![(0, 0, 100_u64), (1, 0, 3)]),
+            MatrixState::Counts,
+            None,
+        )
+        .unwrap()
+    };
+    let layer = raw()
+        .with_missing(matrix(shape, Layout::Csc, vec![(0, 0, true)]))
+        .unwrap();
+    let partial = layer.aggregate_counts_rows(&[0, 0], 1).unwrap();
+    assert!(!partial.masked().unwrap().has_missing());
+    assert!(partial.complete_view().is_err());
+    assert!(
+        layer
+            .aggregate_counts_rows_with_policy(&[0, 0], 1, CoveragePolicy::RequireComplete)
+            .is_err()
+    );
+
+    let minimum = |min_observed_fraction| CoveragePolicy::RequireMinimum {
+        min_observed_count: 1,
+        min_observed_fraction,
+    };
+    assert!(
+        layer
+            .aggregate_counts_rows_with_policy(&[0, 0], 1, minimum(0.5))
+            .is_ok()
+    );
+    for fraction in [0.51, f64::NAN, -0.25, 1.1] {
+        assert!(
+            layer
+                .aggregate_counts_rows_with_policy(&[0, 0], 1, minimum(fraction))
+                .is_err()
+        );
+    }
+    assert!(
+        raw()
+            .aggregate_counts_rows_with_policy(&[0, 0], 2, minimum(0.0))
+            .is_err()
+    );
+
+    let empty = raw().aggregate_counts_rows(&[0, 0], 2).unwrap();
+    assert!(empty.masked().unwrap().has_missing());
+    assert_eq!(empty.masked().unwrap().get(1, 0).unwrap(), None);
+    assert!(
+        raw()
+            .aggregate_counts_rows_with_policy(&[0, 0], 2, CoveragePolicy::RequireComplete)
+            .is_err()
+    );
+    let dropped = layer
+        .aggregate_counts_rows_with_policy(&[0, 0], 2, CoveragePolicy::DropCoverage)
+        .unwrap();
+    assert!(dropped.coverage().is_none());
+    assert!(dropped.complete_view().is_ok());
+    assert_eq!(dropped.masked().unwrap().get(0, 0).unwrap(), Some(3));
+    assert_eq!(dropped.masked().unwrap().get(1, 0).unwrap(), Some(0));
+}

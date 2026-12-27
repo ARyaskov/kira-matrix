@@ -13,18 +13,141 @@ use crate::{
 pub struct MaskedMatrixView<'a, T, I = u64, P = u64> {
     matrix: SparseView<'a, T, I, P>,
     missing: Option<SparseView<'a, bool, I, P>>,
+    coverage: Option<&'a MeasurementCoverage>,
 }
 
-pub(super) type MaskedStorage<T> = (SparseMatrix<T, u64>, Option<SparseMatrix<bool, u64>>);
+/// Policy for partial measurement coverage in a grouped layer.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum CoveragePolicy {
+    /// Retain exact observed counts and expose sums over observed inputs.
+    #[default]
+    KeepPartial,
+    /// Require every coordinate to have full coverage across a nonempty group.
+    RequireComplete,
+    /// Require each coordinate to meet both thresholds, including empty groups.
+    RequireMinimum {
+        min_observed_count: u64,
+        min_observed_fraction: f64,
+    },
+    /// Retain the sums and explicitly treat wholly unmeasured coordinates as zero.
+    DropCoverage,
+}
 
-/// Exact grouped sums and sparse per-coordinate missing counts.
+/// Exact grouped coverage stored as group sizes and sparse missing counts.
 ///
-/// Individual group sizes and missing counts recover observed counts without
-/// storing a dense group-by-feature table.
-pub struct GroupedMeasurementSums<T> {
-    values: SparseMatrix<T, u64>,
+/// An absent missing count means zero missing observations. A group with size
+/// zero has no measured coordinates regardless of its missing counts.
+pub struct MeasurementCoverage {
     missing: SparseMatrix<u64, u64>,
     group_sizes: Vec<u64>,
+}
+
+impl MeasurementCoverage {
+    pub fn group_sizes(&self) -> &[u64] {
+        &self.group_sizes
+    }
+
+    pub fn missing_counts(&self) -> &SparseMatrix<u64, u64> {
+        &self.missing
+    }
+
+    pub fn observed_count(&self, group: u64, feature: u64) -> Result<u64, Error> {
+        let missing = self.missing.view().get(group, feature)?;
+        Ok(self.group_sizes[group as usize] - missing)
+    }
+
+    pub fn has_incomplete(&self) -> bool {
+        self.missing.view().shape().cols != 0
+            && (self.missing.view().nnz() > 0 || self.group_sizes.contains(&0))
+    }
+
+    pub(super) fn select(
+        &self,
+        obs: &[u64],
+        var: &[u64],
+        max_entries: usize,
+    ) -> Result<Self, Error> {
+        let missing = self.missing.view().select(obs, var, max_entries)?;
+        let mut group_sizes = crate::capacity(obs.len())?;
+        group_sizes.extend(obs.iter().map(|row| self.group_sizes[*row as usize]));
+        Ok(Self {
+            missing,
+            group_sizes,
+        })
+    }
+
+    fn check_policy(&self, policy: CoveragePolicy) -> Result<(), Error> {
+        let CoveragePolicy::RequireMinimum {
+            min_observed_count,
+            min_observed_fraction,
+        } = policy
+        else {
+            if policy == CoveragePolicy::RequireComplete && self.has_incomplete() {
+                return Err(Error::InvalidValue(
+                    "grouped layer requires complete measurement coverage",
+                ));
+            }
+            return Ok(());
+        };
+        if !(0.0..=1.0).contains(&min_observed_fraction) {
+            return Err(Error::InvalidValue(
+                "minimum observed fraction must be between zero and one",
+            ));
+        }
+        if self.missing.view().shape().cols == 0 {
+            return Ok(());
+        }
+        let meets = |size: u64, observed: u64| {
+            let fraction = if size == 0 {
+                0.0
+            } else {
+                observed as f64 / size as f64
+            };
+            observed >= min_observed_count && fraction >= min_observed_fraction
+        };
+        if self.group_sizes.iter().any(|&size| !meets(size, size))
+            || self.missing.view().entries().any(|(group, _, count)| {
+                let size = self.group_sizes[group as usize];
+                !meets(size, size - count)
+            })
+        {
+            return Err(Error::InvalidValue(
+                "grouped layer is below minimum measurement coverage",
+            ));
+        }
+        Ok(())
+    }
+
+    fn wholly_missing_mask(&self) -> Result<Option<SparseMatrix<bool, u64>>, Error> {
+        let mut entries = Vec::new();
+        for (group, feature, count) in self.missing.view().entries() {
+            if count == self.group_sizes[group as usize] {
+                entries.try_reserve(1).map_err(|_| Error::Allocation)?;
+                entries.push((group, feature, true));
+            }
+        }
+        if entries.is_empty() {
+            return Ok(None);
+        }
+        let mask = CooMatrix::new(self.missing.view().shape(), entries)?.compress(
+            Layout::Csr,
+            DuplicatePolicy::Reject,
+            ZeroPolicy::Drop,
+        )?;
+        Ok(Some(mask))
+    }
+}
+
+pub(super) type GroupedStorage<T> = (
+    SparseMatrix<T, u64>,
+    Option<SparseMatrix<bool, u64>>,
+    Option<MeasurementCoverage>,
+);
+
+/// Exact grouped sums and sparse per-coordinate measurement coverage.
+pub struct GroupedMeasurementSums<T> {
+    values: SparseMatrix<T, u64>,
+    coverage: MeasurementCoverage,
 }
 
 impl<T: Value> GroupedMeasurementSums<T> {
@@ -32,36 +155,24 @@ impl<T: Value> GroupedMeasurementSums<T> {
         self.values.view().shape()
     }
 
-    pub(super) fn into_masked_matrix(self) -> Result<MaskedStorage<T>, Error> {
-        // A group without any original observations lacks every measurement.
-        // Its coverage is representable by GroupedMeasurementSums without a
-        // dense mask. Materializing a layer would expand it to a whole row.
-        if self.group_sizes.contains(&0) {
-            return Err(Error::InvalidStructure(
-                "masked layer aggregation requires nonempty groups; use masked group sums for empty groups",
-            ));
+    pub fn coverage(&self) -> &MeasurementCoverage {
+        &self.coverage
+    }
+
+    pub(super) fn into_layer_storage(
+        self,
+        policy: CoveragePolicy,
+    ) -> Result<GroupedStorage<T>, Error> {
+        self.coverage.check_policy(policy)?;
+        if policy == CoveragePolicy::DropCoverage {
+            return Ok((self.values, None, None));
         }
-        let mut entries = crate::capacity(self.missing.view().nnz())?;
-        for (group, feature, count) in self.missing.view().entries() {
-            if count == self.group_sizes[group as usize] {
-                entries.push((group, feature, true));
-            }
-        }
-        let missing = if entries.is_empty() {
-            None
-        } else {
-            Some(CooMatrix::new(self.shape(), entries)?.compress(
-                Layout::Csr,
-                DuplicatePolicy::Reject,
-                ZeroPolicy::Drop,
-            )?)
-        };
-        Ok((self.values, missing))
+        let missing = self.coverage.wholly_missing_mask()?;
+        Ok((self.values, missing, Some(self.coverage)))
     }
 
     pub fn observed_count(&self, group: u64, feature: u64) -> Result<u64, Error> {
-        let missing = self.missing.view().get(group, feature)?;
-        Ok(self.group_sizes[group as usize] - missing)
+        self.coverage.observed_count(group, feature)
     }
 
     pub fn get(&self, group: u64, feature: u64) -> Result<Option<T>, Error> {
@@ -85,7 +196,20 @@ impl<'a, T: Value, I: Index, P: Index> MaskedMatrixView<'a, T, I, P> {
                 right: mask.shape(),
             });
         }
-        Ok(Self { matrix, missing })
+        Ok(Self {
+            matrix,
+            missing,
+            coverage: None,
+        })
+    }
+
+    pub(super) fn with_coverage(mut self, coverage: Option<&'a MeasurementCoverage>) -> Self {
+        self.coverage = coverage;
+        self
+    }
+
+    pub fn coverage(&self) -> Option<&'a MeasurementCoverage> {
+        self.coverage
     }
 
     pub fn shape(&self) -> Shape {
@@ -94,12 +218,16 @@ impl<'a, T: Value, I: Index, P: Index> MaskedMatrixView<'a, T, I, P> {
 
     pub fn has_missing(&self) -> bool {
         self.missing.is_some_and(|mask| mask.data().contains(&true))
+            || (self.shape().cols != 0
+                && self
+                    .coverage
+                    .is_some_and(|coverage| coverage.group_sizes.contains(&0)))
     }
 
     /// Materializes measured values only, reusing the original sparse layout.
     /// None means every coordinate is measured and the original view suffices.
     pub(super) fn measured_matrix(&self) -> Result<Option<SparseMatrix<T, I, P>>, Error> {
-        if !self.has_missing() {
+        if !self.missing.is_some_and(|mask| mask.data().contains(&true)) {
             return Ok(None);
         }
         let view = self.matrix;
@@ -130,10 +258,15 @@ impl<'a, T: Value, I: Index, P: Index> MaskedMatrixView<'a, T, I, P> {
     }
 
     pub fn get(&self, row: u64, col: u64) -> Result<Option<T>, Error> {
-        if self.is_missing(row, col)? {
+        let value = self.matrix.get(row, col)?;
+        if self
+            .coverage
+            .is_some_and(|coverage| coverage.group_sizes[row as usize] == 0)
+            || self.is_missing(row, col)?
+        {
             return Ok(None);
         }
-        Ok(Some(self.matrix.get(row, col)?))
+        Ok(Some(value))
     }
 
     /// Sums every axis segment. An entirely missing or empty segment has no sum.
@@ -192,15 +325,20 @@ impl<'a, T: Value, I: Index, P: Index> MaskedMatrixView<'a, T, I, P> {
         }
         let group_len = usize::try_from(group_count).map_err(|_| Error::Overflow("group count"))?;
         let mut group_sizes = crate::filled(group_len, 0_u64)?;
-        for &group in groups {
-            group_sizes[group as usize] += 1;
+        for (row, &group) in groups.iter().enumerate() {
+            let size = self
+                .coverage
+                .map_or(1, |coverage| coverage.group_sizes[row]);
+            group_sizes[group as usize] = group_sizes[group as usize].add(size)?;
         }
         let grouped_shape = Shape::new(group_count, source.cols);
         let mask = self.missing.filter(|mask| mask.data().contains(&true));
         let values = self
             .matrix
             .group_rows_map(groups, group_count, mask, convert)?;
-        let missing = if let Some(mask) = mask {
+        let missing = if let Some(coverage) = self.coverage {
+            coverage.missing.view().group_rows(groups, group_count)?
+        } else if let Some(mask) = mask {
             mask.group_rows(groups, group_count)?
         } else {
             let offsets = group_len
@@ -216,8 +354,10 @@ impl<'a, T: Value, I: Index, P: Index> MaskedMatrixView<'a, T, I, P> {
         };
         Ok(GroupedMeasurementSums {
             values,
-            missing,
-            group_sizes,
+            coverage: MeasurementCoverage {
+                missing,
+                group_sizes,
+            },
         })
     }
 
@@ -226,6 +366,25 @@ impl<'a, T: Value, I: Index, P: Index> MaskedMatrixView<'a, T, I, P> {
         let (length, count) = axis.order(shape.rows, shape.cols);
         let length = usize::try_from(length).map_err(|_| Error::Overflow("axis length"))?;
         let mut counts = crate::filled(length, count)?;
+        if let Some(coverage) = self.coverage {
+            match axis {
+                Axis::Rows => {
+                    for (count, size) in counts.iter_mut().zip(&coverage.group_sizes) {
+                        if *size == 0 {
+                            *count = 0;
+                        }
+                    }
+                }
+                Axis::Columns => {
+                    let empty = coverage
+                        .group_sizes
+                        .iter()
+                        .filter(|&&size| size == 0)
+                        .count();
+                    counts.fill(count - empty as u64);
+                }
+            }
+        }
         if let Some(mask) = self.missing {
             for (row, col, value) in mask.entries() {
                 if value {

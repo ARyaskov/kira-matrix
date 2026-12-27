@@ -7,7 +7,7 @@ mod masked;
 mod provenance;
 mod typed;
 pub use layer::MatrixLayer;
-pub use masked::{GroupedMeasurementSums, MaskedMatrixView};
+pub use masked::{CoveragePolicy, GroupedMeasurementSums, MaskedMatrixView, MeasurementCoverage};
 pub use provenance::{
     LayerOperation, LayerProvenance, LayerSource, MeasurementUnit, ScaleEvidence,
 };
@@ -224,9 +224,7 @@ impl<T: Value, I: Index, P: Index> AnnotatedMatrix<T, I, P> {
             var_metadata,
             None,
         )?;
-        let mut remaining = max_entries
-            - dataset.primary.matrix().view().nnz()
-            - dataset.missing().map_or(0, |mask| mask.view().nnz());
+        let mut remaining = max_entries - dataset.primary.stored_entries();
         for (name, layer) in &self.layers {
             let selected = layer.select(obs, var, remaining)?;
             remaining -= selected.stored_entries();
@@ -260,7 +258,7 @@ impl<T: ExactCast, I: Index, P: Index> AnnotatedMatrix<T, I, P> {
     }
     /// Aggregates the primary count layer with caller-provided group identities.
     /// Observation metadata and named layers have no group aggregation rule.
-    /// Use each layer's masked view directly to retain per-coordinate coverage.
+    /// Coverage for the primary layer is retained in the grouped result.
     pub fn aggregate_primary_rows(
         &self,
         groups: &[u64],
@@ -269,9 +267,23 @@ impl<T: ExactCast, I: Index, P: Index> AnnotatedMatrix<T, I, P> {
     where
         T::Sum: ExactCast,
     {
-        let primary = self
-            .primary
-            .aggregate_rows(groups, group_metadata.ids.len() as u64)?;
+        self.aggregate_primary_rows_with_policy(groups, group_metadata, CoveragePolicy::KeepPartial)
+    }
+
+    pub fn aggregate_primary_rows_with_policy(
+        &self,
+        groups: &[u64],
+        group_metadata: AxisMetadata,
+        policy: CoveragePolicy,
+    ) -> Result<AnnotatedMatrix<T::Sum>, Error>
+    where
+        T::Sum: ExactCast,
+    {
+        let primary = self.primary.aggregate_rows_with_policy(
+            groups,
+            group_metadata.ids.len() as u64,
+            policy,
+        )?;
         AnnotatedMatrix::new(primary, group_metadata, self.var.clone(), None)
     }
 
@@ -281,9 +293,24 @@ impl<T: ExactCast, I: Index, P: Index> AnnotatedMatrix<T, I, P> {
         groups: &[u64],
         group_metadata: AxisMetadata,
     ) -> Result<AnnotatedMatrix<u64>, Error> {
-        let primary = self
-            .primary
-            .aggregate_counts_rows(groups, group_metadata.ids.len() as u64)?;
+        self.aggregate_primary_counts_rows_with_policy(
+            groups,
+            group_metadata,
+            CoveragePolicy::KeepPartial,
+        )
+    }
+
+    pub fn aggregate_primary_counts_rows_with_policy(
+        &self,
+        groups: &[u64],
+        group_metadata: AxisMetadata,
+        policy: CoveragePolicy,
+    ) -> Result<AnnotatedMatrix<u64>, Error> {
+        let primary = self.primary.aggregate_counts_rows_with_policy(
+            groups,
+            group_metadata.ids.len() as u64,
+            policy,
+        )?;
         AnnotatedMatrix::new(primary, group_metadata, self.var.clone(), None)
     }
 }

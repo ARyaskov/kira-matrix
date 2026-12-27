@@ -105,7 +105,8 @@ fn state_transitions_record_source_and_parameters_and_reject_reapplication() {
         grouped.provenance().unwrap().history(),
         [LayerOperation::AggregateRows {
             groups: vec![0, 0],
-            group_count: 1
+            group_count: 1,
+            coverage_policy: kira_matrix::dataset::CoveragePolicy::KeepPartial,
         },]
     );
 }

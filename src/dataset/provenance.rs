@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use super::MatrixState;
+use super::{CoveragePolicy, MatrixState};
 use crate::Error;
 
 /// Unit of the source measurements before any transformation.
@@ -49,6 +49,7 @@ pub enum LayerOperation {
     AggregateRows {
         groups: Vec<u64>,
         group_count: u64,
+        coverage_policy: CoveragePolicy,
     },
 }
 
