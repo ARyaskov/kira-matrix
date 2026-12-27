@@ -31,3 +31,43 @@ A separate one-sample comparison summed 1,000,000 values in a general, CSR-order
 | SciPy 1.18.1 eager sum | 0.18 | 85,680 |
 
 The streaming path used about 91% lower peak RSS than KIRA eager ingestion in this run. The three runs used ordinary host cache state. The competitor path includes Python startup and is an end-to-end process comparison. These observations do not establish performance on other formats or workloads. No run created temporary matrix data. The output was eight bytes including the newline. Reproduce with `python scripts/benchmark_matrix_market.py target/release/kira-matrix --scipy`.
+
+## Repeated Matrix Market workloads
+
+```sh
+python scripts/benchmark_workloads.py target/release/kira-matrix \
+  --synthetic uniform --synthetic zipf --synthetic long-segment --synthetic duplicates \
+  --repetitions 7 --warmups 2 --compare scipy --output benchmark-synthetic.json
+
+python scripts/benchmark_workloads.py target/release/kira-matrix \
+  --input /path/to/pbmc/matrix.mtx.gz --axis rows --threads 1 --threads 4 \
+  --compare scipy --compare r-matrix --output benchmark-pbmc.json
+
+python scripts/benchmark_workloads.py target/release/kira-matrix \
+  --input /path/to/matrix.mtx --axis spmm --right-columns 8 --compare bpcells
+```
+
+The runner accepts general coordinate Matrix Market with nonnegative integer
+counts. A real field is supported when every value is integral and the
+result stays within the exact integer range of binary64. Gzip inputs are
+expanded before timing and every implementation receives the same file.
+Supply a nonsquare biological matrix to exercise real sparsity patterns.
+Omit inputs and synthetic options to generate all four synthetic fixtures.
+
+Each warmup and sample runs in a fresh process and checks every reported
+value against an independent Python integer calculation. Each timed
+invocation includes runtime startup, matrix import, computation and output
+serialization. The report contains individual samples, median wall time,
+nearest-rank p95, peak resident memory in bytes and input entries processed
+per second. It identifies the binary by SHA-256 and records comparator
+versions, matrix extent, and thread settings. These runs use the ordinary OS
+file cache. They do not evict cached data. BPCells reports retained scratch
+file bytes after the import and reduction. Transient file peaks may be higher.
+
+The KIRA streaming total runs only when the input is strictly ordered and
+duplicate-free. KIRA parallel runs apply to row and column sums and SpMM.
+The same thread limits are exported to native numerical runtimes, and
+SciPy's Matrix Market reader receives the requested parallelism directly.
+R Matrix and BPCells may perform these operations serially. The selected
+optional comparator must be installed. Do not compare this end-to-end
+measurement with kernel-only timings above.
