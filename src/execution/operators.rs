@@ -335,11 +335,29 @@ where
                 &context,
                 project.max_score_values.min(cli.max_entries),
             )?;
-            for (row, values) in scores
-                .chunks_exact(model.singular_values().len())
-                .enumerate()
+            let observations = project.input.resolved_observations.get().ok_or(
+                "projection output requires embedded observation IDs or --observation-ids",
+            )?;
+            if observations.len() as u64 != matrix.shape().rows
+                || observations
+                    .iter()
+                    .any(|id| id.contains(['\t', '\n', '\r']))
             {
-                write!(stdout, "{row}")?;
+                return Err("invalid projection output observation labels".into());
+            }
+            let observations = kira_matrix::FeatureAxis::new(observations.clone())?;
+            let prefix = match model.preprocessing() {
+                kira_matrix::ProjectionPreprocessing::Pca(_) => "PC",
+                kira_matrix::ProjectionPreprocessing::Lsi(_) => "LSI",
+            };
+            let rank = model.singular_values().len();
+            write!(stdout, "observation_id")?;
+            for component in 1..=rank {
+                write!(stdout, "\t{prefix}{component}")?;
+            }
+            writeln!(stdout)?;
+            for (id, values) in observations.ids().iter().zip(scores.chunks_exact(rank)) {
+                write!(stdout, "{id}")?;
                 for value in values {
                     write!(stdout, "\t{value}")?;
                 }
@@ -535,7 +553,9 @@ fn projection_context(
     cli: &Cli,
     annotation: &ProjectionAnnotation,
 ) -> Result<kira_matrix::ProjectionContext, Box<dyn Error>> {
-    use kira_matrix::MatrixState;
+    use kira_matrix::{
+        MatrixState, ProjectionInputTransform as Transform, dataset::MeasurementUnit,
+    };
 
     if cli
         .command
@@ -554,11 +574,94 @@ fn projection_context(
         Scale::Standardized => MatrixState::Standardized,
         Scale::Binary => MatrixState::Binary,
     };
+    let declared = cli
+        .measurement_unit
+        .or(cli.command.input().source_unit.get().copied());
+    if declared
+        .zip(annotation.model_source_unit)
+        .is_some_and(|(declared, model)| declared != model)
+    {
+        return Err("projection source unit conflicts with --measurement-unit".into());
+    }
+    let source_unit = match annotation.model_source_unit.or(declared) {
+        None => MeasurementUnit::Unknown,
+        Some(Unit::Umi) => MeasurementUnit::Umi,
+        Some(Unit::Read) => MeasurementUnit::Read,
+        Some(Unit::Molecule) => MeasurementUnit::Molecule,
+        Some(Unit::WeightedCount) => MeasurementUnit::WeightedCount,
+        Some(Unit::Indicator) => MeasurementUnit::Indicator,
+    };
+    let upstream = annotation
+        .model_preprocessing
+        .iter()
+        .map(|step| {
+            let (kind, parameters) = step
+                .split_once(':')
+                .ok_or("expected a projection transform and parameters")?;
+            let transform = match kind {
+                "normalize-total" => Transform::NormalizeTotal {
+                    target_sum: parameters.parse()?,
+                },
+                "log" => {
+                    let (base, pseudocount) = parameters
+                        .split_once(':')
+                        .ok_or("expected log:BASE:PSEUDOCOUNT")?;
+                    Transform::Log {
+                        base: base.parse()?,
+                        pseudocount: pseudocount.parse()?,
+                    }
+                }
+                "standardize" => {
+                    let raw = parameters.as_bytes();
+                    let mut parameters_sha256 = [0u8; 32];
+                    if raw.len() != 64 {
+                        return Err("standardization parameters require a 64-digit SHA-256".into());
+                    }
+                    for (digits, byte) in raw.as_chunks::<2>().0.iter().zip(&mut parameters_sha256)
+                    {
+                        let digit = |n: u8| {
+                            char::from(n)
+                                .to_digit(16)
+                                .ok_or("invalid standardization SHA-256")
+                        };
+                        *byte = (digit(digits[0])? * 16 + digit(digits[1])?) as u8;
+                    }
+                    Transform::Standardize { parameters_sha256 }
+                }
+                _ => return Err("unsupported projection preprocessing step".into()),
+            };
+            Ok(transform)
+        })
+        .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
     Ok(kira_matrix::ProjectionContext {
         annotation_release: annotation.annotation_release.clone(),
+        reference_assembly: annotation.model_reference_assembly.clone(),
         feature_type: annotation.model_feature_type.clone(),
         input_state,
+        source_unit,
+        upstream,
     })
+}
+
+#[cfg(any(feature = "kira", feature = "zarr"))]
+pub(super) fn projection_annotation(cli: &Cli) -> Option<&ProjectionAnnotation> {
+    match &cli.command {
+        Command::FitPca { fit } | Command::FitLsi { fit, .. } => Some(&fit.annotation),
+        Command::Project(project) => Some(&project.annotation),
+        _ => None,
+    }
+}
+
+#[cfg(any(feature = "kira", feature = "zarr"))]
+pub(super) fn validate_projection_modalities(cli: &Cli, types: &[String]) -> CliResult {
+    if let Some(annotation) = projection_annotation(cli)
+        && types
+            .iter()
+            .any(|observed| observed != &annotation.model_feature_type)
+    {
+        return Err("model feature type differs from the matrix's stored feature types".into());
+    }
+    Ok(())
 }
 
 #[cfg(feature = "linalg")]

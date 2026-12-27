@@ -134,6 +134,7 @@ where
         return Err("missing or unmatched feature type".into());
     }
     if let Some(types) = types {
+        operators::validate_projection_modalities(cli, types)?;
         let unique = types.iter().collect::<std::collections::BTreeSet<_>>();
         if matches!(cli.command, Command::Inspect(_)) {
             for name in &unique {

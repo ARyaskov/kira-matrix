@@ -61,7 +61,8 @@ pub use decomposition::{PcaError, PcaResult, SvdOptions, TruncatedSvd, pca, trun
 pub use operator::{Centered, MatrixOperator, Scaled};
 #[cfg(feature = "linalg")]
 pub use projection::{
-    ProjectionContext, ProjectionModel, ProjectionPreprocessing, ProjectionTraining,
+    ProjectionContext, ProjectionInputTransform, ProjectionModel, ProjectionPreprocessing,
+    ProjectionTraining,
 };
 
 mod tfidf;

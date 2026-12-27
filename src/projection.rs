@@ -3,6 +3,8 @@ use std::{
     io::{self, Read, Write},
 };
 
+use crate::dataset::MeasurementUnit;
+
 use crate::{
     Error, ExactCast, FeatureCenter, Index, MatrixOperator, MatrixState, PcaError, SparseView,
     SvdOptions, TfidfModel, TfidfProfile, TruncatedSvd, centering::SparseCentered, filled, pca,
@@ -10,12 +12,32 @@ use crate::{
 
 mod encoding;
 
-/// Reference annotation and measurement scale expected by a projection.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// An upstream transform applied before fitting or projecting.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ProjectionInputTransform {
+    NormalizeTotal {
+        target_sum: f64,
+    },
+    /// Encodes log-base transformation of one plus the value divided by the pseudocount.
+    Log {
+        base: f64,
+        pseudocount: f64,
+    },
+    /// Digest of the reference location and scale parameters, in feature order.
+    Standardize {
+        parameters_sha256: [u8; 32],
+    },
+}
+
+/// Reference annotation and measurement contract expected by a projection.
+#[derive(Clone, Debug, PartialEq)]
 pub struct ProjectionContext {
     pub annotation_release: String,
+    pub reference_assembly: Option<String>,
     pub feature_type: String,
     pub input_state: MatrixState,
+    pub source_unit: MeasurementUnit,
+    pub upstream: Vec<ProjectionInputTransform>,
 }
 
 impl ProjectionContext {
@@ -26,6 +48,61 @@ impl ProjectionContext {
         {
             return Err(Error::InvalidValue(
                 "projection annotation release and feature type must be nonempty",
+            ));
+        }
+        if self
+            .reference_assembly
+            .as_ref()
+            .is_some_and(|name| name.trim().is_empty())
+        {
+            return Err(Error::InvalidValue(
+                "projection reference assembly must be nonempty",
+            ));
+        }
+        use MatrixState as State;
+        use MeasurementUnit as Unit;
+        use ProjectionInputTransform as Transform;
+
+        // With no unit declaration, direct inputs use the explicitly declared
+        // raw state. An upstream chain with unknown units starts with counts.
+        let mut state = match self.source_unit {
+            Unit::Unknown if self.upstream.is_empty() => match self.input_state {
+                State::Normalized | State::LogTransformed | State::Standardized => State::Counts,
+                state => state,
+            },
+            Unit::Unknown | Unit::Umi | Unit::Read | Unit::Molecule => State::Counts,
+            Unit::WeightedCount => State::FractionalCounts,
+            Unit::Indicator => State::Binary,
+        };
+        for transform in &self.upstream {
+            state = match (state, transform) {
+                (
+                    State::Counts | State::FractionalCounts,
+                    Transform::NormalizeTotal { target_sum },
+                ) if target_sum.is_finite() && *target_sum > 0.0 => State::Normalized,
+                (
+                    State::Counts | State::FractionalCounts | State::Normalized,
+                    Transform::Log { base, pseudocount },
+                ) if base.is_finite()
+                    && *base > 1.0
+                    && pseudocount.is_finite()
+                    && *pseudocount > 0.0 =>
+                {
+                    State::LogTransformed
+                }
+                (state, Transform::Standardize { .. }) if state != State::Standardized => {
+                    State::Standardized
+                }
+                _ => {
+                    return Err(Error::InvalidValue(
+                        "invalid projection preprocessing sequence or parameters",
+                    ));
+                }
+            };
+        }
+        if state != self.input_state {
+            return Err(Error::InvalidValue(
+                "projection preprocessing and source unit do not produce the input state",
             ));
         }
         Ok(())
@@ -168,6 +245,11 @@ impl ProjectionModel {
         &self.features
     }
 
+    /// SHA-256 of length-prefixed feature IDs in their matrix order.
+    pub fn feature_axis_sha256(&self) -> [u8; 32] {
+        encoding::feature_axis_sha256(&self.features)
+    }
+
     pub fn context(&self) -> &ProjectionContext {
         &self.context
     }
@@ -204,7 +286,7 @@ impl ProjectionModel {
         }
         if context != &self.context {
             return Err(Error::InvalidValue(
-                "query annotation release, feature type and input state must match the model",
+                "query annotation, measurement units and preprocessing must match the model",
             ));
         }
         context.validate_values(query.data())?;
@@ -236,7 +318,7 @@ impl ProjectionModel {
         Ok(scores)
     }
 
-    /// Writes the little-endian version 2 projection format with a SHA-256 checksum.
+    /// Writes the little-endian version 3 projection format with a SHA-256 checksum.
     pub fn write(&self, output: impl Write) -> io::Result<()> {
         encoding::write(self, output)
     }

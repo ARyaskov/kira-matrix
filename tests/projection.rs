@@ -1,15 +1,25 @@
 #![cfg(feature = "linalg")]
 
 use kira_matrix::{
-    Layout, MatrixState, ProjectionContext, ProjectionModel, ProjectionPreprocessing, Shape,
-    SparseMatrix, SvdOptions, TfidfProfile,
+    Layout, MatrixState, ProjectionContext, ProjectionInputTransform, ProjectionModel,
+    ProjectionPreprocessing, Shape, SparseMatrix, SvdOptions, TfidfProfile,
+    dataset::MeasurementUnit,
 };
 
 fn context(input_state: MatrixState) -> ProjectionContext {
     ProjectionContext {
         annotation_release: "GRCh38-GENCODE-49".into(),
+        reference_assembly: Some("GRCh38".into()),
         feature_type: "Gene Expression".into(),
         input_state,
+        source_unit: MeasurementUnit::Umi,
+        upstream: if input_state == MatrixState::Normalized {
+            vec![ProjectionInputTransform::NormalizeTotal {
+                target_sum: 10_000.0,
+            }]
+        } else {
+            Vec::new()
+        },
     }
 }
 
@@ -38,6 +48,7 @@ fn saved_pca_projects_query_using_reference_centers() {
     model.write(&mut saved).unwrap();
     let loaded = ProjectionModel::read(&saved[..], saved.len() as u64).unwrap();
     assert_eq!(model, loaded);
+    assert_eq!(model.feature_axis_sha256(), loaded.feature_axis_sha256());
     assert_eq!(loaded.training().options, options);
     assert!(loaded.training().power_iterations >= options.power_iterations);
     assert!(loaded.training().residual_norms[0] < 1e-12);
@@ -73,7 +84,28 @@ fn saved_pca_projects_query_using_reference_centers() {
             .transform(query.view(), loaded.features(), &foreign_context, 2)
             .is_err()
     );
-    saved[7] = b'1';
+    let mut mismatched = loaded.context().clone();
+    mismatched.upstream = vec![ProjectionInputTransform::NormalizeTotal {
+        target_sum: 1_000_000.0,
+    }];
+    assert!(
+        loaded
+            .transform(query.view(), loaded.features(), &mismatched, 2)
+            .is_err()
+    );
+    mismatched = loaded.context().clone();
+    mismatched.source_unit = MeasurementUnit::Read;
+    assert!(
+        loaded
+            .transform(query.view(), loaded.features(), &mismatched, 2)
+            .is_err()
+    );
+    mismatched = loaded.context().clone();
+    mismatched.upstream.clear();
+    assert!(
+        ProjectionModel::fit_pca(matrix.view(), vec!["TP53".into()], mismatched, options).is_err()
+    );
+    saved[7] = b'2';
     assert!(ProjectionModel::read(&saved[..], saved.len() as u64).is_err());
 }
 
@@ -221,6 +253,8 @@ fn projection_cli_persists_and_applies_pca_and_lsi_models() {
     let dir = tempfile::tempdir().unwrap();
     let training = dir.path().join("training.mtx");
     let query = dir.path().join("query.mtx");
+    let observations = dir.path().join("observation-ids.txt");
+    std::fs::write(&observations, "cell-B\n").unwrap();
     let features = dir.path().join("features.txt");
     let alternate_features = dir.path().join("alternate.txt");
     std::fs::write(&features, "one\ntwo\n").unwrap();
@@ -240,7 +274,7 @@ fn projection_cli_persists_and_applies_pca_and_lsi_models() {
         ("fit-lsi", "counts", vec!["--profile", "signac-4"], 1.5),
     ] {
         let model = dir.path().join(format!("{command}.kmp"));
-        let execute = |name, source, ids, input_state, annotation| {
+        let execute = |name, source, ids, input_state, annotation, target_sum: &str| {
             let mut cmd = Command::new(env!("CARGO_BIN_EXE_kira-matrix"));
             cmd.arg(name)
                 .arg("--input")
@@ -259,12 +293,18 @@ fn projection_cli_persists_and_applies_pca_and_lsi_models() {
                     "--input-state",
                     input_state,
                 ]);
-            if name != "project" {
+            if input_state == "normalized" {
+                cmd.arg("--model-preprocessing")
+                    .arg(format!("normalize-total:{target_sum}"));
+            }
+            if name == "project" {
+                cmd.arg("--observation-ids").arg(&observations);
+            } else {
                 cmd.args(["--rank", "1"]).args(&profile);
             }
             cmd.output().unwrap()
         };
-        let fitted = execute(command, &training, &features, state, "GRCh38");
+        let fitted = execute(command, &training, &features, state, "GRCh38", "10000");
         assert!(
             fitted.status.success(),
             "{}",
@@ -272,7 +312,7 @@ fn projection_cli_persists_and_applies_pca_and_lsi_models() {
         );
         let before = std::fs::read(&model).unwrap();
         assert!(
-            !execute(command, &training, &features, state, "GRCh38")
+            !execute(command, &training, &features, state, "GRCh38", "10000")
                 .status
                 .success()
         );
@@ -283,22 +323,99 @@ fn projection_cli_persists_and_applies_pca_and_lsi_models() {
             (&features, state, "GRCh37"),
             (&features, "fractional-counts", "GRCh38"),
         ] {
-            let bad = execute("project", &query, ids, query_state, annotation);
+            let bad = execute("project", &query, ids, query_state, annotation, "10000");
             assert!(!bad.status.success());
             assert!(bad.stdout.is_empty());
         }
-        let projected = execute("project", &query, &features, state, "GRCh38");
+        if state == "normalized" {
+            let incompatible = execute("project", &query, &features, state, "GRCh38", "1000000");
+            assert!(!incompatible.status.success());
+            assert!(incompatible.stdout.is_empty());
+        }
+        let projected = execute("project", &query, &features, state, "GRCh38", "10000");
         assert!(
             projected.status.success(),
             "{}",
             String::from_utf8_lossy(&projected.stderr)
         );
         let stdout = String::from_utf8(projected.stdout).unwrap();
-        let (identifier, score) = stdout.trim().split_once('\t').unwrap();
-        assert_eq!(identifier, "0");
+        let mut lines = stdout.lines();
+        let component = if command == "fit-pca" { "PC1" } else { "LSI1" };
+        assert_eq!(
+            lines.next().unwrap(),
+            format!("observation_id\t{component}")
+        );
+        let (identifier, score) = lines.next().unwrap().split_once('\t').unwrap();
+        assert_eq!(identifier, "cell-B");
+        assert!(lines.next().is_none());
         assert!(
             (score.parse::<f64>().unwrap() - expected).abs() < 1e-12,
             "{stdout}"
         );
     }
+}
+
+#[cfg(feature = "kira")]
+#[test]
+fn projection_cli_verifies_modality_and_preserves_mex_observation_order() {
+    use std::{fs, process::Command};
+    let dir = tempfile::tempdir().unwrap();
+    let mex = dir.path().join("mex");
+    fs::create_dir(&mex).unwrap();
+    fs::write(
+        mex.join("matrix.mtx"),
+        "%%MatrixMarket matrix coordinate integer general\n2 3 3\n1 1 20\n2 2 2\n2 3 2\n",
+    )
+    .unwrap();
+    fs::write(
+        mex.join("features.tsv"),
+        "feature-A\tA\tAntibody Capture\nfeature-B\tB\tAntibody Capture\n",
+    )
+    .unwrap();
+    fs::write(mex.join("barcodes.tsv"), "cell-Z\ncell-A\ncell-M\n").unwrap();
+    let model = dir.path().join("model.kmp");
+    let run = |command: &str, modality: &str| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_kira-matrix"));
+        cmd.arg(command)
+            .arg("--input")
+            .arg(&mex)
+            .arg("--model")
+            .arg(&model)
+            .args([
+                "--input-state",
+                "counts",
+                "--annotation-release",
+                "test-panel",
+                "--model-feature-type",
+                modality,
+            ]);
+        if command == "fit-pca" {
+            cmd.args(["--rank", "1"]);
+        }
+        cmd.output().unwrap()
+    };
+    let wrong = run("fit-pca", "Gene Expression");
+    assert!(!wrong.status.success());
+    assert!(String::from_utf8_lossy(&wrong.stderr).contains("stored feature types"));
+    assert!(!model.exists());
+    let fitted = run("fit-pca", "Antibody Capture");
+    assert!(
+        fitted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&fitted.stderr)
+    );
+    let projected = run("project", "Antibody Capture");
+    assert!(
+        projected.status.success(),
+        "{}",
+        String::from_utf8_lossy(&projected.stderr)
+    );
+    let result = String::from_utf8(projected.stdout).unwrap();
+    assert_eq!(
+        result
+            .lines()
+            .map(|line| line.split_once('\t').unwrap().0)
+            .collect::<Vec<_>>(),
+        ["observation_id", "cell-Z", "cell-A", "cell-M"]
+    );
 }

@@ -387,6 +387,15 @@ pub struct ProjectionAnnotation {
     /// Feature type of the model input, such as Gene Expression or Peaks.
     #[arg(long)]
     pub model_feature_type: String,
+    /// Reference assembly, required if the input declares one.
+    #[arg(long)]
+    pub model_reference_assembly: Option<String>,
+    /// Original unit before the model input's external preprocessing.
+    #[arg(long, value_enum)]
+    pub model_source_unit: Option<Unit>,
+    /// Ordered upstream transforms: normalize-total:TARGET,log:BASE:PSEUDOCOUNT,standardize:SHA256.
+    #[arg(long, value_delimiter = ',')]
+    pub model_preprocessing: Vec<String>,
 }
 
 #[derive(Args)]

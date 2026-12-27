@@ -3,7 +3,7 @@ use sha2::{Digest, Sha256};
 use super::*;
 use crate::capacity;
 
-const MAGIC: &[u8; 8] = b"KIRAPRJ2";
+const MAGIC: &[u8; 8] = b"KIRAPRJ3";
 const CHECKSUM_BYTES: u64 = 32;
 
 struct WithChecksum<T> {
@@ -57,6 +57,7 @@ pub(super) fn write(model: &ProjectionModel, output: impl Write) -> io::Result<(
     put_u64(&mut output, model.features.len() as u64)?;
     put_u64(&mut output, model.singular_values.len() as u64)?;
     put_context(&mut output, &model.context)?;
+    output.write_all(&model.feature_axis_sha256())?;
     let training = &model.training;
     let options = training.options;
     for number in [
@@ -132,6 +133,8 @@ pub(super) fn read(mut input: impl Read, max_bytes: u64) -> io::Result<Projectio
         return Err(invalid("projection rank must fit the feature count"));
     }
     let context = get_context(&mut bounded)?;
+    let mut axis_sha256 = [0; 32];
+    bounded.read_exact(&mut axis_sha256)?;
     if profile.is_some()
         && !matches!(
             context.input_state,
@@ -213,6 +216,9 @@ pub(super) fn read(mut input: impl Read, max_bytes: u64) -> io::Result<Projectio
         labels.push(get_text(&mut labels_reader)?);
     }
     validate_features(&labels, features).map_err(invalid)?;
+    if feature_axis_sha256(&labels) != axis_sha256 {
+        return Err(invalid("projection feature axis checksum mismatch"));
+    }
     let singular_values = get_values(&mut bounded, rank_usize)?;
     if singular_values.iter().any(|value| *value < 0.0)
         || singular_values.windows(2).any(|pair| pair[0] < pair[1])
@@ -291,13 +297,48 @@ fn put_context(output: &mut impl Write, context: &ProjectionContext) -> io::Resu
         MatrixState::Binary => 5,
         MatrixState::General => 6,
     };
-    output.write_all(&[state])?;
+    use MeasurementUnit as Unit;
+    use ProjectionInputTransform as Transform;
+    let unit = match context.source_unit {
+        Unit::Unknown => 0,
+        Unit::Umi => 1,
+        Unit::Read => 2,
+        Unit::Molecule => 3,
+        Unit::WeightedCount => 4,
+        Unit::Indicator => 5,
+    };
+    output.write_all(&[
+        state,
+        unit,
+        u8::from(context.reference_assembly.is_some()),
+        context.upstream.len() as u8,
+    ])?;
     put_text(output, &context.annotation_release)?;
-    put_text(output, &context.feature_type)
+    put_text(output, &context.feature_type)?;
+    if let Some(assembly) = &context.reference_assembly {
+        put_text(output, assembly)?;
+    }
+    for transform in &context.upstream {
+        match transform {
+            Transform::NormalizeTotal { target_sum } => {
+                output.write_all(&[0])?;
+                put_values(output, &[*target_sum])?;
+            }
+            Transform::Log { base, pseudocount } => {
+                output.write_all(&[1])?;
+                put_values(output, &[*base, *pseudocount])?;
+            }
+            Transform::Standardize { parameters_sha256 } => {
+                output.write_all(&[2])?;
+                output.write_all(parameters_sha256)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn get_context(input: &mut io::Take<impl Read>) -> io::Result<ProjectionContext> {
-    let mut state = [0];
+    let mut state = [0; 4];
     input.read_exact(&mut state)?;
     let input_state = match state[0] {
         0 => MatrixState::Counts,
@@ -309,13 +350,66 @@ fn get_context(input: &mut io::Take<impl Read>) -> io::Result<ProjectionContext>
         6 => MatrixState::General,
         _ => return Err(invalid("unknown projection input state")),
     };
+    use MeasurementUnit as Unit;
+    use ProjectionInputTransform as Transform;
+    let source_unit = match state[1] {
+        0 => Unit::Unknown,
+        1 => Unit::Umi,
+        2 => Unit::Read,
+        3 => Unit::Molecule,
+        4 => Unit::WeightedCount,
+        5 => Unit::Indicator,
+        _ => return Err(invalid("unknown projection source unit")),
+    };
+    let annotation_release = get_text(input)?;
+    let feature_type = get_text(input)?;
+    let reference_assembly = match state[2] {
+        0 => None,
+        1 => Some(get_text(input)?),
+        _ => return Err(invalid("invalid projection assembly encoding")),
+    };
+    if state[3] > 3 {
+        return Err(invalid("too many projection preprocessing steps"));
+    }
+    let mut upstream = capacity(usize::from(state[3])).map_err(invalid)?;
+    for _ in 0..state[3] {
+        let mut step = [0];
+        input.read_exact(&mut step)?;
+        upstream.push(match step[0] {
+            0 => Transform::NormalizeTotal {
+                target_sum: get_f64(input)?,
+            },
+            1 => Transform::Log {
+                base: get_f64(input)?,
+                pseudocount: get_f64(input)?,
+            },
+            2 => {
+                let mut parameters_sha256 = [0; 32];
+                input.read_exact(&mut parameters_sha256)?;
+                Transform::Standardize { parameters_sha256 }
+            }
+            _ => return Err(invalid("unknown projection preprocessing step")),
+        });
+    }
     let context = ProjectionContext {
-        annotation_release: get_text(input)?,
-        feature_type: get_text(input)?,
+        annotation_release,
+        reference_assembly,
+        feature_type,
         input_state,
+        source_unit,
+        upstream,
     };
     context.validate().map_err(invalid)?;
     Ok(context)
+}
+
+pub(super) fn feature_axis_sha256(features: &[String]) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    for feature in features {
+        hash.update((feature.len() as u64).to_le_bytes());
+        hash.update(feature.as_bytes());
+    }
+    hash.finalize().into()
 }
 
 fn put_text(output: &mut impl Write, text: &str) -> io::Result<()> {

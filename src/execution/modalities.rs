@@ -25,7 +25,33 @@ pub(super) fn validate(cli: &Cli, format: InputFormat) -> CliResult {
     };
     macro_rules! read_types {
         ($backend:ident, $map:path) => {{
-            use kira_matrix::$backend::{feature_types, sparse_shape};
+            use kira_matrix::$backend::{feature_types, sparse_shape, variable_field};
+            if let Some(annotation) = operators::projection_annotation(cli) {
+                for (columns, expected) in [
+                    (
+                        &["genome", "reference", "reference_assembly"][..],
+                        annotation.model_reference_assembly.as_deref(),
+                    ),
+                    (
+                        &["annotation_release"][..],
+                        Some(annotation.annotation_release.as_str()),
+                    ),
+                ] {
+                    if let Some(values) =
+                        variable_field(&input.input, slot, limits.max_segments, columns)
+                            .map_err($map)?
+                        && values
+                            .iter()
+                            .any(|actual| Some(actual.as_str()) != expected)
+                    {
+                        return Err(format!(
+                            "projection input conflicts with stored {}",
+                            columns[0]
+                        )
+                        .into());
+                    }
+                }
+            }
             let Some(types) =
                 feature_types(&input.input, slot, limits.max_segments).map_err($map)?
             else {
@@ -47,6 +73,7 @@ pub(super) fn validate(cli: &Cli, format: InputFormat) -> CliResult {
             "AnnData feature types must be nonempty and match the selected variable axis".into(),
         );
     }
+    operators::validate_projection_modalities(cli, &types)?;
     if input.feature_type.is_none()
         && types
             .first()

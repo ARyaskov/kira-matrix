@@ -110,29 +110,41 @@ retains its fitted IDF, profile and scale. Neither method applies other
 preprocessing steps to the query. Apply the same upstream transformations
 used on the reference and pass identical feature IDs in identical order.
 
-Use `ProjectionModel::write` and the byte-bounded `ProjectionModel::read` to
-persist a model and reload it independently. The version 2 format starts
-with `KIRAPRJ2` and ends with a SHA-256 checksum of the preceding bytes.
-Loading checks the checksum, the dimensions and the orthonormality of the
-feature loadings. Models include the training options, observed iteration
-count and diagnostics. `transform` returns row-major component scores and
-accepts a limit on the number of returned values. It requires a matching
-annotation release, feature type and input state.
+Use `ProjectionModel::write` and the byte-bounded `ProjectionModel::read`
+to reload a persisted model. The version 3 format starts with `KIRAPRJ3`
+and ends with a SHA-256 checksum of the preceding bytes. It also stores a
+digest of the ordered feature IDs. Loading checks both digests, dimensions
+and orthonormality. Models include training options and diagnostics.
 
-The CLI commands `fit-pca` and `fit-lsi` create a model at `--model PATH`.
-Provide `--annotation-release`, `--model-feature-type` and `--input-state`
-for both fitting and projection. For a matrix without embedded labels,
-supply `--feature-ids` with one feature ID per line in matrix order.
-The projection command emits one TSV record per observation, with its
-zero-based position followed by all component scores.
+Both fitting and projection require the input state, annotation release
+and feature type. Known stored feature types must all match the model
+modality. Set `--model-reference-assembly` for inputs with reference
+assembly metadata. A transformed input must describe its ordered upstream
+operations with `--model-preprocessing`. Supported steps are
+`normalize-total:TARGET`, `log:BASE:PSEUDOCOUNT` and
+`standardize:PARAMETERS_SHA256`. The log step represents the logarithm
+of one plus the value divided by the pseudocount. The standardization
+digest identifies the reference parameters in feature order. Use
+`--model-source-unit` to declare the original unit before preprocessing.
+These declarations must agree for training and query. They describe
+steps already performed by the producer or caller.
+
+For a matrix without embedded labels, supply `--feature-ids` in matrix
+order. Projection also requires ordered `--observation-ids` if the input
+has no embedded observation IDs. The TSV output begins with a header.
+Each following row contains an observation ID and its PC or LSI scores.
 
 ```sh
 kira-matrix fit-pca --input reference.mtx --observations rows --feature-ids features.txt \
   --input-state log-transformed --annotation-release GRCh38-GENCODE-49 \
-  --model-feature-type "Gene Expression" --model reference.kmp
+  --model-reference-assembly GRCh38 --model-feature-type "Gene Expression" \
+  --model-source-unit umi --model-preprocessing normalize-total:10000,log:2:1 \
+  --model reference.kmp
 kira-matrix project --input query.mtx --observations rows --feature-ids features.txt \
-  --input-state log-transformed --annotation-release GRCh38-GENCODE-49 \
-  --model-feature-type "Gene Expression" --model reference.kmp > scores.tsv
+  --observation-ids cells.txt --input-state log-transformed \
+  --annotation-release GRCh38-GENCODE-49 --model-reference-assembly GRCh38 \
+  --model-feature-type "Gene Expression" --model-source-unit umi \
+  --model-preprocessing normalize-total:10000,log:2:1 --model reference.kmp > scores.tsv
 ```
 
 Fitting a model requires a decomposition that satisfies the configured

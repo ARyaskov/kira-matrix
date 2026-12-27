@@ -236,22 +236,28 @@ def compare_projection_batches(binary, directory):
     mmwrite(reference_path, sparse.csr_matrix(reference), field="integer")
 
     def args(state, path, orientation, model):
+        preprocessing = ["--model-preprocessing", "normalize-total:10000"] if state == "normalized" else []
         return [
             "--input", path, "--observations", orientation, "--input-state", state,
             "--feature-ids", features, "--model", model, "--annotation-release", "test-reference",
-            "--model-feature-type", "test-feature",
+            "--model-feature-type", "test-feature", *preprocessing,
         ]
 
     def project(state, values, orientation, model):
         stored = values if orientation == "rows" else values.T
         mmwrite(query_path, sparse.csr_matrix(stored), field="integer")
+        observation_ids = [f"cell-{index}" for index in range(len(values))]
+        observation_file = directory / "observation-ids.txt"
+        observation_file.write_text("\n".join(observation_ids) + "\n", encoding="utf-8")
         result = subprocess.run(
-            [binary, "project", *args(state, query_path, orientation, model)],
+            [binary, "project", *args(state, query_path, orientation, model), "--observation-ids", observation_file],
             check=True, capture_output=True, text=True,
         )
-        records = np.loadtxt(result.stdout.splitlines(), delimiter="\t", ndmin=2)
-        np.testing.assert_array_equal(records[:, 0], np.arange(len(values)))
-        return records[:, 1:]
+        header, *records = [line.split("\t") for line in result.stdout.splitlines()]
+        prefix = "PC" if state == "normalized" else "LSI"
+        assert header == ["observation_id", prefix + "1", prefix + "2"]
+        assert [record[0] for record in records] == observation_ids
+        return np.array([record[1:] for record in records], dtype=np.float64)
 
     for command, state in [("pca", "normalized"), ("lsi", "counts")]:
         model = directory / f"{command}.kmp"
