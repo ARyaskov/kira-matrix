@@ -325,6 +325,32 @@ def check_joined_metadata(directory, suffix):
     run("--metadata-merge", "require-equal", output=directory / ("metadata-equal" + suffix))
 
 
+def check_streamed_join(directory, suffix):
+    left, right, out = (directory / (name + suffix) for name in ("stream-left", "stream-right", "stream-out"))
+    large = 2**53
+    lhs = ad.AnnData(sparse.csr_matrix(
+        (np.array([large, 0, 13, 17], dtype=np.uint64), [0, 2, 1, 2], [0, 2, 4]),
+        shape=(2, 3)))
+    lhs.var_names = ["b", "a", "c"]
+    rhs = ad.AnnData(sparse.csc_matrix(np.array([[23, large + 1, 29]], dtype=np.uint64)))
+    rhs.var_names = ["c", "x", "b"]
+    for path, data in ((left, lhs), (right, rhs)):
+        (data.write_h5ad if suffix == ".h5ad" else data.write_zarr)(path)
+    cmd = [sys.argv[1], "vstack", "--input", left, "--right", right, "--output", out,
+           "--join", "outer", "--fill-policy", "zero", "--storage", "csc", "--block-entries", "1"]
+    limited = subprocess.run([*cmd, "--max-entries", "6"], capture_output=True)
+    assert limited.returncode != 0 and not out.exists(), limited.stderr
+    subprocess.run([*cmd, "--max-entries", "7"], check=True)
+    read = ad.read_h5ad if suffix == ".h5ad" else ad.read_zarr
+    checked = read(out)
+    assert list(checked.var_names) == ["b", "a", "c", "x"]
+    assert checked.X.format == "csc" and checked.X.has_canonical_format and checked.X.nnz == 7
+    assert checked.X.dtype == np.uint64
+    np.testing.assert_array_equal(checked.X.toarray(),
+                                  np.array([[large, 0, 0, 0], [0, 13, 17, 0],
+                                            [29, 0, 23, large + 1]], dtype=np.uint64))
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         for suffix in (".h5ad", ".zarr"):
@@ -332,4 +358,5 @@ if __name__ == "__main__":
             check_transform_layers(Path(tmp), suffix)
             check_native_modalities(Path(tmp), suffix)
             check_joined_metadata(Path(tmp), suffix)
+            check_streamed_join(Path(tmp), suffix)
             print(suffix, "ordered, intersected, union and positional joins passed")

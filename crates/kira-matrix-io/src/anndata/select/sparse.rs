@@ -1,12 +1,9 @@
 //! Disk-spooled sparse selection with bounded reads and sorted output segments.
 
 use std::{
-    cmp::Reverse,
-    collections::{BTreeMap, BinaryHeap},
-    fs::File,
-    io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
+    collections::BTreeMap,
+    io::{BufWriter, Write},
     ops::Range,
-    path::Path,
     rc::Rc,
 };
 
@@ -20,6 +17,7 @@ use crate::{
     Error,
     anndata::{
         ArrayData, TransferError,
+        spool::{SortedRecords, read_word, seek_reader},
         stream::{Dtype, InputArray, InputKind, InputNode},
     },
     capacity,
@@ -120,7 +118,7 @@ fn spool(
                 "sparse offsets are not monotone and in bounds",
             ));
         }
-        let mut sorted = SortedSegment::new(context.block, context.scratch);
+        let mut sorted = SortedRecords::<2>::new(context.block, context.scratch);
         for position in start..end {
             let key = keys_reader.get(position as usize)?;
             if key >= minor.source as u64 {
@@ -146,7 +144,7 @@ fn spool(
                 .ok_or_else(|| invalid(path, "selected sparse entries exceed the entry limit"))?;
             for &target in targets {
                 max_key = max_key.max(target);
-                sorted.push((target, position))?;
+                sorted.push([target, position])?;
             }
         }
         sorted.finish(&mut entries)?;
@@ -322,127 +320,4 @@ fn indexes(dtype: &Dtype, values: Vec<u64>) -> Result<ArrayData, TransferError> 
         Dtype::U64 => ArrayData::U64(values),
         _ => return Err("unsupported projected sparse index dtype".into()),
     })
-}
-
-fn seek_reader(path: &Path, start: usize, stride: u64) -> Result<BufReader<File>, TransferError> {
-    let mut file = File::open(path)?;
-    let offset = (start as u64)
-        .checked_mul(stride)
-        .ok_or(Error::Overflow("sparse spool offset"))?;
-    file.seek(SeekFrom::Start(offset))?;
-    Ok(BufReader::new(file))
-}
-
-type Entry = (u64, u64);
-
-fn read_word(input: &mut impl Read) -> io::Result<u64> {
-    let mut bytes = [0; 8];
-    input.read_exact(&mut bytes)?;
-    Ok(u64::from_le_bytes(bytes))
-}
-
-fn write_entry(output: &mut impl Write, (key, source): Entry) -> io::Result<()> {
-    output.write_all(&key.to_le_bytes())?;
-    output.write_all(&source.to_le_bytes())
-}
-
-fn read_entry(input: &mut impl std::io::BufRead) -> io::Result<Option<Entry>> {
-    if input.fill_buf()?.is_empty() {
-        return Ok(None);
-    }
-    Ok(Some((read_word(input)?, read_word(input)?)))
-}
-
-struct SortedSegment<'a> {
-    limit: usize,
-    scratch: &'a Path,
-    rows: Vec<Entry>,
-    runs: Vec<Option<TempPath>>,
-}
-
-impl<'a> SortedSegment<'a> {
-    fn new(limit: usize, scratch: &'a Path) -> Self {
-        Self {
-            limit,
-            scratch,
-            rows: Vec::new(),
-            runs: Vec::new(),
-        }
-    }
-
-    fn push(&mut self, entry: Entry) -> Result<(), TransferError> {
-        if self.rows.len() == self.limit {
-            self.spill()?;
-        }
-        self.rows.try_reserve(1).map_err(|_| Error::Allocation)?;
-        self.rows.push(entry);
-        Ok(())
-    }
-
-    fn spill(&mut self) -> Result<(), TransferError> {
-        self.rows.sort_unstable();
-        let mut file = BufWriter::new(NamedTempFile::new_in(self.scratch)?);
-        for entry in self.rows.drain(..) {
-            write_entry(&mut file, entry)?;
-        }
-        let mut run = file
-            .into_inner()
-            .map_err(|error| error.into_error())?
-            .into_temp_path();
-        for level in &mut self.runs {
-            if let Some(previous) = level.take() {
-                let mut merged = BufWriter::new(NamedTempFile::new_in(self.scratch)?);
-                merge([previous, run], &mut merged)?;
-                run = merged
-                    .into_inner()
-                    .map_err(|error| error.into_error())?
-                    .into_temp_path();
-            } else {
-                *level = Some(run);
-                return Ok(());
-            }
-        }
-        self.runs.push(Some(run));
-        Ok(())
-    }
-
-    fn finish(mut self, output: &mut impl Write) -> Result<(), TransferError> {
-        if self.runs.is_empty() {
-            self.rows.sort_unstable();
-            for entry in self.rows {
-                write_entry(output, entry)?;
-            }
-            return Ok(());
-        }
-        if !self.rows.is_empty() {
-            self.spill()?;
-        }
-        merge(self.runs.into_iter().flatten(), output)
-    }
-}
-
-fn merge(
-    runs: impl IntoIterator<Item = TempPath>,
-    out: &mut impl Write,
-) -> Result<(), TransferError> {
-    let mut readers = runs
-        .into_iter()
-        .map(|path| {
-            let file = File::open(&path)?;
-            Ok((BufReader::new(file), path))
-        })
-        .collect::<io::Result<Vec<_>>>()?;
-    let mut heads = BinaryHeap::new();
-    for (index, (reader, _)) in readers.iter_mut().enumerate() {
-        if let Some(entry) = read_entry(reader)? {
-            heads.push(Reverse((entry, index)));
-        }
-    }
-    while let Some(Reverse((entry, index))) = heads.pop() {
-        write_entry(out, entry)?;
-        if let Some(entry) = read_entry(&mut readers[index].0)? {
-            heads.push(Reverse((entry, index)));
-        }
-    }
-    Ok(())
 }

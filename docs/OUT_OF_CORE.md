@@ -31,7 +31,7 @@ kira-matrix transpose --input experiment.zarr --block-entries 65536 --output tra
 
 The entry window controls application-level range reads. Codec chunks and backend caches have their own working memory. Axis outputs and dense vectors consume memory proportional to the requested axes. Raise `--max-entries` and `--max-segments` to admit larger declared inputs where appropriate. Synthetic tests cover a single segment split across multiple reads and exact output when malformed data arrives late.
 
-Whole-dataset AnnData `convert`, `slice` and `select` use rectangular blocks. Annotated sparse selection writes coordinate maps and merge runs to temporary files next to the result. The memory budget for payload reads is independent of matrix extent, subject to metadata, selection vectors, variable-length element sizes and native codec working sets. Spillable annotated concatenation and reindexing, spilling large group accumulators, custom sparse compression, prefetching and out-of-core decompositions remain open.
+Whole-dataset AnnData `convert`, `slice` and `select` use rectangular blocks. Annotated sparse selection writes coordinate maps and merge runs to temporary files next to the result. The memory budget for payload reads is independent of matrix extent, subject to metadata, selection vectors, variable-length element sizes and native codec working sets. Spilling large group accumulators, custom sparse compression, prefetching and out-of-core decompositions remain open.
 
 ### Annotated concatenation
 
@@ -47,7 +47,12 @@ either policy, so missing fill requires a result that also carries coverage.
 Plain `.mtx` writes the numerical matrix only. A `.mtxbundle` output
 directory is published with `matrix.mtx`, `obs.tsv`, `var.tsv`,
 `coverage.tsv`, and `join.tsv`. Select `.h5ad` or `.zarr` to write a
-standalone AnnData object with the joined matrix in `X`. The stacked axis
+standalone AnnData object with the joined matrix in `X`. The matrix payload
+is spooled in bounded blocks to files beside the staging destination. Aligned
+ordered inputs use a single pass through the source records. Layout changes
+and reordered keys use external sort runs. Allow temporary disk space
+proportional to the stored coordinates. Axis labels and metadata still
+consume memory separately. The stacked axis
 gets `left:` and `right:` identifier prefixes and columns with the original
 identifiers and their input membership. Observation and variable metadata
 are merged using the same axis alignment as the matrix. The default

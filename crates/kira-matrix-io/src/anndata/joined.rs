@@ -5,7 +5,10 @@ use std::{collections::BTreeMap, path::Path};
 use kira_matrix_core::{Axis, Layout, TypedSparseMatrix};
 use serde_json::json;
 
-use crate::{ConcatenationAxes, FillPolicy, MatrixSlot};
+use crate::{
+    ConcatenateOptions, ConcatenationAxes, FillPolicy, MatrixSlot, SparseLimits,
+    backed::PreparedConcatenation,
+};
 
 use super::{
     AnnDataFormat, ArrayData, Attrs, TransferError, WriteOptions, check_write_options,
@@ -16,6 +19,7 @@ use super::{
 };
 
 mod metadata;
+mod sparse;
 
 pub use metadata::MetadataMergePolicy;
 
@@ -62,6 +66,11 @@ pub fn write_concatenated(
             &axes,
             options.block_entries.get(),
         )?;
+        let shape = [
+            axes.labels(Axis::Rows).len() as u64,
+            axes.labels(Axis::Columns).len() as u64,
+        ];
+        let matrix = in_memory_node(matrix, shape)?;
         let root = joined_tree(matrix, axes, fields, missing_export)?;
         publish_staged(
             source_path,
@@ -73,8 +82,158 @@ pub fn write_concatenated(
     })
 }
 
-fn joined_tree(
+fn in_memory_node(
     matrix: TypedSparseMatrix,
+    shape_out: [u64; 2],
+) -> Result<InputNode, TransferError> {
+    macro_rules! slots {
+        ($($variant:ident),+) => {{
+            match matrix {
+                $(TypedSparseMatrix::$variant(matrix) => {
+                    let view = matrix.view();
+                    let shape = view.shape();
+                    if [shape.rows, shape.cols] != shape_out {
+                        return Err("joined labels do not match sparse result".into());
+                    }
+                    let encoding_name = match view.layout() {
+                        Layout::Csr => "csr_matrix",
+                        Layout::Csc => "csc_matrix",
+                    };
+                    let (offsets, indices, values) = matrix.into_parts();
+                    // SciPy's compressed constructors expect signed indexes.
+                    let signed = |values: Vec<u64>| -> Result<Vec<i64>, TransferError> {
+                        Ok(values.into_iter().map(i64::try_from).collect::<Result<_, _>>()?)
+                    };
+                    let mut attrs = encoding(encoding_name, "0.1.0");
+                    attrs.insert("shape".into(), json!(shape_out));
+                    group(attrs, [
+                        ("indptr", array(ArrayData::I64(signed(offsets)?))),
+                        ("indices", array(ArrayData::I64(signed(indices)?))),
+                        ("data", array(ArrayData::$variant(values))),
+                    ])
+                }),+
+            }
+        }};
+    }
+    Ok(slots!(Bool, U8, U16, U32, U64, I32, I64, F32, F64))
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct JoinedWriteOptions {
+    pub writer: WriteOptions,
+    pub metadata_merge: MetadataMergePolicy,
+    pub missing_export: MissingExport,
+}
+
+/// Stream the aligned sparse payload from two backed AnnData input slots.
+/// Coordinate reordering and compression use bounded sort runs on disk.
+pub fn write_backed_join(
+    source_format: AnnDataFormat,
+    [left_input, right_input]: [(&Path, MatrixSlot<'_>); 2],
+    (destination, destination_format): (&Path, AnnDataFormat),
+    source_limits: SparseLimits,
+    join: ConcatenateOptions<'_>,
+    max_output_entries: usize,
+    options: JoinedWriteOptions,
+) -> Result<(), TransferError> {
+    check_write_options(destination_format, options.writer)?;
+    if join.fill == FillPolicy::Missing && matches!(options.missing_export, MissingExport::Reject) {
+        return Err("missing-fill AnnData output requires an explicit missing export mode".into());
+    }
+    // Check both sources even when the library is called outside the CLI.
+    for (path, slot) in [left_input, right_input] {
+        slot.path()?;
+        let input = path.canonicalize()?;
+        if destination
+            .canonicalize()
+            .is_ok_and(|output| output == input)
+        {
+            return Err("joined output must be outside the input datasets".into());
+        }
+        if source_format == AnnDataFormat::Zarr {
+            let parent = destination
+                .parent()
+                .filter(|path| !path.as_os_str().is_empty())
+                .unwrap_or(Path::new("."))
+                .canonicalize()?;
+            if parent.starts_with(&input) {
+                return Err("joined output must be outside the input datasets".into());
+            }
+        }
+    }
+    let metadata = JoinedMetadata {
+        slots: [left_input.1, right_input.1],
+        right_path: right_input.0,
+        policy: options.metadata_merge,
+    };
+    with_codec_pool([source_format, destination_format], || {
+        publish_staged(
+            left_input.0,
+            source_format,
+            destination,
+            destination_format,
+            |path| {
+                let scratch = path
+                    .parent()
+                    .ok_or("staged dataset has no parent directory")?;
+                macro_rules! read {
+                    ($backend:ident) => {{
+                        let PreparedConcatenation {
+                            left,
+                            right,
+                            kind,
+                            axes,
+                            alignment,
+                        } = crate::$backend::prepare_concatenation(
+                            left_input,
+                            right_input,
+                            source_limits,
+                            join,
+                        )?;
+                        macro_rules! write {
+                            ($ty:ty, $kind:ident) => {
+                                sparse::spool_join(
+                                    [&left.backing::<$ty>(), &right.backing::<$ty>()],
+                                    &axes,
+                                    alignment.as_ref(),
+                                    join,
+                                    max_output_entries,
+                                    scratch,
+                                )?
+                            };
+                        }
+                        let matrix = crate::backed::dispatch_dtype!(kind, write);
+                        (matrix, axes)
+                    }};
+                }
+                let (matrix, axes) = match source_format {
+                    #[cfg(feature = "hdf5")]
+                    AnnDataFormat::H5ad => read!(h5ad),
+                    #[cfg(feature = "zarr")]
+                    AnnDataFormat::Zarr => read!(zarr),
+                    #[allow(unreachable_patterns)]
+                    _ => {
+                        return Err(
+                            "AnnData source requires its corresponding build feature".into()
+                        );
+                    }
+                };
+                let fields = metadata::read_joined(
+                    left_input.0,
+                    source_format,
+                    metadata,
+                    &axes,
+                    options.writer.block_entries.get(),
+                )?;
+                let root = joined_tree(matrix, axes, fields, options.missing_export)?;
+                transfer(root, path, destination_format, options.writer)
+            },
+        )
+    })
+}
+
+fn joined_tree(
+    matrix: InputNode,
     axes: ConcatenationAxes,
     fields: [BTreeMap<String, InputNode>; 2],
     missing_export: MissingExport,
@@ -171,42 +330,12 @@ fn joined_tree(
     );
     let stacked = dataframe(stacked, std::mem::take(stacked_fields));
     let shared = dataframe(shared, std::mem::take(shared_fields));
-    let (obs, var, rows, cols) = if axis == Axis::Rows {
-        (stacked, shared, stacked_len, coverage_len)
+    let (obs, var) = if axis == Axis::Rows {
+        (stacked, shared)
     } else {
-        (shared, stacked, coverage_len, stacked_len)
+        (shared, stacked)
     };
 
-    macro_rules! slots {
-        ($($variant:ident),+) => {{
-            match matrix {
-                $(TypedSparseMatrix::$variant(matrix) => {
-                    let view = matrix.view();
-                    let shape = view.shape();
-                    if shape.rows != rows as u64 || shape.cols != cols as u64 {
-                        return Err("joined labels do not match sparse result".into());
-                    }
-                    let encoding_name = match view.layout() {
-                        Layout::Csr => "csr_matrix",
-                        Layout::Csc => "csc_matrix",
-                    };
-                    let (offsets, indices, values) = matrix.into_parts();
-                    // SciPy's compressed constructors expect signed indexes.
-                    let signed = |values: Vec<u64>| -> Result<Vec<i64>, TransferError> {
-                        Ok(values.into_iter().map(i64::try_from).collect::<Result<_, _>>()?)
-                    };
-                    let mut attrs = encoding(encoding_name, "0.1.0");
-                    attrs.insert("shape".into(), json!([rows, cols]));
-                    group(attrs, [
-                        ("indptr", array(ArrayData::I64(signed(offsets)?))),
-                        ("indices", array(ArrayData::I64(signed(indices)?))),
-                        ("data", array(ArrayData::$variant(values))),
-                    ])
-                }),+
-            }
-        }};
-    }
-    let matrix = slots!(Bool, U8, U16, U32, U64, I32, I64, F32, F64);
     let empty_mapping = || group(encoding("dict", "0.1.0"), []);
     Ok(group(
         encoding("anndata", "0.1.0"),

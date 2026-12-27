@@ -79,7 +79,7 @@ pub struct H5adSparseInfo {
     pub stored: usize,
 }
 
-struct SparseGroup {
+pub(crate) struct SparseGroup {
     data: Dataset,
     indices: Dataset,
     offsets: Dataset,
@@ -443,7 +443,7 @@ pub fn concatenate_annotated(
     Ok((matrix, axes))
 }
 
-fn prepare_concatenation(
+pub(crate) fn prepare_concatenation(
     left: (&Path, MatrixSlot<'_>),
     right: (&Path, MatrixSlot<'_>),
     limits: H5adLimits,
@@ -499,7 +499,7 @@ fn prepare_concatenation(
 }
 
 impl SparseGroup {
-    fn backing<T: H5adValue>(&self) -> Backing<'_, T> {
+    pub(crate) fn backing<T: H5adValue>(&self) -> Backing<'_, T> {
         Backing {
             shape: self.info.shape,
             layout: self.info.layout,

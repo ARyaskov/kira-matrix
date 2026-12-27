@@ -54,7 +54,7 @@ impl<T: Value> Backing<'_, T> {
             Ok(domain.check(v.numeric())?)
         })
     }
-    fn visit(
+    pub(crate) fn visit(
         &self,
         majors: Range<usize>,
         block: NonZeroUsize,

@@ -41,7 +41,7 @@ fn open(path: &Path) -> Result<Store, ZarrError> {
     Ok(store)
 }
 
-struct SparseGroup {
+pub(crate) struct SparseGroup {
     shape: Shape,
     layout: Layout,
     data: ZarrArray,
@@ -504,7 +504,7 @@ pub fn concatenate_annotated(
     Ok((matrix, axes))
 }
 
-fn prepare_concatenation(
+pub(crate) fn prepare_concatenation(
     left: (&Path, MatrixSlot<'_>),
     right: (&Path, MatrixSlot<'_>),
     limits: ZarrLimits,
@@ -560,7 +560,7 @@ fn prepare_concatenation(
 }
 
 impl SparseGroup {
-    fn backing<T: ZarrValue + crate::ExactCast>(&self) -> Backing<'_, T> {
+    pub(crate) fn backing<T: ZarrValue + crate::ExactCast>(&self) -> Backing<'_, T> {
         Backing {
             shape: self.shape,
             layout: self.layout,

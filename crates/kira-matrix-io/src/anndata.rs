@@ -12,11 +12,15 @@ mod hdf5;
 mod joined;
 mod portable;
 mod select;
+mod spool;
 mod stream;
 #[cfg(feature = "zarr")]
 mod zarr;
 
-pub use joined::{JoinedMetadata, MetadataMergePolicy, MissingExport, write_concatenated};
+pub use joined::{
+    JoinedMetadata, JoinedWriteOptions, MetadataMergePolicy, MissingExport, write_backed_join,
+    write_concatenated,
+};
 pub use select::{AxisSelection, SelectionLimits};
 
 /// A compact interoperable payload using UTF-8 JSON encoded in a uint8 array.

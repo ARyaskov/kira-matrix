@@ -265,16 +265,7 @@ pub(super) fn read(
                         options,
                     )
                 },
-                |options| {
-                    access!(
-                        concatenate_annotated,
-                        (&input.input, slot),
-                        (binary.right.as_path(), right_slot),
-                        limits,
-                        options,
-                        cli.max_entries,
-                    )
-                },
+                limits,
             );
         }
         if let Command::Select { output, rows, cols } = &cli.command {
@@ -509,19 +500,11 @@ fn concatenate_backed(
         &mut dyn Write,
         kira_matrix::ConcatenateOptions<'_>,
     ) -> Result<kira_matrix::ConcatenationAxes, kira_matrix::BackedError>,
-    collect: impl FnOnce(
-        kira_matrix::ConcatenateOptions<'_>,
-    ) -> Result<
-        (
-            kira_matrix::TypedSparseMatrix,
-            kira_matrix::ConcatenationAxes,
-        ),
-        kira_matrix::BackedError,
-    >,
+    limits: kira_matrix::SparseLimits,
 ) -> CliResult {
     use kira_matrix::anndata::MissingExport as AnnDataMissingExport;
     use kira_matrix::anndata::{
-        self, AnnDataFormat, JoinedMetadata, MetadataMergePolicy, WriteOptions,
+        self, AnnDataFormat, JoinedWriteOptions, MetadataMergePolicy, WriteOptions,
     };
     use kira_matrix_cli::MetadataMergePolicy as CliMetadataPolicy;
     let output = &binary.output;
@@ -652,28 +635,33 @@ fn concatenate_backed(
             } else {
                 AnnDataFormat::Zarr
             };
-            let (matrix, axes) = collect(options).map_err(backed_error)?;
-            anndata::write_concatenated(
-                (&output.source.input, source_format),
-                (&output.output, output_format),
-                matrix,
-                axes,
-                WriteOptions {
-                    block_entries: block,
-                    anndata_compatible: output.anndata_compatible,
-                },
-                JoinedMetadata {
-                    slots: [
+            anndata::write_backed_join(
+                source_format,
+                [
+                    (
+                        &output.source.input,
                         anndata_slot(output.source.layer.as_deref()),
+                    ),
+                    (
+                        &binary.right,
                         anndata_slot(
                             binary
                                 .right_layer
                                 .as_deref()
                                 .or(output.source.layer.as_deref()),
                         ),
-                    ],
-                    right_path: &binary.right,
-                    policy: match binary.metadata_merge.unwrap_or_default() {
+                    ),
+                ],
+                (&output.output, output_format),
+                limits,
+                options,
+                cli.max_entries,
+                JoinedWriteOptions {
+                    writer: WriteOptions {
+                        block_entries: block,
+                        anndata_compatible: output.anndata_compatible,
+                    },
+                    metadata_merge: match binary.metadata_merge.unwrap_or_default() {
                         CliMetadataPolicy::RequireEqual => MetadataMergePolicy::RequireEqual,
                         CliMetadataPolicy::PreserveCompatible => {
                             MetadataMergePolicy::PreserveCompatible
@@ -681,8 +669,8 @@ fn concatenate_backed(
                         CliMetadataPolicy::AllowMissing => MetadataMergePolicy::AllowMissing,
                         CliMetadataPolicy::DropExplicitly => MetadataMergePolicy::DropExplicitly,
                     },
+                    missing_export,
                 },
-                missing_export,
             )
             .map_err(backed_error)?;
             if options.fill == kira_matrix::FillPolicy::Missing {
