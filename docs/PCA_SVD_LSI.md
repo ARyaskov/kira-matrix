@@ -29,6 +29,14 @@ The reported convergence flag bounds Ritz residuals relative to the leading
 returned singular value. The reference comparisons additionally test the
 accuracy of the leading spectrum and subspace.
 
+The same script exercises the CLI without decomposition tuning flags for
+PCA, SVD and LSI. The separated-spectrum controls require accurate leading
+singular values and vectors. Weak-gap and optional PBMC cases report singular
+value error, principal angle sines, residuals, reconstruction error and
+convergence so a weak default approximation remains visible. Pass
+`--iteration-sweep` to compare the latter cases with 0, 1, 2, 4, 8 and 16
+power iterations. The LSI example is a synthetic count control.
+
 ## TF-IDF profiles
 
 The default `kira-native` profile counts how many observations detect a

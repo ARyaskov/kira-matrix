@@ -232,3 +232,47 @@ fn require_convergence_rejects_cli_output_for_an_inadequate_sketch() {
             .contains("converged\ttrue")
     );
 }
+
+#[test]
+fn cli_defaults_recover_a_separated_spectrum_without_a_full_sketch() {
+    use std::io::Write;
+    use std::process::Command;
+
+    let mut input = tempfile::Builder::new().suffix(".mtx").tempfile().unwrap();
+    writeln!(input, "%%MatrixMarket matrix coordinate real general").unwrap();
+    writeln!(input, "49 24 48").unwrap();
+    for col in 0..24 {
+        let norm = match col {
+            0 => 21.0,
+            1 => 15.0,
+            _ => 0.15 / f64::from(col),
+        };
+        let entry = norm / 2.0_f64.sqrt();
+        writeln!(input, "{} {} {entry}", 2 * col + 1, col + 1).unwrap();
+        writeln!(input, "{} {} {}", 2 * col + 2, col + 1, -entry).unwrap();
+    }
+    input.flush().unwrap();
+    for operation in ["svd", "pca"] {
+        let result = Command::new(env!("CARGO_BIN_EXE_kira-matrix"))
+            .args([operation, "--observations", "rows", "--input"])
+            .arg(input.path())
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let report = String::from_utf8(result.stdout).unwrap();
+        assert!(report.contains("converged\ttrue"), "{report}");
+        let singular: Vec<f64> = report
+            .lines()
+            .filter_map(|line| line.strip_prefix("singular_value\t"))
+            .map(|line| line.split_once('\t').unwrap().1.parse().unwrap())
+            .collect();
+        assert_eq!(singular.len(), 2);
+        for (actual, expected) in singular.into_iter().zip([21.0, 15.0]) {
+            assert!((actual - expected).abs() < 1e-8);
+        }
+    }
+}
