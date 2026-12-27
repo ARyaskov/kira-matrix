@@ -13,6 +13,9 @@ mod joined;
 mod portable;
 mod select;
 mod spool;
+
+/// Maximum concurrent userspace buffer capacity for backed sparse spooling.
+pub const SPARSE_SPOOL_BUFFER_BYTES: usize = spool::MAX_BUFFER_BYTES;
 mod stream;
 #[cfg(feature = "zarr")]
 mod zarr;

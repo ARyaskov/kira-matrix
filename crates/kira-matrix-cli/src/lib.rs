@@ -39,6 +39,9 @@ pub struct Cli {
     /// Maximum records for eager inputs and materialized sparse outputs or dense panels.
     #[arg(long, global = true, default_value_t = 10_000_000)]
     pub max_entries: usize,
+    /// Maximum entries per sparse matrix written by backed AnnData joins and selections.
+    #[arg(long, global = true)]
+    pub max_output_entries: Option<usize>,
     /// Cap the planned numerical buffers, including conversion and worker scratch.
     #[arg(long, global = true)]
     pub max_memory_bytes: Option<std::num::NonZeroUsize>,

@@ -23,6 +23,7 @@ pub(super) struct ResourceBudget {
     pub bytes: Option<NonZeroUsize>,
     pub eager: usize,
     pub streamed: usize,
+    pub output_entries: Option<usize>,
     pub segments: usize,
     pub block: Option<NonZeroUsize>,
     pub workers: NonZeroUsize,
@@ -53,36 +54,10 @@ impl ResourceBudget {
         let Some(total) = cli.max_memory_bytes.map(NonZeroUsize::get) else {
             return Ok(());
         };
-        let workers = cli
-            .threads
-            .get()
-            .min(std::thread::available_parallelism().map_or(1, NonZeroUsize::get));
-        let mut fixed = 4096usize;
-        if let Command::Spmm { right_columns, .. } = &cli.command {
-            fixed = fixed
-                .checked_add(
-                    workers
-                        .checked_mul(*right_columns)
-                        .and_then(|n| n.checked_mul(8))
-                        .ok_or("worker buffer overflow")?,
-                )
-                .ok_or("worker scratch overflow")?;
+        if uses_streamed_sparse_output(cli) && cli.max_output_entries.is_none() {
+            cli.max_output_entries = Some(cli.max_entries);
         }
-        if let Command::Canonicalize {
-            external: true,
-            merge_fan_in,
-            ..
-        } = &cli.command
-        {
-            fixed = fixed
-                .checked_add(
-                    merge_fan_in
-                        .checked_add(3)
-                        .and_then(|x| x.checked_mul(8192 + 64))
-                        .ok_or("external buffer overflow")?,
-                )
-                .ok_or("external memory overflow")?;
-        }
+        let fixed = fixed_bytes(cli)?;
         let available = total
             .checked_sub(fixed)
             .filter(|&n| n >= 1024)
@@ -149,9 +124,62 @@ impl ResourceBudget {
         Ok(())
     }
 }
+fn uses_streamed_sparse_output(cli: &Cli) -> bool {
+    matches!(
+        cli.command,
+        Command::Vstack(_) | Command::Hstack(_) | Command::Slice { .. } | Command::Select { .. }
+    ) && cli.command.output().is_some_and(|output| {
+        output
+            .output
+            .extension()
+            .is_some_and(|ext| ext == "h5ad" || ext == "zarr")
+    })
+}
+
+fn fixed_bytes(cli: &Cli) -> Result<usize, Box<dyn Error>> {
+    let workers = cli
+        .threads
+        .get()
+        .min(std::thread::available_parallelism().map_or(1, NonZeroUsize::get));
+    let mut fixed = 4096usize;
+    #[cfg(any(feature = "hdf5", feature = "zarr"))]
+    if uses_streamed_sparse_output(cli) {
+        fixed += kira_matrix::anndata::SPARSE_SPOOL_BUFFER_BYTES;
+    }
+    if let Command::Spmm { right_columns, .. } = &cli.command {
+        fixed = fixed
+            .checked_add(
+                workers
+                    .checked_mul(*right_columns)
+                    .and_then(|n| n.checked_mul(8))
+                    .ok_or("worker buffer overflow")?,
+            )
+            .ok_or("worker scratch overflow")?;
+    }
+    if let Command::Canonicalize {
+        external: true,
+        merge_fan_in,
+        ..
+    } = &cli.command
+    {
+        fixed = fixed
+            .checked_add(
+                merge_fan_in
+                    .checked_add(3)
+                    .and_then(|x| x.checked_mul(8192 + 64))
+                    .ok_or("external buffer overflow")?,
+            )
+            .ok_or("external memory overflow")?;
+    }
+    Ok(fixed)
+}
+
 pub(super) fn window(cli: &Cli, requested: NonZeroUsize) -> NonZeroUsize {
     cli.max_memory_bytes.map_or(requested, |n| {
-        requested.min(NonZeroUsize::new((n.get().saturating_sub(4096) / 8 / 128).max(1)).unwrap())
+        let free = n
+            .get()
+            .saturating_sub(fixed_bytes(cli).unwrap_or(usize::MAX));
+        requested.min(NonZeroUsize::new((free / 8 / 128).max(1)).unwrap())
     })
 }
 
@@ -439,6 +467,7 @@ impl ExecutionPlan {
                 bytes: cli.max_memory_bytes,
                 eager: cli.max_entries,
                 streamed: cli.max_input_entries,
+                output_entries: cli.max_output_entries,
                 segments: cli.max_segments,
                 block,
                 workers: cli.threads,
@@ -473,7 +502,7 @@ impl ExecutionPlan {
             "measurement":{"state":self.measurement.state.map(|s|format!("{s:?}")),"unit":self.measurement.unit.map(|u|format!("{u:?}"))},
             "missing":{"dense_as_zero":self.missing.dense_zero,"joined_as_zero":self.missing.joined_zero},
             "precision":self.precision,
-            "resources":{"max_memory_bytes":r.bytes,"max_entries":r.eager,"max_input_entries":r.streamed,"max_segments":r.segments,"threads":r.workers},
+            "resources":{"max_memory_bytes":r.bytes,"max_entries":r.eager,"max_input_entries":r.streamed,"max_output_entries":r.output_entries,"max_segments":r.segments,"threads":r.workers},
             "output":{"extension":self.output.extension,"layer":self.output.layer,"reject_duplicates":self.output.reject_duplicates}
         })
     }

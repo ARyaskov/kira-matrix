@@ -485,7 +485,7 @@ pub(super) fn transfer_anndata(
         _ => return Err("cross-format AnnData output supports convert, slice and select".into()),
     };
     let limits = SelectionLimits {
-        max_entries: cli.max_entries,
+        max_entries: cli.max_output_entries.unwrap_or(cli.max_entries),
         max_segments: cli.max_segments,
         uns_policy: match output.uns_policy.unwrap_or_default() {
             UnsPolicy::Preserve => AnnDataUnsPolicy::Preserve,
@@ -698,7 +698,7 @@ fn concatenate_backed(
                 (&output.output, output_format),
                 limits,
                 options,
-                cli.max_entries,
+                cli.max_output_entries.unwrap_or(cli.max_entries),
                 JoinedWriteOptions {
                     writer: WriteOptions {
                         block_entries: block,

@@ -1,11 +1,6 @@
 //! Disk-spooled sparse selection with bounded reads and sorted output segments.
 
-use std::{
-    collections::BTreeMap,
-    io::{BufWriter, Write},
-    ops::Range,
-    rc::Rc,
-};
+use std::{collections::BTreeMap, io::Write, ops::Range, rc::Rc};
 
 use kira_matrix_core::support::selection_positions;
 use tempfile::{NamedTempFile, TempPath};
@@ -17,7 +12,7 @@ use crate::{
     Error,
     anndata::{
         ArrayData, TransferError,
-        spool::{SortedRecords, read_word, seek_reader},
+        spool::{SortedRecords, read_word, seek_reader, writer},
         stream::{Dtype, InputArray, InputKind, InputNode},
     },
     capacity,
@@ -94,8 +89,8 @@ fn spool(
     context: &SelectionContext<'_>,
     path: &str,
 ) -> Result<(Spool, Dtype, Dtype), TransferError> {
-    let mut offsets = BufWriter::new(NamedTempFile::new_in(context.scratch)?);
-    let mut entries = BufWriter::new(NamedTempFile::new_in(context.scratch)?);
+    let mut offsets = writer(NamedTempFile::new_in(context.scratch)?);
+    let mut entries = writer(NamedTempFile::new_in(context.scratch)?);
     let contiguous = minor.contiguous_range();
     let lookup = minor.indices().map(selection_positions).transpose()?;
     let mut offsets_reader = IndexReader::new(source.offsets, context.block);

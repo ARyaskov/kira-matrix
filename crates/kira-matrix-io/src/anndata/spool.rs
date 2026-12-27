@@ -1,8 +1,6 @@
 //! Fixed-width disk spill runs with an entry-bounded sort buffer.
 
 use std::{
-    cmp::Reverse,
-    collections::BinaryHeap,
     fs::File,
     io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     path::Path,
@@ -12,6 +10,19 @@ use tempfile::{NamedTempFile, TempPath};
 
 use super::TransferError;
 use crate::Error;
+
+const BUFFER_BYTES: usize = 8192;
+
+/// Two selection writers, one intermediate run writer, and two run readers.
+pub(super) const MAX_BUFFER_BYTES: usize = 5 * BUFFER_BYTES;
+
+pub(super) fn reader(file: File) -> BufReader<File> {
+    BufReader::with_capacity(BUFFER_BYTES, file)
+}
+
+pub(super) fn writer<T: Write>(file: T) -> BufWriter<T> {
+    BufWriter::with_capacity(BUFFER_BYTES, file)
+}
 
 pub(super) fn seek_reader(
     path: &Path,
@@ -23,7 +34,7 @@ pub(super) fn seek_reader(
         .checked_mul(stride)
         .ok_or(Error::Overflow("sparse spool offset"))?;
     file.seek(SeekFrom::Start(offset))?;
-    Ok(BufReader::new(file))
+    Ok(reader(file))
 }
 
 pub(super) fn read_word(input: &mut impl Read) -> io::Result<u64> {
@@ -71,14 +82,19 @@ impl<'a, const N: usize> SortedRecords<'a, N> {
         if self.rows.len() == self.limit {
             self.spill()?;
         }
-        self.rows.try_reserve(1).map_err(|_| Error::Allocation)?;
+        if self.rows.len() == self.rows.capacity() {
+            let capacity = self.rows.len().saturating_mul(2).max(1).min(self.limit);
+            self.rows
+                .try_reserve_exact(capacity - self.rows.len())
+                .map_err(|_| Error::Allocation)?;
+        }
         self.rows.push(entry);
         Ok(())
     }
 
     fn spill(&mut self) -> Result<(), TransferError> {
         self.rows.sort_unstable();
-        let mut file = BufWriter::new(NamedTempFile::new_in(self.scratch)?);
+        let mut file = writer(NamedTempFile::new_in(self.scratch)?);
         for entry in self.rows.drain(..) {
             write_entry(&mut file, entry)?;
         }
@@ -88,7 +104,7 @@ impl<'a, const N: usize> SortedRecords<'a, N> {
             .into_temp_path();
         for level in &mut self.runs {
             if let Some(previous) = level.take() {
-                let mut merged = BufWriter::new(NamedTempFile::new_in(self.scratch)?);
+                let mut merged = writer(NamedTempFile::new_in(self.scratch)?);
                 merge::<N>([previous, run], &mut merged)?;
                 run = merged
                     .into_inner()
@@ -114,32 +130,51 @@ impl<'a, const N: usize> SortedRecords<'a, N> {
         if !self.rows.is_empty() {
             self.spill()?;
         }
-        merge::<N>(self.runs.into_iter().flatten(), output)
+        let mut remaining = self.runs.into_iter().flatten().peekable();
+        let Some(mut run) = remaining.next() else {
+            return Ok(());
+        };
+        while let Some(next) = remaining.next() {
+            if remaining.peek().is_none() {
+                return merge::<N>([run, next], output);
+            }
+            let mut merged = writer(NamedTempFile::new_in(self.scratch)?);
+            merge::<N>([run, next], &mut merged)?;
+            run = merged
+                .into_inner()
+                .map_err(|error| error.into_error())?
+                .into_temp_path();
+        }
+        let mut input = reader(File::open(&run)?);
+        io::copy(&mut input, output)?;
+        Ok(())
     }
 }
 
 fn merge<const N: usize>(
-    runs: impl IntoIterator<Item = TempPath>,
+    [left, right]: [TempPath; 2],
     out: &mut impl Write,
 ) -> Result<(), TransferError> {
-    let mut readers = runs
-        .into_iter()
-        .map(|path| {
-            let file = File::open(&path)?;
-            Ok((BufReader::new(file), path))
-        })
-        .collect::<io::Result<Vec<_>>>()?;
-    let mut heads = BinaryHeap::new();
-    for (index, (reader, _)) in readers.iter_mut().enumerate() {
-        if let Some(entry) = read_entry::<N>(reader)? {
-            heads.push(Reverse((entry, index)));
+    let mut left_reader = reader(File::open(&left)?);
+    let mut right_reader = reader(File::open(&right)?);
+    let mut lhs = read_entry::<N>(&mut left_reader)?;
+    let mut rhs = read_entry::<N>(&mut right_reader)?;
+    while let (Some(a), Some(b)) = (lhs, rhs) {
+        if a <= b {
+            write_entry(out, a)?;
+            lhs = read_entry(&mut left_reader)?;
+        } else {
+            write_entry(out, b)?;
+            rhs = read_entry(&mut right_reader)?;
         }
     }
-    while let Some(Reverse((entry, index))) = heads.pop() {
-        write_entry(out, entry)?;
-        if let Some(entry) = read_entry::<N>(&mut readers[index].0)? {
-            heads.push(Reverse((entry, index)));
-        }
+    if let Some(record) = lhs {
+        write_entry(out, record)?;
+        io::copy(&mut left_reader, out)?;
+    }
+    if let Some(record) = rhs {
+        write_entry(out, record)?;
+        io::copy(&mut right_reader, out)?;
     }
     Ok(())
 }

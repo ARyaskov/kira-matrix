@@ -2,7 +2,7 @@
 
 use std::{
     fs::File,
-    io::{BufReader, BufWriter, Read, Write},
+    io::{Read, Write},
     ops::Range,
     path::Path,
     rc::Rc,
@@ -17,7 +17,7 @@ use crate::{
     Alignment, ConcatenateOptions, ConcatenationAxes,
     anndata::{
         ArrayData, TransferError,
-        spool::{SortedRecords, read_word, seek_reader},
+        spool::{SortedRecords, read_word, reader, seek_reader, writer},
         stream::{Dtype, InputArray, InputKind, InputNode},
     },
     backed::Backing,
@@ -45,7 +45,7 @@ pub(super) fn spool_join<T: SpoolValue>(
         && sources.iter().all(|source| source.layout == layout)
         && maps.is_none_or(|maps| maps.iter().all(|map| map.iter().flatten().is_sorted()));
 
-    let mut entries = BufWriter::new(NamedTempFile::new_in(scratch)?);
+    let mut entries = writer(NamedTempFile::new_in(scratch)?);
     let mut sort =
         (!ordered).then(|| SortedRecords::<3>::new(options.block_entries.get(), scratch));
     let mut nnz = 0_usize;
@@ -127,8 +127,8 @@ fn build_offsets(
     majors: usize,
     scratch: &Path,
 ) -> Result<TempPath, TransferError> {
-    let mut input = BufReader::new(File::open(entries)?);
-    let mut output = BufWriter::new(NamedTempFile::new_in(scratch)?);
+    let mut input = reader(File::open(entries)?);
+    let mut output = writer(NamedTempFile::new_in(scratch)?);
     let mut next_major = 0;
     let mut previous = None;
     for position in 0..nnz {
