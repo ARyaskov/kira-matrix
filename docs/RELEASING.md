@@ -4,20 +4,6 @@ Releases are triggered by a stable semantic-version tag matching the manifest. R
 
 The published binary archive contains the default Rust, KIRA, linalg and SciPy NPZ features. Enable the optional Zarr feature for local Zarr v2 and v3 stores. Enable the optional static HDF5 feature for supported H5AD and 10x HDF5 reads. Archives include third-party notices for the default build. The crate tarball includes its feature declarations. Distribute notices from the bundled HDF5 source when building and redistributing the optional HDF5 binary. HDF5 support is not advertised as a feature of the default binary archives.
 
-## One-time crates.io setup
-
-[Trusted Publishing](https://crates.io/docs/trusted-publishing) requires an
-existing crate. An owner must publish each new name once with an API token.
-For a completely new workspace, run `cargo publish --locked --workspace --registry crates-io`
-after reviewing the packages. If only some names are new, select those
-packages individually with `-p` in dependency order.
-
-Configure a GitHub trusted publisher separately for `kira-matrix-core`,
-`kira-matrix-io`, `kira-matrix-cli` and `kira-matrix`. Use repository
-`ARyaskov/kira-matrix`, workflow filename `release.yml` and environment
-`crates-io`. Protect the environment and release tags. The workflow obtains a
-short-lived OIDC token only if a version is missing.
-
 ## Tag releases and retries
 
 Only the root version must match the tag. Bump each changed member's version
