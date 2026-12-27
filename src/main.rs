@@ -116,13 +116,17 @@ fn run(cli: &Cli, stdout: &mut impl Write) -> CliResult {
         requested => requested,
     };
 
-    if (input.shared_labels || input.missing_as_zero)
+    if input.symbols && !matches!(cli.command, Command::Var(_)) {
+        return Err("--symbols requires var".into());
+    }
+    let custom_columns = input.gene_id_column.is_some() || input.gene_symbol_column.is_some();
+    if (input.shared_labels || input.missing_as_zero || input.symbols || custom_columns)
         && !matches!(
             format,
             InputFormat::ScioF32 | InputFormat::ScioU64 | InputFormat::ScioF64
         )
     {
-        return Err("--shared-labels or --missing-as-zero requires a single-cell reader".into());
+        return Err("single-cell options require a single-cell reader".into());
     }
     if cli.block_entries.is_some()
         && (!matches!(format, InputFormat::H5ad | InputFormat::Zarr)
@@ -243,6 +247,10 @@ fn run(cli: &Cli, stdout: &mut impl Write) -> CliResult {
         cli.command,
         Command::Layers(_) | Command::Obs(_) | Command::Var(_)
     ) && !matches!(format, InputFormat::H5ad | InputFormat::Zarr)
+        && !(matches!(
+            format,
+            InputFormat::ScioF32 | InputFormat::ScioF64 | InputFormat::ScioU64
+        ) && matches!(cli.command, Command::Obs(_) | Command::Var(_)))
     {
         return Err("this metadata command requires AnnData H5AD or Zarr input".into());
     }
@@ -694,8 +702,20 @@ fn run(cli: &Cli, stdout: &mut impl Write) -> CliResult {
                 ..ReaderOptions::default()
             };
             let reader = Reader::with_options(&input.input, options)
+                .with_gene_columns(kira_matrix::integration::kira_scio::GeneColumns {
+                    id: input.gene_id_column.clone(),
+                    symbol: input.gene_symbol_column.clone(),
+                })
                 .with_shared_labels(input.shared_labels)
                 .with_limits(limits);
+            if custom_columns
+                && !matches!(
+                    reader.detected_format()?,
+                    kira_matrix::integration::kira_scio::DetectedFormat::H5ad
+                )
+            {
+                return Err("custom gene columns require H5AD".into());
+            }
             let reader = if input.missing_as_zero {
                 use kira_matrix::integration::kira_scio::{
                     DenseOptions, DetectedFormat, MissingValuePolicy,
@@ -720,6 +740,18 @@ fn run(cli: &Cli, stdout: &mut impl Write) -> CliResult {
                         && data.metadata.report.merged_duplicates != 0
                     {
                         return Err("duplicate coordinates in single-cell input".into());
+                    }
+                    let labels = match cli.command {
+                        Command::Var(_) if input.symbols => Some(&data.metadata.gene_symbols),
+                        Command::Var(_) => Some(&data.metadata.gene_ids),
+                        Command::Obs(_) => Some(&data.metadata.barcodes),
+                        _ => None,
+                    };
+                    if let Some(labels) = labels {
+                        for label in labels {
+                            writeln!(stdout, "{label:?}")?;
+                        }
+                        return Ok(());
                     }
                     execute(cli, scio(&data.matrix)?, "genes-by-cells", stdout)
                 }};

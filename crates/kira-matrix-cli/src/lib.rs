@@ -303,6 +303,15 @@ pub struct Input {
     /// Accept absent measurements as zero only for a documented dense export.
     #[arg(long)]
     pub missing_as_zero: bool,
+    /// AnnData variable column containing stable identifiers.
+    #[arg(long)]
+    pub gene_id_column: Option<String>,
+    /// AnnData variable column containing display symbols.
+    #[arg(long)]
+    pub gene_symbol_column: Option<String>,
+    /// Print symbols instead of stable IDs in single-cell var output.
+    #[arg(long)]
+    pub symbols: bool,
     /// AnnData matrix selection. Use X, raw/X or a named layer.
     #[arg(long)]
     pub layer: Option<String>,

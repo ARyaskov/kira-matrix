@@ -138,3 +138,29 @@ fn strict_duplicate_policy_precedes_output() {
         }
     }
 }
+#[test]
+fn repeated_symbols_do_not_replace_versioned_ids() {
+    let d = tempfile::tempdir().unwrap();
+    fs::write(
+        d.path().join("matrix.mtx"),
+        "%%MatrixMarket matrix coordinate integer general\n2 1 1\n2 1 7\n",
+    )
+    .unwrap();
+    fs::write(
+        d.path().join("features.tsv"),
+        "ENSG000001.5\tA\nENSG000002.3\tA\n",
+    )
+    .unwrap();
+    assert_eq!(
+        run(d.path(), &["var", "--input-format", "scio-u64"]).stdout,
+        b"\"ENSG000001.5\"\n\"ENSG000002.3\"\n"
+    );
+    assert_eq!(
+        run(
+            d.path(),
+            &["var", "--input-format", "scio-u64", "--symbols"]
+        )
+        .stdout,
+        b"\"A\"\n\"A\"\n"
+    );
+}
