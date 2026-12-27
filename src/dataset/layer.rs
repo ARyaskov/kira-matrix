@@ -358,7 +358,7 @@ impl<T: ExactCast, I: Index, P: Index> MatrixLayer<T, I, P> {
     }
 }
 
-fn valid_in_state(value: Numeric, state: MatrixState) -> bool {
+pub(crate) fn valid_in_state(value: Numeric, state: MatrixState) -> bool {
     match (state, value) {
         (MatrixState::Counts, value) => u64::from_numeric(value).is_ok(),
         (MatrixState::FractionalCounts, value) => value.validate_count(true, false).is_ok(),

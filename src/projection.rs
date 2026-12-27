@@ -4,11 +4,58 @@ use std::{
 };
 
 use crate::{
-    Error, ExactFloat, FeatureCenter, Index, MatrixOperator, PcaError, SparseView, SvdOptions,
-    TfidfModel, TfidfProfile, TruncatedSvd, centering::SparseCentered, filled, pca,
+    Error, ExactCast, FeatureCenter, Index, MatrixOperator, MatrixState, PcaError, SparseView,
+    SvdOptions, TfidfModel, TfidfProfile, TruncatedSvd, centering::SparseCentered, filled, pca,
 };
 
 mod encoding;
+
+/// Reference annotation and measurement scale expected by a projection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectionContext {
+    pub annotation_release: String,
+    pub feature_type: String,
+    pub input_state: MatrixState,
+}
+
+impl ProjectionContext {
+    fn validate(&self) -> Result<(), Error> {
+        if [&self.annotation_release, &self.feature_type]
+            .into_iter()
+            .any(|value| value.trim().is_empty())
+        {
+            return Err(Error::InvalidValue(
+                "projection annotation release and feature type must be nonempty",
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_values<T: ExactCast>(&self, data: &[T]) -> Result<(), Error> {
+        if data
+            .iter()
+            .any(|value| !crate::dataset::valid_in_state(value.numeric(), self.input_state))
+        {
+            return Err(Error::InvalidValue(
+                "matrix values do not match the declared projection input state",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Parameters and convergence diagnostics recorded when the reference was fitted.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProjectionTraining {
+    pub options: SvdOptions,
+    pub observations: u64,
+    pub power_iterations: usize,
+    pub managed_bytes: usize,
+    pub residual_norms: Vec<f64>,
+    pub relative_residuals: Vec<f64>,
+    pub left_orthogonality_error: f64,
+    pub right_orthogonality_error: f64,
+}
 
 /// The fitted preprocessing applied before multiplying by the feature loadings.
 #[derive(Clone, Debug, PartialEq)]
@@ -22,6 +69,8 @@ pub enum ProjectionPreprocessing {
 #[derive(Debug, PartialEq)]
 pub struct ProjectionModel {
     features: Vec<String>,
+    context: ProjectionContext,
+    training: ProjectionTraining,
     preprocessing: ProjectionPreprocessing,
     singular_values: Vec<f64>,
     loadings: Vec<f64>,
@@ -30,38 +79,65 @@ pub struct ProjectionModel {
 impl ProjectionModel {
     /// Fits PCA for an observations-by-features reference. Choose options
     /// that meet the solver's residual and orthogonality tolerances.
-    pub fn fit_pca<T: ExactFloat, I: Index, P: Index>(
+    pub fn fit_pca<T: ExactCast, I: Index, P: Index>(
         reference: SparseView<'_, T, I, P>,
         features: Vec<String>,
+        context: ProjectionContext,
         options: SvdOptions,
     ) -> Result<Self, PcaError> {
         validate_features(&features, reference.shape().cols)?;
+        context.validate()?;
+        context.validate_values(reference.data())?;
         let result = pca(reference, options)?;
         Self::from_factor(
             features,
             ProjectionPreprocessing::Pca(result.centering),
+            context,
+            options,
+            reference.shape().rows,
             result.decomposition,
         )
     }
 
     /// Fits TF-IDF followed by an uncentered decomposition for LSI.
-    pub fn fit_lsi<T: ExactFloat, I: Index, P: Index>(
+    pub fn fit_lsi<T: ExactCast, I: Index, P: Index>(
         reference: SparseView<'_, T, I, P>,
         features: Vec<String>,
+        context: ProjectionContext,
         scale: f64,
         profile: TfidfProfile,
         options: SvdOptions,
     ) -> Result<Self, PcaError> {
         validate_features(&features, reference.shape().cols)?;
+        context.validate()?;
+        if !matches!(
+            context.input_state,
+            MatrixState::Counts | MatrixState::FractionalCounts
+        ) {
+            return Err(
+                Error::InvalidValue("LSI projection requires counts or fractional counts").into(),
+            );
+        }
+        context.validate_values(reference.data())?;
         crate::tfidf::check_axis_budget(reference.shape(), options.memory_bytes)?;
         let model = TfidfModel::fit(reference, scale, profile)?;
         let factor = model.decompose(reference, options)?;
-        Self::from_factor(features, ProjectionPreprocessing::Lsi(model), factor)
+        Self::from_factor(
+            features,
+            ProjectionPreprocessing::Lsi(model),
+            context,
+            options,
+            reference.shape().rows,
+            factor,
+        )
     }
 
     fn from_factor(
         features: Vec<String>,
         preprocessing: ProjectionPreprocessing,
+        context: ProjectionContext,
+        options: SvdOptions,
+        observations: u64,
         factor: TruncatedSvd,
     ) -> Result<Self, PcaError> {
         if !factor.converged {
@@ -71,6 +147,17 @@ impl ProjectionModel {
         }
         Ok(Self {
             features,
+            context,
+            training: ProjectionTraining {
+                options,
+                observations,
+                power_iterations: factor.power_iterations,
+                managed_bytes: factor.managed_bytes,
+                residual_norms: factor.residual_norms,
+                relative_residuals: factor.relative_residuals,
+                left_orthogonality_error: factor.left_orthogonality_error,
+                right_orthogonality_error: factor.right_orthogonality_error,
+            },
             preprocessing,
             singular_values: factor.singular_values,
             loadings: factor.right,
@@ -79,6 +166,14 @@ impl ProjectionModel {
 
     pub fn features(&self) -> &[String] {
         &self.features
+    }
+
+    pub fn context(&self) -> &ProjectionContext {
+        &self.context
+    }
+
+    pub fn training(&self) -> &ProjectionTraining {
+        &self.training
     }
 
     pub fn preprocessing(&self) -> &ProjectionPreprocessing {
@@ -95,10 +190,11 @@ impl ProjectionModel {
 
     /// Returns row-major component scores. Align query features to the
     /// model's ordered identifiers before calling this method.
-    pub fn transform<T: ExactFloat, I: Index, P: Index>(
+    pub fn transform<T: ExactCast, I: Index, P: Index>(
         &self,
         query: SparseView<'_, T, I, P>,
         features: &[String],
+        context: &ProjectionContext,
         max_values: usize,
     ) -> Result<Vec<f64>, Error> {
         if query.shape().cols != self.features.len() as u64 || features != self.features {
@@ -106,6 +202,12 @@ impl ProjectionModel {
                 "query feature IDs and order must match the model",
             ));
         }
+        if context != &self.context {
+            return Err(Error::InvalidValue(
+                "query annotation release, feature type and input state must match the model",
+            ));
+        }
+        context.validate_values(query.data())?;
         let rank = self.singular_values.len();
         let rows =
             usize::try_from(query.shape().rows).map_err(|_| Error::Overflow("query rows"))?;
@@ -134,7 +236,7 @@ impl ProjectionModel {
         Ok(scores)
     }
 
-    /// Writes the little-endian version 1 projection format.
+    /// Writes the little-endian version 2 projection format with a SHA-256 checksum.
     pub fn write(&self, output: impl Write) -> io::Result<()> {
         encoding::write(self, output)
     }

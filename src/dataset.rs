@@ -7,6 +7,8 @@ mod masked;
 mod provenance;
 mod typed;
 pub use layer::MatrixLayer;
+#[cfg(feature = "linalg")]
+pub(crate) use layer::valid_in_state;
 pub use masked::{CoveragePolicy, GroupedMeasurementSums, MaskedMatrixView, MeasurementCoverage};
 pub use provenance::{
     LayerOperation, LayerProvenance, LayerSource, MeasurementUnit, ScaleEvidence,

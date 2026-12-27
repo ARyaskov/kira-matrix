@@ -217,6 +217,25 @@ pub enum Command {
         #[arg(long)]
         idf: Option<PathBuf>,
     },
+    /// Fit and save a PCA projection model.
+    #[cfg_attr(not(feature = "linalg"), command(skip))]
+    FitPca {
+        #[command(flatten)]
+        fit: FitProjection,
+    },
+    /// Fit and save an LSI projection model.
+    #[cfg_attr(not(feature = "linalg"), command(skip))]
+    FitLsi {
+        #[command(flatten)]
+        fit: FitProjection,
+        #[arg(long, default_value_t = 10_000.0)]
+        scale: f64,
+        #[arg(long, value_enum, default_value_t = Profile::KiraNative)]
+        profile: Profile,
+    },
+    /// Apply a saved PCA or LSI projection to an aligned query.
+    #[cfg_attr(not(feature = "linalg"), command(skip))]
+    Project(ApplyProjection),
     /// Apply square root to stored values.
     Sqrt(Output),
     /// Sum observations by zero-based group ID.
@@ -329,6 +348,42 @@ pub struct DecompositionDiagnostics {
     pub orthogonality_tolerance_met: bool,
     pub max_relative_residual: f64,
     pub orthogonality_error: f64,
+}
+
+#[derive(Args)]
+pub struct ProjectionAnnotation {
+    /// Reference annotation release, including the organism and assembly when applicable.
+    #[arg(long)]
+    pub annotation_release: String,
+    /// Feature type of the model input, such as Gene Expression or Peaks.
+    #[arg(long)]
+    pub model_feature_type: String,
+}
+
+#[derive(Args)]
+pub struct FitProjection {
+    #[command(flatten)]
+    pub decomposition: Decompose,
+    #[command(flatten)]
+    pub annotation: ProjectionAnnotation,
+    /// Destination for the trained projection model.
+    #[arg(long)]
+    pub model: PathBuf,
+}
+
+#[derive(Args)]
+pub struct ApplyProjection {
+    #[command(flatten)]
+    pub input: Input,
+    #[command(flatten)]
+    pub annotation: ProjectionAnnotation,
+    /// Input projection model trained by fit-pca or fit-lsi.
+    #[arg(long)]
+    pub model: PathBuf,
+    #[arg(long, default_value_t = 1 << 30)]
+    pub max_model_bytes: u64,
+    #[arg(long, default_value_t = 10_000_000)]
+    pub max_score_values: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -617,6 +672,9 @@ impl Command {
             self,
             Self::Normalize { .. }
                 | Self::Pca(_)
+                | Self::FitPca { .. }
+                | Self::FitLsi { .. }
+                | Self::Project(_)
                 | Self::Tfidf { .. }
                 | Self::Lsi { .. }
                 | Self::Aggregate { .. }
@@ -678,6 +736,8 @@ impl Command {
             Self::Pca(decomposition)
             | Self::Svd(decomposition)
             | Self::Lsi { decomposition, .. } => &decomposition.input,
+            Self::FitPca { fit } | Self::FitLsi { fit, .. } => &fit.decomposition.input,
+            Self::Project(project) => &project.input,
         }
     }
 
@@ -761,7 +821,7 @@ mod tests {
     fn decomposition_commands_follow_the_parser_feature() {
         let command = Cli::command();
         command.clone().debug_assert();
-        for name in ["pca", "svd", "lsi"] {
+        for name in ["pca", "svd", "lsi", "fit-pca", "fit-lsi", "project"] {
             assert_eq!(
                 command.find_subcommand(name).is_some(),
                 cfg!(feature = "linalg")

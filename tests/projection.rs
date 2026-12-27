@@ -1,8 +1,17 @@
 #![cfg(feature = "linalg")]
 
 use kira_matrix::{
-    Layout, ProjectionModel, ProjectionPreprocessing, Shape, SparseMatrix, SvdOptions, TfidfProfile,
+    Layout, MatrixState, ProjectionContext, ProjectionModel, ProjectionPreprocessing, Shape,
+    SparseMatrix, SvdOptions, TfidfProfile,
 };
+
+fn context(input_state: MatrixState) -> ProjectionContext {
+    ProjectionContext {
+        annotation_release: "GRCh38-GENCODE-49".into(),
+        feature_type: "Gene Expression".into(),
+        input_state,
+    }
+}
 
 #[test]
 fn saved_pca_projects_query_using_reference_centers() {
@@ -18,11 +27,20 @@ fn saved_pca_projects_query_using_reference_centers() {
         rank: 1,
         ..SvdOptions::default()
     };
-    let model = ProjectionModel::fit_pca(matrix.view(), vec!["TP53".into()], options).unwrap();
+    let model = ProjectionModel::fit_pca(
+        matrix.view(),
+        vec!["TP53".into()],
+        context(MatrixState::Normalized),
+        options,
+    )
+    .unwrap();
     let mut saved = Vec::new();
     model.write(&mut saved).unwrap();
     let loaded = ProjectionModel::read(&saved[..], saved.len() as u64).unwrap();
     assert_eq!(model, loaded);
+    assert_eq!(loaded.training().options, options);
+    assert!(loaded.training().power_iterations >= options.power_iterations);
+    assert!(loaded.training().residual_norms[0] < 1e-12);
     let query = SparseMatrix::<f64>::new(
         Shape::new(2, 1),
         Layout::Csc,
@@ -32,23 +50,30 @@ fn saved_pca_projects_query_using_reference_centers() {
     )
     .unwrap();
     let scores = loaded
-        .transform(query.view(), loaded.features(), 2)
+        .transform(query.view(), loaded.features(), loaded.context(), 2)
         .unwrap();
     assert!((scores[0] - 5.0).abs() < 1e-12);
     assert!((scores[1] + 12.0).abs() < 1e-12);
     assert!(
         loaded
-            .transform(query.view(), loaded.features(), 1)
+            .transform(query.view(), loaded.features(), loaded.context(), 1)
             .is_err()
     );
     assert!(
         loaded
-            .transform(query.view(), &["BRCA1".into()], 2)
+            .transform(query.view(), &["BRCA1".into()], loaded.context(), 2)
             .is_err()
     );
     assert!(ProjectionModel::read(&saved[..], saved.len() as u64 - 1).is_err());
     assert!(ProjectionModel::read(&saved[..saved.len() - 1], saved.len() as u64).is_err());
-    saved[7] = b'2';
+    let mut foreign_context = loaded.context().clone();
+    foreign_context.annotation_release.push_str("-other");
+    assert!(
+        loaded
+            .transform(query.view(), loaded.features(), &foreign_context, 2)
+            .is_err()
+    );
+    saved[7] = b'1';
     assert!(ProjectionModel::read(&saved[..], saved.len() as u64).is_err());
 }
 
@@ -70,6 +95,7 @@ fn saved_lsi_projects_query_using_frozen_feature_weights() {
     let model = ProjectionModel::fit_lsi(
         matrix.view(),
         features.clone(),
+        context(MatrixState::Counts),
         10_000.0,
         TfidfProfile::Signac4,
         options,
@@ -91,11 +117,17 @@ fn saved_lsi_projects_query_using_frozen_feature_weights() {
         vec![10, 1],
     )
     .unwrap();
-    let scores = loaded.transform(query.view(), &features, 1).unwrap();
+    let scores = loaded
+        .transform(query.view(), &features, loaded.context(), 1)
+        .unwrap();
     assert!((scores[0] - 1.5).abs() < 1e-12);
     let mut wrong_order = features;
     wrong_order.reverse();
-    assert!(loaded.transform(query.view(), &wrong_order, 1).is_err());
+    assert!(
+        loaded
+            .transform(query.view(), &wrong_order, loaded.context(), 1)
+            .is_err()
+    );
 }
 
 #[test]
@@ -112,6 +144,7 @@ fn projection_preserves_split_center_for_sparse_queries() {
     let model = ProjectionModel::fit_pca(
         reference.view(),
         features.clone(),
+        context(MatrixState::Normalized),
         SvdOptions {
             rank: 1,
             ..SvdOptions::default()
@@ -126,7 +159,9 @@ fn projection_preserves_split_center_for_sparse_queries() {
         vec![1e16],
     )
     .unwrap();
-    let alone = model.transform(single.view(), &features, 1).unwrap()[0];
+    let alone = model
+        .transform(single.view(), &features, model.context(), 1)
+        .unwrap()[0];
     assert_eq!(alone, -1.0);
     for (layout, ptr, index) in [
         (Layout::Csr, vec![0, 0, 1, 1, 2, 2], vec![0, 0]),
@@ -135,7 +170,135 @@ fn projection_preserves_split_center_for_sparse_queries() {
         let batch =
             SparseMatrix::<f64>::new(Shape::new(5, 1), layout, ptr, index, vec![1e16, 1e16 + 2.0])
                 .unwrap();
-        let scores = model.transform(batch.view(), &features, 5).unwrap();
+        let scores = model
+            .transform(batch.view(), &features, model.context(), 5)
+            .unwrap();
         assert_eq!(scores, [-1e16, alone, -1e16, 1.0, -1e16]);
+    }
+}
+
+#[test]
+fn projection_decode_checks_checksum_and_orthonormality_independently() {
+    use sha2::{Digest, Sha256};
+    let matrix = SparseMatrix::<f64>::new(
+        Shape::new(2, 1),
+        Layout::Csr,
+        vec![0, 1, 2],
+        vec![0, 0],
+        vec![10.0, 12.0],
+    )
+    .unwrap();
+    let model = ProjectionModel::fit_pca(
+        matrix.view(),
+        vec!["TP53".into()],
+        context(MatrixState::Normalized),
+        SvdOptions {
+            rank: 1,
+            ..SvdOptions::default()
+        },
+    )
+    .unwrap();
+    let mut bytes = Vec::new();
+    model.write(&mut bytes).unwrap();
+    let end = bytes.len() - 32;
+    // The last payload value is the loading of the only feature.
+    bytes[end - 8..end].copy_from_slice(&0.5_f64.to_le_bytes());
+    let decode = |model: &[u8]| {
+        ProjectionModel::read(model, model.len() as u64)
+            .unwrap_err()
+            .to_string()
+    };
+    assert!(decode(&bytes).contains("checksum mismatch"));
+    let checksum = Sha256::digest(&bytes[..end]);
+    bytes[end..].copy_from_slice(&checksum);
+    assert!(decode(&bytes).contains("orthonormal"));
+}
+
+#[test]
+fn projection_cli_persists_and_applies_pca_and_lsi_models() {
+    use std::process::Command;
+
+    let dir = tempfile::tempdir().unwrap();
+    let training = dir.path().join("training.mtx");
+    let query = dir.path().join("query.mtx");
+    let features = dir.path().join("features.txt");
+    let alternate_features = dir.path().join("alternate.txt");
+    std::fs::write(&features, "one\ntwo\n").unwrap();
+    std::fs::write(&alternate_features, "two\none\n").unwrap();
+    std::fs::write(
+        &training,
+        "%%MatrixMarket matrix coordinate integer general\n3 2 3\n1 1 20\n2 2 2\n3 2 2\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &query,
+        "%%MatrixMarket matrix coordinate integer general\n1 2 2\n1 1 10\n1 2 1\n",
+    )
+    .unwrap();
+    for (command, state, profile, expected) in [
+        ("fit-pca", "normalized", Vec::new(), 3.34995854037363),
+        ("fit-lsi", "counts", vec!["--profile", "signac-4"], 1.5),
+    ] {
+        let model = dir.path().join(format!("{command}.kmp"));
+        let execute = |name, source, ids, input_state, annotation| {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_kira-matrix"));
+            cmd.arg(name)
+                .arg("--input")
+                .arg(source)
+                .arg("--feature-ids")
+                .arg(ids)
+                .arg("--model")
+                .arg(&model)
+                .args([
+                    "--observations",
+                    "rows",
+                    "--annotation-release",
+                    annotation,
+                    "--model-feature-type",
+                    "Gene Expression",
+                    "--input-state",
+                    input_state,
+                ]);
+            if name != "project" {
+                cmd.args(["--rank", "1"]).args(&profile);
+            }
+            cmd.output().unwrap()
+        };
+        let fitted = execute(command, &training, &features, state, "GRCh38");
+        assert!(
+            fitted.status.success(),
+            "{}",
+            String::from_utf8_lossy(&fitted.stderr)
+        );
+        let before = std::fs::read(&model).unwrap();
+        assert!(
+            !execute(command, &training, &features, state, "GRCh38")
+                .status
+                .success()
+        );
+        assert_eq!(std::fs::read(&model).unwrap(), before);
+
+        for (ids, query_state, annotation) in [
+            (&alternate_features, state, "GRCh38"),
+            (&features, state, "GRCh37"),
+            (&features, "fractional-counts", "GRCh38"),
+        ] {
+            let bad = execute("project", &query, ids, query_state, annotation);
+            assert!(!bad.status.success());
+            assert!(bad.stdout.is_empty());
+        }
+        let projected = execute("project", &query, &features, state, "GRCh38");
+        assert!(
+            projected.status.success(),
+            "{}",
+            String::from_utf8_lossy(&projected.stderr)
+        );
+        let stdout = String::from_utf8(projected.stdout).unwrap();
+        let (identifier, score) = stdout.trim().split_once('\t').unwrap();
+        assert_eq!(identifier, "0");
+        assert!(
+            (score.parse::<f64>().unwrap() - expected).abs() < 1e-12,
+            "{stdout}"
+        );
     }
 }

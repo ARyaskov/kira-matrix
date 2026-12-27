@@ -225,7 +225,12 @@ where
             )?;
         }
         #[cfg(not(feature = "linalg"))]
-        Command::Pca(_) | Command::Svd(_) | Command::Lsi { .. } => {
+        Command::Pca(_)
+        | Command::Svd(_)
+        | Command::Lsi { .. }
+        | Command::FitPca { .. }
+        | Command::FitLsi { .. }
+        | Command::Project(_) => {
             return Err("decomposition requires the linalg build feature".into());
         }
         #[cfg(feature = "linalg")]
@@ -263,6 +268,78 @@ where
                 kira_matrix::lsi(matrix, *scale, weighting(*profile), options)?
             };
             write_decomposition(stdout, &result, None, decomposition)?;
+        }
+        #[cfg(feature = "linalg")]
+        Command::FitPca { fit } | Command::FitLsi { fit, .. } => {
+            let input = &fit.decomposition.input;
+            let matrix = kira_matrix::observations_as_rows(matrix, observations.into());
+            let features = projection_features(input)?;
+            let context = projection_context(cli, &fit.annotation)?;
+            if fit.decomposition.allow_unconverged {
+                return Err("model fitting requires convergence".into());
+            }
+            let options = svd_options(&fit.decomposition);
+            let model = match cli.command {
+                Command::FitLsi { scale, profile, .. } => kira_matrix::ProjectionModel::fit_lsi(
+                    matrix,
+                    features.clone(),
+                    context,
+                    scale,
+                    weighting(profile),
+                    options,
+                )?,
+                _ => kira_matrix::ProjectionModel::fit_pca(
+                    matrix,
+                    features.clone(),
+                    context,
+                    options,
+                )?,
+            };
+            save_projection(&model, &fit.model)?;
+            let training = model.training();
+            let _ = fit.decomposition.diagnostics.set(DecompositionDiagnostics {
+                converged: true,
+                power_iterations: training.power_iterations,
+                managed_bytes: training.managed_bytes,
+                residual_tolerance_met: true,
+                orthogonality_tolerance_met: true,
+                max_relative_residual: training
+                    .relative_residuals
+                    .iter()
+                    .copied()
+                    .fold(0.0, f64::max),
+                orthogonality_error: training
+                    .left_orthogonality_error
+                    .max(training.right_orthogonality_error),
+            });
+        }
+        #[cfg(feature = "linalg")]
+        Command::Project(project) => {
+            let matrix = kira_matrix::observations_as_rows(matrix, observations.into());
+            let features = projection_features(&project.input)?;
+            let context = projection_context(cli, &project.annotation)?;
+            let file = File::open(&project.model)?;
+            let model_bytes = file.metadata()?.len();
+            let model = kira_matrix::ProjectionModel::read(
+                BufReader::new(file),
+                model_bytes.min(project.max_model_bytes),
+            )?;
+            let scores = model.transform(
+                matrix,
+                features,
+                &context,
+                project.max_score_values.min(cli.max_entries),
+            )?;
+            for (row, values) in scores
+                .chunks_exact(model.singular_values().len())
+                .enumerate()
+            {
+                write!(stdout, "{row}")?;
+                for value in values {
+                    write!(stdout, "\t{value}")?;
+                }
+                writeln!(stdout)?;
+            }
         }
         Command::Log1p(output) => save_derived(
             output,
@@ -428,6 +505,62 @@ pub(super) fn observation_axis_name(axis: Direction) -> &'static str {
         Direction::Rows => "rows",
         Direction::Columns => "columns",
     }
+}
+
+#[cfg(feature = "linalg")]
+fn projection_features(input: &Input) -> Result<&Vec<String>, Box<dyn Error>> {
+    Ok(input
+        .resolved_features
+        .get()
+        .ok_or("projection requires embedded feature IDs or --feature-ids in matrix order")?)
+}
+
+#[cfg(feature = "linalg")]
+fn projection_context(
+    cli: &Cli,
+    annotation: &ProjectionAnnotation,
+) -> Result<kira_matrix::ProjectionContext, Box<dyn Error>> {
+    use kira_matrix::MatrixState;
+
+    if cli
+        .command
+        .input()
+        .feature_type
+        .as_deref()
+        .is_some_and(|filter| filter != "all" && filter != annotation.model_feature_type)
+    {
+        return Err("model feature type differs from the selected input feature type".into());
+    }
+    let input_state = match cli.input_state.ok_or("projection requires --input-state")? {
+        Scale::Counts => MatrixState::Counts,
+        Scale::FractionalCounts => MatrixState::FractionalCounts,
+        Scale::Normalized => MatrixState::Normalized,
+        Scale::LogTransformed => MatrixState::LogTransformed,
+        Scale::Standardized => MatrixState::Standardized,
+        Scale::Binary => MatrixState::Binary,
+    };
+    Ok(kira_matrix::ProjectionContext {
+        annotation_release: annotation.annotation_release.clone(),
+        feature_type: annotation.model_feature_type.clone(),
+        input_state,
+    })
+}
+
+#[cfg(feature = "linalg")]
+fn save_projection(model: &kira_matrix::ProjectionModel, path: &Path) -> CliResult {
+    let parent = path
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    {
+        let mut writer = BufWriter::new(file.as_file_mut());
+        model.write(&mut writer)?;
+        writer.flush()?;
+    }
+    file.as_file().sync_all()?;
+    file.persist_noclobber(path)?;
+    Ok(())
 }
 
 #[cfg(feature = "linalg")]

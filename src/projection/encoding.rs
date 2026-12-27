@@ -1,9 +1,47 @@
+use sha2::{Digest, Sha256};
+
 use super::*;
 use crate::capacity;
 
-const MAGIC: &[u8; 8] = b"KIRAPRJ1";
+const MAGIC: &[u8; 8] = b"KIRAPRJ2";
+const CHECKSUM_BYTES: u64 = 32;
 
-pub(super) fn write(model: &ProjectionModel, mut output: impl Write) -> io::Result<()> {
+struct WithChecksum<T> {
+    inner: T,
+    checksum: Sha256,
+}
+
+impl<T> WithChecksum<T> {
+    fn new(inner: T) -> Self {
+        Self {
+            inner,
+            checksum: Sha256::new(),
+        }
+    }
+}
+
+impl<T: Read> Read for WithChecksum<T> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let bytes = self.inner.read(buffer)?;
+        self.checksum.update(&buffer[..bytes]);
+        Ok(bytes)
+    }
+}
+
+impl<T: Write> Write for WithChecksum<T> {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        let bytes = self.inner.write(buffer)?;
+        self.checksum.update(&buffer[..bytes]);
+        Ok(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+pub(super) fn write(model: &ProjectionModel, output: impl Write) -> io::Result<()> {
+    let mut output = WithChecksum::new(output);
     output.write_all(MAGIC)?;
     let kind = match &model.preprocessing {
         ProjectionPreprocessing::Pca(_) => 0,
@@ -18,11 +56,40 @@ pub(super) fn write(model: &ProjectionModel, mut output: impl Write) -> io::Resu
     output.write_all(&[kind])?;
     put_u64(&mut output, model.features.len() as u64)?;
     put_u64(&mut output, model.singular_values.len() as u64)?;
+    put_context(&mut output, &model.context)?;
+    let training = &model.training;
+    let options = training.options;
+    for number in [
+        options.oversampling as u64,
+        options.power_iterations as u64,
+        options.max_power_iterations.unwrap_or(0) as u64,
+        options.projected_iterations as u64,
+        options.seed,
+        options.memory_bytes as u64,
+        training.observations,
+        training.power_iterations as u64,
+        training.managed_bytes as u64,
+    ] {
+        put_u64(&mut output, number)?;
+    }
+    output.write_all(&[
+        u8::from(options.allow_unconverged),
+        u8::from(options.max_power_iterations.is_some()),
+    ])?;
+    put_values(
+        &mut output,
+        &[
+            options.tolerance,
+            training.left_orthogonality_error,
+            training.right_orthogonality_error,
+        ],
+    )?;
     for id in &model.features {
-        put_u64(&mut output, id.len() as u64)?;
-        output.write_all(id.as_bytes())?;
+        put_text(&mut output, id)?;
     }
     put_values(&mut output, &model.singular_values)?;
+    put_values(&mut output, &training.residual_norms)?;
+    put_values(&mut output, &training.relative_residuals)?;
     match &model.preprocessing {
         ProjectionPreprocessing::Pca(centers) => {
             for center in centers {
@@ -34,11 +101,15 @@ pub(super) fn write(model: &ProjectionModel, mut output: impl Write) -> io::Resu
             put_values(&mut output, model.idf())?;
         }
     }
-    put_values(&mut output, &model.loadings)
+    put_values(&mut output, &model.loadings)?;
+    output.inner.write_all(&output.checksum.finalize())
 }
 
 pub(super) fn read(mut input: impl Read, max_bytes: u64) -> io::Result<ProjectionModel> {
-    let mut bounded = (&mut input).take(max_bytes);
+    let payload_limit = max_bytes
+        .checked_sub(CHECKSUM_BYTES)
+        .ok_or_else(|| invalid("projection exceeds input byte limit"))?;
+    let mut bounded = WithChecksum::new(&mut input).take(payload_limit);
     let mut header = [0; 8];
     bounded.read_exact(&mut header)?;
     if &header != MAGIC {
@@ -60,6 +131,61 @@ pub(super) fn read(mut input: impl Read, max_bytes: u64) -> io::Result<Projectio
     if rank == 0 || rank > features {
         return Err(invalid("projection rank must fit the feature count"));
     }
+    let context = get_context(&mut bounded)?;
+    if profile.is_some()
+        && !matches!(
+            context.input_state,
+            MatrixState::Counts | MatrixState::FractionalCounts
+        )
+    {
+        return Err(invalid("LSI projection input state must represent counts"));
+    }
+    let oversampling = to_usize(get_u64(&mut bounded)?)?;
+    let initial_iterations = to_usize(get_u64(&mut bounded)?)?;
+    let max_power_iterations = get_u64(&mut bounded)?;
+    let projected_iterations = to_usize(get_u64(&mut bounded)?)?;
+    let seed = get_u64(&mut bounded)?;
+    let memory_bytes = to_usize(get_u64(&mut bounded)?)?;
+    let observations = get_u64(&mut bounded)?;
+    let power_iterations = to_usize(get_u64(&mut bounded)?)?;
+    let managed_bytes = to_usize(get_u64(&mut bounded)?)?;
+    let mut flags = [0; 2];
+    bounded.read_exact(&mut flags)?;
+    let max_power_iterations = match flags[1] {
+        0 if max_power_iterations == 0 => None,
+        1 => Some(to_usize(max_power_iterations)?),
+        _ => return Err(invalid("invalid projection iteration limit encoding")),
+    };
+    let tolerance = get_f64(&mut bounded)?;
+    let left_orthogonality_error = get_f64(&mut bounded)?;
+    let right_orthogonality_error = get_f64(&mut bounded)?;
+    if observations < rank
+        || (profile.is_none() && observations < 2)
+        || projected_iterations == 0
+        || power_iterations < initial_iterations
+        || power_iterations > max_power_iterations.unwrap_or(initial_iterations.max(32))
+        || managed_bytes > memory_bytes
+        || flags[0] > 1
+        || tolerance <= 0.0
+        || left_orthogonality_error < 0.0
+        || right_orthogonality_error < 0.0
+    {
+        return Err(invalid(
+            "invalid projection training parameters or diagnostics",
+        ));
+    }
+    let rank_usize = to_usize(rank)?;
+    let options = SvdOptions {
+        rank: rank_usize,
+        oversampling,
+        power_iterations: initial_iterations,
+        max_power_iterations,
+        allow_unconverged: flags[0] == 1,
+        projected_iterations,
+        seed,
+        tolerance,
+        memory_bytes,
+    };
     let loadings = features
         .checked_mul(rank)
         .ok_or_else(|| invalid("projection dimensions overflow"))?;
@@ -69,7 +195,7 @@ pub(super) fn read(mut input: impl Read, max_bytes: u64) -> io::Result<Projectio
         features.checked_mul(2)
     };
     let numeric_bytes = preprocessing_values
-        .and_then(|values| values.checked_add(rank))
+        .and_then(|values| values.checked_add(rank.checked_mul(3)?))
         .and_then(|values| values.checked_add(loadings))
         .and_then(|values| values.checked_mul(8))
         .ok_or_else(|| invalid("projection model size overflow"))?;
@@ -84,20 +210,23 @@ pub(super) fn read(mut input: impl Read, max_bytes: u64) -> io::Result<Projectio
     let features_usize = to_usize(features)?;
     let mut labels = capacity(features_usize).map_err(invalid)?;
     for _ in 0..features {
-        let length = get_u64(&mut labels_reader)?;
-        if length == 0 || length > labels_reader.limit() {
-            return Err(invalid("projection feature ID exceeds input byte limit"));
-        }
-        let mut bytes = filled(to_usize(length)?, 0).map_err(invalid)?;
-        labels_reader.read_exact(&mut bytes)?;
-        labels.push(String::from_utf8(bytes).map_err(invalid)?);
+        labels.push(get_text(&mut labels_reader)?);
     }
     validate_features(&labels, features).map_err(invalid)?;
-    let singular_values = get_values(&mut bounded, to_usize(rank)?)?;
+    let singular_values = get_values(&mut bounded, rank_usize)?;
     if singular_values.iter().any(|value| *value < 0.0)
         || singular_values.windows(2).any(|pair| pair[0] < pair[1])
     {
         return Err(invalid("expected descending nonnegative singular values"));
+    }
+    let residual_norms = get_values(&mut bounded, rank_usize)?;
+    let relative_residuals = get_values(&mut bounded, rank_usize)?;
+    if residual_norms
+        .iter()
+        .chain(&relative_residuals)
+        .any(|value| *value < 0.0)
+    {
+        return Err(invalid("invalid projection residual"));
     }
     let preprocessing = if let Some(profile) = profile {
         let scale = get_f64(&mut bounded)?;
@@ -120,15 +249,88 @@ pub(super) fn read(mut input: impl Read, max_bytes: u64) -> io::Result<Projectio
         ProjectionPreprocessing::Pca(centers)
     };
     let loadings = get_values(&mut bounded, to_usize(loadings)?)?;
+    let expected = bounded.into_inner().checksum.finalize();
+    let mut checksum = [0; CHECKSUM_BYTES as usize];
+    input.read_exact(&mut checksum)?;
+    if expected.as_slice() != checksum {
+        return Err(invalid("projection checksum mismatch"));
+    }
     if input.read(&mut [0])? != 0 {
         return Err(invalid("trailing bytes after projection model"));
     }
+    let gram_error = crate::decomposition::orthogonality_error(&loadings, rank_usize);
+    if !gram_error.is_finite() || gram_error > (1e-8 * (rank as f64).sqrt()).min(1e-3) {
+        return Err(invalid("projection loadings are not orthonormal"));
+    }
     Ok(ProjectionModel {
         features: labels,
+        context,
+        training: ProjectionTraining {
+            options,
+            observations,
+            power_iterations,
+            managed_bytes,
+            residual_norms,
+            relative_residuals,
+            left_orthogonality_error,
+            right_orthogonality_error,
+        },
         preprocessing,
         singular_values,
         loadings,
     })
+}
+
+fn put_context(output: &mut impl Write, context: &ProjectionContext) -> io::Result<()> {
+    let state = match context.input_state {
+        MatrixState::Counts => 0,
+        MatrixState::FractionalCounts => 1,
+        MatrixState::Normalized => 2,
+        MatrixState::LogTransformed => 3,
+        MatrixState::Standardized => 4,
+        MatrixState::Binary => 5,
+        MatrixState::General => 6,
+    };
+    output.write_all(&[state])?;
+    put_text(output, &context.annotation_release)?;
+    put_text(output, &context.feature_type)
+}
+
+fn get_context(input: &mut io::Take<impl Read>) -> io::Result<ProjectionContext> {
+    let mut state = [0];
+    input.read_exact(&mut state)?;
+    let input_state = match state[0] {
+        0 => MatrixState::Counts,
+        1 => MatrixState::FractionalCounts,
+        2 => MatrixState::Normalized,
+        3 => MatrixState::LogTransformed,
+        4 => MatrixState::Standardized,
+        5 => MatrixState::Binary,
+        6 => MatrixState::General,
+        _ => return Err(invalid("unknown projection input state")),
+    };
+    let context = ProjectionContext {
+        annotation_release: get_text(input)?,
+        feature_type: get_text(input)?,
+        input_state,
+    };
+    context.validate().map_err(invalid)?;
+    Ok(context)
+}
+
+fn put_text(output: &mut impl Write, text: &str) -> io::Result<()> {
+    put_u64(output, text.len() as u64)?;
+    output.write_all(text.as_bytes())
+}
+
+fn get_text(input: &mut io::Take<impl Read>) -> io::Result<String> {
+    let length = get_u64(input)?;
+    if length == 0 || length > input.limit() {
+        return Err(invalid("projection text exceeds input byte limit"));
+    }
+    let mut bytes = filled(to_usize(length)?, 0).map_err(invalid)?;
+    input.read_exact(&mut bytes)?;
+    String::from_utf8(bytes).map_err(invalid)
 }
 
 fn invalid(error: impl std::fmt::Display) -> io::Error {

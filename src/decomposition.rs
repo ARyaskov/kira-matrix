@@ -33,7 +33,7 @@ impl std::fmt::Display for PcaError {
 impl std::error::Error for PcaError {}
 
 /// Rank, oversampling and resource limits for deterministic subspace iteration.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SvdOptions {
     pub rank: usize,
     pub oversampling: usize,
@@ -416,7 +416,7 @@ fn reorthogonalize(panel: &mut [f64], width: usize, col: usize) -> f64 {
     column_norm(panel, width, col)
 }
 
-fn orthogonality_error(panel: &[f64], width: usize) -> f64 {
+pub(crate) fn orthogonality_error(panel: &[f64], width: usize) -> f64 {
     let mut error = 0.0_f64;
     for i in 0..width {
         for j in 0..width {

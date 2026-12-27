@@ -57,7 +57,9 @@ pub use dataset::{AnnotatedMatrix, AxisMetadata, MatrixLayer, MatrixState, Metad
 pub use decomposition::{PcaError, PcaResult, SvdOptions, TruncatedSvd, pca, truncated_svd};
 pub use operator::{Centered, MatrixOperator, Scaled};
 #[cfg(feature = "linalg")]
-pub use projection::{ProjectionModel, ProjectionPreprocessing};
+pub use projection::{
+    ProjectionContext, ProjectionModel, ProjectionPreprocessing, ProjectionTraining,
+};
 
 mod tfidf;
 pub use tfidf::{FeatureAxis, LabelledTfidf, TfidfModel, TfidfProfile, tfidf};

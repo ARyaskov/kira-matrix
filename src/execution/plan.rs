@@ -64,6 +64,9 @@ impl ExecutionPlan {
                         Command::Normalize { .. }
                             | Command::Tfidf { .. }
                             | Command::Pca(_)
+                            | Command::FitPca { .. }
+                            | Command::FitLsi { .. }
+                            | Command::Project(_)
                             | Command::Lsi { .. }
                     )
                 {

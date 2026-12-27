@@ -104,8 +104,29 @@ preprocessing steps to the query. Apply the same upstream transformations
 used on the reference and pass identical feature IDs in identical order.
 
 Use `ProjectionModel::write` and the byte-bounded `ProjectionModel::read` to
-persist a model and reload it independently. The binary format begins with
-`KIRAPRJ1`, including its format version. `transform` returns row-major
-component scores and accepts a limit on the number of returned values.
+persist a model and reload it independently. The version 2 format starts
+with `KIRAPRJ2` and ends with a SHA-256 checksum of the preceding bytes.
+Loading checks the checksum, the dimensions and the orthonormality of the
+feature loadings. Models include the training options, observed iteration
+count and diagnostics. `transform` returns row-major component scores and
+accepts a limit on the number of returned values. It requires a matching
+annotation release, feature type and input state.
+
+The CLI commands `fit-pca` and `fit-lsi` create a model at `--model PATH`.
+Provide `--annotation-release`, `--model-feature-type` and `--input-state`
+for both fitting and projection. For a matrix without embedded labels,
+supply `--feature-ids` with one feature ID per line in matrix order.
+The projection command emits one TSV record per observation, with its
+zero-based position followed by all component scores.
+
+```sh
+kira-matrix fit-pca --input reference.mtx --observations rows --feature-ids features.txt \
+  --input-state log-transformed --annotation-release GRCh38-GENCODE-49 \
+  --model-feature-type "Gene Expression" --model reference.kmp
+kira-matrix project --input query.mtx --observations rows --feature-ids features.txt \
+  --input-state log-transformed --annotation-release GRCh38-GENCODE-49 \
+  --model-feature-type "Gene Expression" --model reference.kmp > scores.tsv
+```
+
 Fitting a model requires a decomposition that satisfies the configured
 residual and orthogonality tolerances.

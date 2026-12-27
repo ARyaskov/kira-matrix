@@ -10,6 +10,9 @@ pub(super) fn needed(cli: &Cli) -> bool {
         || matches!(
             cli.command,
             Command::Pseudobulk { .. }
+                | Command::FitPca { .. }
+                | Command::FitLsi { .. }
+                | Command::Project(_)
                 | Command::Tfidf { idf: Some(_), .. }
                 | Command::Lsi { idf: Some(_), .. }
                 | Command::Add(_)
