@@ -2,9 +2,9 @@
 
 Use features-by-observations Matrix Market files. Record the dataset release
 and reference annotation alongside the JSON emitted by each run. The script
-checks every normalized coordinate against SciPy in blocks of 2048 columns.
-The reference loads the complete input, so a large run needs adequate RAM
-for SciPy even when the CLI is processing small blocks.
+checks every normalized coordinate against SciPy in configurable blocks.
+The eager reference loads the complete sparse input. For a column-ordered
+input use the bounded reference described below.
 
 ```sh
 python scripts/check_assays.py target/debug/kira-matrix rna pbmc3k/matrix.mtx
@@ -31,6 +31,37 @@ that reached the limit.
 Use the RNA profile for PBMC68k and large brain matrices, multimodal for
 Multiome and CITE-seq, spatial for Visium, panel for targeted matrices,
 and bulk for fractional assignments. Each profile checks numerical behavior
-on its input. Measure wall time and RSS separately with the workload runner.
-The normalization check alone cannot establish biological validity, assay
+on its input. The normalization check alone cannot establish biological validity, assay
 identity, or comparability of independent panels.
+
+The bounded reference mode accepts general integer or real coordinate files
+whose one-based column indices are nondecreasing. It validates ordering,
+coordinate bounds and record counts while building one sparse block at a
+time. Gzip files are decompressed while reading. Each block retains empty
+columns and is limited by both `--block-columns` and `--max-block-entries`.
+An unsorted input requires the eager reference or a separately sorted file.
+The ATAC decomposition check uses the eager reference and caps its dense
+subset at 512 features by 256 cells.
+
+```sh
+python scripts/check_assays.py target/debug/kira-matrix rna pbmc68k/matrix.mtx.gz \
+  --dataset PBMC68k --column-sorted --block-columns 1024
+python scripts/check_assays.py target/debug/kira-matrix rna brain-1.3m/matrix.mtx.gz \
+  --dataset Brain-1.3M --column-sorted --block-columns 1024
+python scripts/check_assays.py target/debug/kira-matrix panel targeted-rna/matrix.mtx.gz \
+  --dataset targeted-RNA --column-sorted
+```
+
+Use the corresponding original dataset files for these commands. The report
+includes the input checksum, number of visited observations and stored
+entries, largest normalized block, maximum numerical errors, elapsed
+time for all CLI normalization calls and total validation wall time.
+On Linux and macOS it reports high-water RSS for the Python process and
+the largest completed child process in this run.
+
+Add `--r-peer sce` or `--r-peer bpcells` to require the named independent
+R interoperability check. These checks use the labelled exchange fixture
+in `check_ecosystems.py`. They require the Scanpy validation environment and
+the requested R packages, and fail if a requested peer is unavailable.
+Run `python scripts/test_check_assays.py` to check the numerical comparator
+and bounded input reader with valid and malformed inputs.
