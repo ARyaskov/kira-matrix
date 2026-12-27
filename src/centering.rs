@@ -103,11 +103,14 @@ pub(crate) fn fit<T: ExactFloat, I: Index, P: Index>(
 }
 
 /// Centers stored entries directly for fully stored columns. Remaining
-/// columns use an implicit rank-one correction, preserving sparse storage.
+/// columns with zero origins use an implicit rank-one correction. For a split
+/// center with sparse query entries, visit only that column's implicit zeros
+/// separately so the subtraction at stored entries retains small deviations.
 pub(crate) struct SparseCentered<'a, 'c, T, I, P> {
     matrix: SparseView<'a, T, I, P>,
     centers: &'c [FeatureCenter],
     fully_stored: Vec<bool>,
+    has_sparse_split_center: bool,
 }
 
 impl<'a, 'c, T: ExactFloat, I: Index, P: Index> SparseCentered<'a, 'c, T, I, P> {
@@ -125,11 +128,20 @@ impl<'a, 'c, T: ExactFloat, I: Index, P: Index> SparseCentered<'a, 'c, T, I, P> 
         }
         let mut fully_stored = capacity(stored.len())?;
         fully_stored.extend(stored.into_iter().map(|count| count == shape.rows));
+        let has_sparse_split_center = centers
+            .iter()
+            .zip(&fully_stored)
+            .any(|(center, stored)| !*stored && center.origin != 0.0);
         Ok(Self {
             matrix,
             centers,
             fully_stored,
+            has_sparse_split_center,
         })
+    }
+
+    fn center_entries_directly(&self, column: usize) -> bool {
+        self.fully_stored[column] || self.centers[column].origin != 0.0
     }
 }
 
@@ -139,9 +151,12 @@ impl<T: ExactFloat, I: Index, P: Index> MatrixOperator for SparseCentered<'_, '_
     }
 
     fn workspace_bytes(&self, width: usize) -> Result<usize, Error> {
-        width
-            .checked_mul(size_of::<f64>())
-            .and_then(|bytes| bytes.checked_add(self.fully_stored.len()))
+        let column_bytes =
+            size_of::<bool>() + usize::from(self.has_sparse_split_center) * size_of::<usize>();
+        self.centers
+            .len()
+            .checked_mul(column_bytes)
+            .and_then(|bytes| bytes.checked_add(width.checked_mul(size_of::<f64>())?))
             .ok_or(Error::Overflow("PCA centering workspace"))
     }
 
@@ -158,22 +173,51 @@ impl<T: ExactFloat, I: Index, P: Index> MatrixOperator for SparseCentered<'_, '_
             return Ok(());
         }
         let kernel = kira_matrix_core::support::RowKernel::new()?;
-        for (row, col, value) in self.matrix.entries() {
-            let value = value.exact_f64()?;
-            let column = col as usize;
-            let weight = if self.fully_stored[column] {
-                self.centers[column].subtract_from(value)
+        let mut next_implicit = if self.has_sparse_split_center {
+            filled(self.centers.len(), 0_usize)?
+        } else {
+            Vec::new()
+        };
+        let mut add = |row: usize, column: usize, weight: f64| {
+            let (target, source) = if transpose {
+                (column, row)
             } else {
-                value
+                (row, column)
             };
-            let (target, source) = if transpose { (col, row) } else { (row, col) };
-            let source = source as usize * width;
-            let target = target as usize * width;
+            let source = source * width;
+            let target = target * width;
             kernel.add_scaled(
                 &mut output[target..target + width],
                 &input[source..source + width],
                 weight,
             );
+        };
+        for (row, col, value) in self.matrix.entries() {
+            let row = row as usize;
+            let column = col as usize;
+            let value = value.exact_f64()?;
+            let center = self.centers[column];
+            if !self.fully_stored[column] && center.origin != 0.0 {
+                // Both layouts visit each column's stored row indices in order.
+                for missing in next_implicit[column]..row {
+                    add(missing, column, center.subtract_from(0.0));
+                }
+                next_implicit[column] = row + 1;
+            }
+            let weight = if self.center_entries_directly(column) {
+                center.subtract_from(value)
+            } else {
+                value
+            };
+            add(row, column, weight);
+        }
+        for (column, first_missing) in next_implicit.into_iter().enumerate() {
+            let center = self.centers[column];
+            if !self.fully_stored[column] && center.origin != 0.0 {
+                for missing in first_missing..self.shape().rows as usize {
+                    add(missing, column, center.subtract_from(0.0));
+                }
+            }
         }
         let mut correction = filled(width, 0.0)?;
         if transpose {
@@ -181,13 +225,13 @@ impl<T: ExactFloat, I: Index, P: Index> MatrixOperator for SparseCentered<'_, '_
                 kernel.add_scaled(&mut correction, panel_row, 1.0);
             }
             for (col, panel_col) in output.chunks_exact_mut(width).enumerate() {
-                if !self.fully_stored[col] {
+                if !self.center_entries_directly(col) {
                     kernel.add_scaled(panel_col, &correction, -self.centers[col].mean());
                 }
             }
         } else {
             for (col, panel_col) in input.chunks_exact(width).enumerate() {
-                if !self.fully_stored[col] {
+                if !self.center_entries_directly(col) {
                     kernel.add_scaled(&mut correction, panel_col, -self.centers[col].mean());
                 }
             }

@@ -97,3 +97,45 @@ fn saved_lsi_projects_query_using_frozen_feature_weights() {
     wrong_order.reverse();
     assert!(loaded.transform(query.view(), &wrong_order, 1).is_err());
 }
+
+#[test]
+fn projection_preserves_split_center_for_sparse_queries() {
+    let reference = SparseMatrix::<f64>::new(
+        Shape::new(2, 1),
+        Layout::Csr,
+        vec![0, 1, 2],
+        vec![0, 0],
+        vec![1e16, 1e16 + 2.0],
+    )
+    .unwrap();
+    let features = vec!["feature".into()];
+    let model = ProjectionModel::fit_pca(
+        reference.view(),
+        features.clone(),
+        SvdOptions {
+            rank: 1,
+            ..SvdOptions::default()
+        },
+    )
+    .unwrap();
+    let single = SparseMatrix::<f64>::new(
+        Shape::new(1, 1),
+        Layout::Csr,
+        vec![0, 1],
+        vec![0],
+        vec![1e16],
+    )
+    .unwrap();
+    let alone = model.transform(single.view(), &features, 1).unwrap()[0];
+    assert_eq!(alone, -1.0);
+    for (layout, ptr, index) in [
+        (Layout::Csr, vec![0, 0, 1, 1, 2, 2], vec![0, 0]),
+        (Layout::Csc, vec![0, 2], vec![1, 3]),
+    ] {
+        let batch =
+            SparseMatrix::<f64>::new(Shape::new(5, 1), layout, ptr, index, vec![1e16, 1e16 + 2.0])
+                .unwrap();
+        let scores = model.transform(batch.view(), &features, 5).unwrap();
+        assert_eq!(scores, [-1e16, alone, -1e16, 1.0, -1e16]);
+    }
+}
