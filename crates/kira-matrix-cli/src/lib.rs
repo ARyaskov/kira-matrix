@@ -300,6 +300,9 @@ pub struct Input {
     /// Allow a prefixed 10x matrix to use verified shared annotations.
     #[arg(long)]
     pub shared_labels: bool,
+    /// Accept absent measurements as zero only for a documented dense export.
+    #[arg(long)]
+    pub missing_as_zero: bool,
     /// AnnData matrix selection. Use X, raw/X or a named layer.
     #[arg(long)]
     pub layer: Option<String>,

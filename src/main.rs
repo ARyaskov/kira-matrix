@@ -116,8 +116,8 @@ fn run(cli: &Cli, stdout: &mut impl Write) -> CliResult {
         requested => requested,
     };
 
-    if input.shared_labels && !matches!(format, InputFormat::ScioF32) {
-        return Err("--shared-labels requires a single-cell reader".into());
+    if (input.shared_labels || input.missing_as_zero) && !matches!(format, InputFormat::ScioF32) {
+        return Err("--shared-labels or --missing-as-zero requires a single-cell reader".into());
     }
     if cli.block_entries.is_some()
         && (!matches!(format, InputFormat::H5ad | InputFormat::Zarr)
@@ -687,6 +687,23 @@ fn run(cli: &Cli, stdout: &mut impl Write) -> CliResult {
             let reader = Reader::with_options(&input.input, options)
                 .with_shared_labels(input.shared_labels)
                 .with_limits(limits);
+            let reader = if input.missing_as_zero {
+                use kira_matrix::integration::kira_scio::{
+                    DenseOptions, DetectedFormat, MissingValuePolicy,
+                };
+                if !matches!(
+                    reader.detected_format()?,
+                    DetectedFormat::DenseTsvCsv | DetectedFormat::BdRhapsodyWta
+                ) {
+                    return Err("--missing-as-zero requires dense text".into());
+                }
+                reader.with_dense_options(DenseOptions {
+                    missing_values: MissingValuePolicy::TreatAsZero,
+                    ..Default::default()
+                })
+            } else {
+                reader
+            };
             execute(cli, scio(&reader.read_matrix()?)?, "genes-by-cells", stdout)
         }
         #[cfg(feature = "kira")]

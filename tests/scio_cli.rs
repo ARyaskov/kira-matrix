@@ -45,3 +45,28 @@ fn shared_mex_labels_require_consent_and_keep_provenance() {
     assert_eq!(m.provenance.feature_path, Some(f));
     assert_eq!(m.provenance.barcode_path, Some(b));
 }
+#[test]
+fn preserve_missing_separately_from_measured_zeros() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("table.tsv");
+    let text = "gene\tA\tB\nG1\t0\t2\nG2\t6\n";
+    fs::write(&file, text).unwrap();
+    assert!(
+        !run(&file, &["sum", "--input-format", "scio-f32"])
+            .status
+            .success()
+    );
+    assert_eq!(
+        run(
+            &file,
+            &["sum", "--input-format", "scio-f32", "--missing-as-zero"]
+        )
+        .stdout,
+        b"8\n"
+    );
+    let data = kira_matrix::integration::masked_table(text, '\t', 4).unwrap();
+    let mask = data.missing().unwrap().view();
+    assert!(mask.get(1, 1).unwrap());
+    assert!(!mask.get(0, 0).unwrap());
+    assert_eq!(data.primary().matrix.view().get(1, 0).unwrap(), 2.0);
+}
