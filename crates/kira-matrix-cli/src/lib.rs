@@ -338,6 +338,33 @@ pub struct Stack {
     /// Compare shared axis labels for AnnData. Bare matrices are positional.
     #[arg(long, value_enum)]
     pub join: Option<JoinMode>,
+    /// Use a text column on the shared axis from both inputs.
+    #[arg(long, conflicts_with_all = ["left_join_key", "right_join_key"])]
+    pub join_key: Option<String>,
+    /// Use this left-axis text column, with the right axis using its own key.
+    #[arg(long, requires = "right_join_key")]
+    pub left_join_key: Option<String>,
+    /// Use this right-axis text column, with the left axis using its own key.
+    #[arg(long, requires = "left_join_key")]
+    pub right_join_key: Option<String>,
+    /// Declare the left reference and annotation release.
+    #[arg(long, requires = "right_reference")]
+    pub left_reference: Option<String>,
+    /// Declare the right reference and annotation release.
+    #[arg(long, requires = "left_reference")]
+    pub right_reference: Option<String>,
+    /// Declare the left measurement unit, such as umi or reads.
+    #[arg(long, requires = "right_unit")]
+    pub left_unit: Option<String>,
+    /// Declare the right measurement unit, such as umi or reads.
+    #[arg(long, requires = "left_unit")]
+    pub right_unit: Option<String>,
+    /// Declare the left assay modality.
+    #[arg(long, requires = "right_feature_type")]
+    pub left_feature_type: Option<String>,
+    /// Declare the right assay modality.
+    #[arg(long, requires = "left_feature_type")]
+    pub right_feature_type: Option<String>,
     /// Inherit the left slot unless the right slot is explicit.
     #[arg(long)]
     pub right_layer: Option<String>,

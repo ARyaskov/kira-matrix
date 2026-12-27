@@ -362,7 +362,7 @@ fn concatenate_backed(
     block: std::num::NonZeroUsize,
     write: impl FnOnce(
         &mut dyn Write,
-        kira_matrix::ConcatenateOptions,
+        kira_matrix::ConcatenateOptions<'_>,
     ) -> Result<(), kira_matrix::BackedError>,
 ) -> CliResult {
     let output = &binary.output;
@@ -375,6 +375,16 @@ fn concatenate_backed(
         Axis::Columns
     };
     let options = kira_matrix::ConcatenateOptions {
+        keys: kira_matrix::JoinKeys {
+            left: binary
+                .join_key
+                .as_deref()
+                .or(binary.left_join_key.as_deref()),
+            right: binary
+                .join_key
+                .as_deref()
+                .or(binary.right_join_key.as_deref()),
+        },
         join: match binary.join.unwrap_or(JoinMode::Exact) {
             JoinMode::Exact => kira_matrix::Join::Exact,
             JoinMode::Inner => kira_matrix::Join::Inner,

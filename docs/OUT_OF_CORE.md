@@ -57,3 +57,18 @@ group accumulators and panels. Streamed output can exceed that size.
 `--block-entries` controls the read window. `--max-segments` limits axes.
 `--memory-bytes` controls managed decomposition workspace. These settings
 do not limit total process RSS or codec caches.
+
+For biological joins, point `--join-key` at a stable text ID column on the
+shared axis. Use `--left-join-key` and `--right-join-key` when the same
+namespace is recorded under different column names. For example, `vstack
+--join-key gene_ids` uses that column from each input's feature metadata.
+The axis index is the default, so verify that it contains the desired IDs
+before relying on it. Nulls and duplicate keys are rejected. A categorical
+text key is compared by its label and each input may use a different code
+ordering.
+
+Use paired `--left-reference` / `--right-reference`, `--left-unit` /
+`--right-unit`, and `--left-feature-type` / `--right-feature-type`
+declarations to assert a common reference and annotation release, measurement
+unit and assay modality. The command compares the declared values exactly.
+File content alone cannot verify these caller assertions.

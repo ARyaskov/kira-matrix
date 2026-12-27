@@ -450,8 +450,9 @@ pub fn concatenate_backed(
     right: (&Path, MatrixSlot<'_>),
     limits: ZarrLimits,
     writer: impl std::io::Write,
-    options: crate::ConcatenateOptions,
+    options: crate::ConcatenateOptions<'_>,
 ) -> Result<(), BackedError> {
+    options.keys.validate(options.join)?;
     let alignment = if options.join == crate::Join::Positional {
         None
     } else {
@@ -460,8 +461,14 @@ pub fn concatenate_backed(
             Axis::Columns => Axis::Rows,
         };
         crate::Alignment::new(
-            axis_labels(left.0, left.1, axis, limits.max_segments)?,
-            axis_labels(right.0, right.1, axis, limits.max_segments)?,
+            axis_keys(left.0, left.1, axis, options.keys.left, limits.max_segments)?,
+            axis_keys(
+                right.0,
+                right.1,
+                axis,
+                options.keys.right,
+                limits.max_segments,
+            )?,
             options.join,
             limits.max_segments,
         )?
@@ -600,6 +607,18 @@ pub fn axis_labels(
     axis: Axis,
     limit: usize,
 ) -> Result<Vec<String>, ZarrError> {
+    axis_keys(path, slot, axis, None, limit)
+}
+
+/// Reads text identifiers from an explicit axis column or from the axis index.
+/// Missing values and non-text identifier domains are rejected.
+pub fn axis_keys(
+    path: &Path,
+    slot: MatrixSlot<'_>,
+    axis: Axis,
+    key: Option<&str>,
+    limit: usize,
+) -> Result<Vec<String>, ZarrError> {
     let store = open(path)?;
     let group = match (slot, axis) {
         (_, Axis::Rows) => "/obs",
@@ -607,34 +626,66 @@ pub fn axis_labels(
         (_, Axis::Columns) => "/var",
     };
     let directory = Group::open(store.clone(), group)?;
-    let index = directory
-        .attributes()
-        .get("_index")
-        .and_then(Json::as_str)
-        .filter(|name| {
-            !name.is_empty() && !name.contains(['/', '\\', '\0']) && !matches!(*name, "." | "..")
-        })
-        .ok_or(Error::InvalidStructure("invalid Zarr axis index name"))?;
-    let path = format!("{group}/{index}");
-    let array = if let Ok(nullable) = Group::open(store.clone(), &path) {
-        if nullable
+    let key = match key {
+        Some(name) => name,
+        None => directory
+            .attributes()
+            .get("_index")
+            .and_then(Json::as_str)
+            .ok_or(Error::InvalidStructure("invalid Zarr axis index name"))?,
+    };
+    crate::alignment::validate_key_name(key)?;
+    read_text_key(store, &format!("{group}/{key}"), limit, true)
+}
+
+fn read_text_key(
+    store: Store,
+    path: &str,
+    limit: usize,
+    allow_categorical: bool,
+) -> Result<Vec<String>, ZarrError> {
+    let array = if let Ok(field) = Group::open(store.clone(), path) {
+        match field
             .attributes()
             .get("encoding-type")
             .and_then(Json::as_str)
-            != Some("nullable-string-array")
         {
-            return Err(Error::InvalidStructure("unsupported Zarr index encoding").into());
+            Some("nullable-string-array") => {
+                let values = Array::open(store.clone(), &format!("{path}/values"))?;
+                let mask = Array::open(store, &format!("{path}/mask"))?;
+                if vector_len(&values, limit)? != vector_len(&mask, limit)?
+                    || read_all::<bool>(&mask)?.contains(&true)
+                {
+                    return Err(
+                        Error::InvalidStructure("missing or misaligned Zarr axis key").into(),
+                    );
+                }
+                values
+            }
+            Some("categorical") if allow_categorical => {
+                let categories =
+                    read_text_key(store.clone(), &format!("{path}/categories"), limit, false)?;
+                let codes = Array::open(store, &format!("{path}/codes"))?;
+                let len = vector_len(&codes, limit)?;
+                if !matches!(value_dtype(&codes)?, DType::I32 | DType::I64) {
+                    return Err(
+                        Error::InvalidStructure("expected signed categorical axis codes").into(),
+                    );
+                }
+                let codes = if codes.data_type() == &data_type::int32() {
+                    read_all::<i32>(&codes)?
+                        .into_iter()
+                        .map(i64::from)
+                        .collect()
+                } else {
+                    read_values::<i64>(&codes, 0..len)?
+                };
+                return Ok(crate::alignment::decode_key_categories(&categories, codes)?);
+            }
+            _ => return Err(Error::InvalidStructure("unsupported Zarr axis key encoding").into()),
         }
-        let values = Array::open(store.clone(), &format!("{path}/values"))?;
-        let mask = Array::open(store, &format!("{path}/mask"))?;
-        if vector_len(&values, limit)? != vector_len(&mask, limit)?
-            || read_all::<bool>(&mask)?.contains(&true)
-        {
-            return Err(Error::InvalidStructure("missing or misaligned Zarr index").into());
-        }
-        values
     } else {
-        Array::open(store, &path)?
+        Array::open(store, path)?
     };
     vector_len(&array, limit)?;
     read_all::<String>(&array)

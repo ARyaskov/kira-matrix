@@ -41,7 +41,7 @@ mod alignment;
 #[cfg(any(feature = "hdf5", feature = "zarr"))]
 pub mod anndata;
 #[cfg(any(feature = "hdf5", feature = "zarr"))]
-pub use alignment::{Alignment, Join};
+pub use alignment::{Alignment, Join, JoinKeys};
 #[cfg(any(feature = "hdf5", feature = "zarr"))]
 mod backed;
 #[cfg(feature = "hdf5")]

@@ -1,5 +1,50 @@
 //! Alignment of the shared axis in an annotated concatenation.
 use crate::Error;
+
+/// Optional names of text columns to use in place of the AnnData indices.
+/// Both names must refer to identifiers in the same namespace.
+#[derive(Clone, Copy, Default)]
+pub struct JoinKeys<'a> {
+    pub left: Option<&'a str>,
+    pub right: Option<&'a str>,
+}
+
+impl JoinKeys<'_> {
+    pub(crate) fn validate(self, join: Join) -> Result<(), Error> {
+        if self.left.is_some() != self.right.is_some() {
+            return Err(Error::InvalidStructure("both join keys must be specified"));
+        }
+        if self.left.is_some() && join == Join::Positional {
+            return Err(Error::InvalidStructure("positional joins cannot use keys"));
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn validate_key_name(name: &str) -> Result<(), Error> {
+    if name.trim().is_empty() || name.contains(['/', '\\', '\0']) || matches!(name, "." | "..") {
+        return Err(Error::InvalidStructure("invalid AnnData axis key name"));
+    }
+    Ok(())
+}
+
+pub(crate) fn decode_key_categories(
+    categories: &[String],
+    codes: Vec<i64>,
+) -> Result<Vec<String>, Error> {
+    codes
+        .into_iter()
+        .map(|code| {
+            usize::try_from(code)
+                .ok()
+                .and_then(|index| categories.get(index))
+                .cloned()
+                .ok_or(Error::InvalidStructure(
+                    "missing or invalid categorical axis key",
+                ))
+        })
+        .collect()
+}
 use std::collections::HashMap;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

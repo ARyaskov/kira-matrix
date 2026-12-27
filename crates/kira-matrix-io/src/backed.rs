@@ -349,7 +349,7 @@ impl<T: Value> Backing<'_, T> {
         &self,
         right: &Self,
         mut writer: impl Write,
-        options: ConcatenateOptions,
+        options: ConcatenateOptions<'_>,
         alignment: Option<crate::Alignment>,
     ) -> Result<(), BackedError>
     where
@@ -360,6 +360,7 @@ impl<T: Value> Backing<'_, T> {
             block_entries,
             layout,
             join,
+            ..
         } = options;
         let (first, across) = axis.order(self.shape.rows, self.shape.cols);
         let (second, other_across) = axis.order(right.shape.rows, right.shape.cols);
@@ -735,8 +736,9 @@ pub struct ComputeLimits {
 
 /// Traversal requirements for concatenating two backed slots into Matrix Market.
 #[derive(Clone, Copy)]
-pub struct ConcatenateOptions {
+pub struct ConcatenateOptions<'a> {
     pub join: crate::Join,
+    pub keys: crate::JoinKeys<'a>,
     pub axis: Axis,
     pub block_entries: NonZeroUsize,
     pub layout: Option<Layout>,

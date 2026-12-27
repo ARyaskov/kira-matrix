@@ -389,8 +389,9 @@ pub fn concatenate_backed(
     right: (&Path, MatrixSlot<'_>),
     limits: H5adLimits,
     writer: impl std::io::Write,
-    options: crate::ConcatenateOptions,
+    options: crate::ConcatenateOptions<'_>,
 ) -> Result<(), BackedError> {
+    options.keys.validate(options.join)?;
     let alignment = if options.join == crate::Join::Positional {
         None
     } else {
@@ -399,8 +400,14 @@ pub fn concatenate_backed(
             Axis::Columns => Axis::Rows,
         };
         crate::Alignment::new(
-            axis_labels(left.0, left.1, axis, limits.max_segments)?,
-            axis_labels(right.0, right.1, axis, limits.max_segments)?,
+            axis_keys(left.0, left.1, axis, options.keys.left, limits.max_segments)?,
+            axis_keys(
+                right.0,
+                right.1,
+                axis,
+                options.keys.right,
+                limits.max_segments,
+            )?,
             options.join,
             limits.max_segments,
         )?
@@ -609,33 +616,75 @@ pub fn axis_labels(
     axis: crate::Axis,
     limit: usize,
 ) -> Result<Vec<String>, H5adError> {
+    axis_keys(path, slot, axis, None, limit)
+}
+
+/// Reads text identifiers from an explicit axis column or from the axis index.
+/// Missing values and non-text identifier domains are rejected.
+pub fn axis_keys(
+    path: &Path,
+    slot: MatrixSlot<'_>,
+    axis: Axis,
+    key: Option<&str>,
+    limit: usize,
+) -> Result<Vec<String>, H5adError> {
     let file = File::open(path)?;
     let name = match axis {
-        crate::Axis::Rows => "obs",
-        crate::Axis::Columns => slot.var_path(),
+        Axis::Rows => "obs",
+        Axis::Columns => slot.var_path(),
     };
     let group = file.group(name)?;
-    let index = string_attribute(&group, "_index")?;
-    if index.is_empty() || index.contains(['/', '\\', '\0']) || matches!(index.as_str(), "." | "..")
-    {
-        return Err(H5adError::Unsupported("invalid AnnData index dataset name"));
-    }
-    let dataset = if let Ok(nullable) = group.group(&index) {
-        if string_attribute(&nullable, "encoding-type")? != "nullable-string-array" {
-            return Err(H5adError::Unsupported("unsupported AnnData index encoding"));
+    let key = match key {
+        Some(name) => name.to_owned(),
+        None => string_attribute(&group, "_index")?,
+    };
+    crate::alignment::validate_key_name(&key)?;
+    read_text_key(&group, &key, limit, true)
+}
+
+fn read_text_key(
+    group: &Group,
+    key: &str,
+    limit: usize,
+    allow_categorical: bool,
+) -> Result<Vec<String>, H5adError> {
+    let dataset = if group.loc_info_by_name(key)?.loc_type == hdf5_metno::LocationType::Group {
+        let field = group.group(key)?;
+        match string_attribute(&field, "encoding-type")?.as_str() {
+            "nullable-string-array" => {
+                let values = field.dataset("values")?;
+                let mask = field.dataset("mask")?;
+                if vector_len(&values, limit)? != vector_len(&mask, limit)?
+                    || mask.read_raw::<bool>()?.contains(&true)
+                {
+                    return Err(H5adError::Unsupported(
+                        "missing or misaligned AnnData axis key",
+                    ));
+                }
+                values
+            }
+            "categorical" if allow_categorical => {
+                let categories = read_text_key(&field, "categories", limit, false)?;
+                let codes = field.dataset("codes")?;
+                vector_len(&codes, limit)?;
+                if !matches!(codes.dtype()?.to_descriptor()?, TypeDescriptor::Integer(_)) {
+                    return Err(H5adError::Unsupported(
+                        "expected signed categorical axis codes",
+                    ));
+                }
+                return Ok(crate::alignment::decode_key_categories(
+                    &categories,
+                    codes.read_raw::<i64>()?,
+                )?);
+            }
+            _ => {
+                return Err(H5adError::Unsupported(
+                    "unsupported AnnData axis key encoding",
+                ));
+            }
         }
-        let values = nullable.dataset("values")?;
-        let mask = nullable.dataset("mask")?;
-        if vector_len(&values, limit)? != vector_len(&mask, limit)?
-            || mask.read_raw::<bool>()?.contains(&true)
-        {
-            return Err(H5adError::Unsupported(
-                "missing or misaligned AnnData index",
-            ));
-        }
-        values
     } else {
-        group.dataset(&index)?
+        group.dataset(key)?
     };
     vector_len(&dataset, limit)?;
     let labels = match dataset.dtype()?.to_descriptor()? {
@@ -651,7 +700,7 @@ pub fn axis_labels(
             .collect(),
         _ => {
             return Err(H5adError::Unsupported(
-                "expected a variable-length text index",
+                "expected a variable-length text axis key",
             ));
         }
     };

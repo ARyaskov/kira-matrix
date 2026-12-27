@@ -156,7 +156,25 @@ pub(super) fn run(cli: &Cli, stdout: &mut impl Write) -> CliResult {
         if stack.left_state != stack.right_state {
             return Err("incompatible measurement states".into());
         }
-        if matches!(format, InputFormat::H5ad | InputFormat::Zarr) {
+        let annotated_inputs = matches!(format, InputFormat::H5ad | InputFormat::Zarr);
+        let has_keys = stack.join_key.is_some() || stack.left_join_key.is_some();
+        if has_keys && (!annotated_inputs || stack.join == Some(JoinMode::Positional)) {
+            return Err("join keys require a label-aligned AnnData join".into());
+        }
+        for (left, right, label) in [
+            (&stack.left_reference, &stack.right_reference, "references"),
+            (&stack.left_unit, &stack.right_unit, "measurement units"),
+            (
+                &stack.left_feature_type,
+                &stack.right_feature_type,
+                "feature types",
+            ),
+        ] {
+            if left != right || left.as_deref().is_some_and(|value| value.trim().is_empty()) {
+                return Err(format!("incompatible {label}").into());
+            }
+        }
+        if annotated_inputs {
             if stack
                 .right_layer
                 .as_deref()
