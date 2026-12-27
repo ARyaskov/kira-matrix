@@ -45,14 +45,29 @@ where
         if data.metadata.report.synthesized_gene_ids > 0
             && !input.positional
             && input.feature_ids.is_none()
-            && cli.provenance.is_none()
+            && identity::requires_labels(cli)
+            && !matches!(cli.command, Command::Pseudobulk { bundle: None, .. })
         {
             return Err("supply --feature-ids for an unlabelled feature axis".into());
         }
         if data.metadata.report.synthesized_gene_ids == 0 {
-            identity::bind(cli, &data.metadata.gene_ids, &data.metadata.barcodes)?;
+            input
+                .resolved_features
+                .set(data.metadata.gene_ids.clone())
+                .map_err(|_| "feature axis already assigned")?;
+        }
+        if data.metadata.report.synthesized_barcodes == 0 {
+            input
+                .resolved_observations
+                .set(data.metadata.barcodes.clone())
+                .map_err(|_| "observation axis already assigned")?;
         }
     }
+    identity::resolve(
+        cli,
+        scio(&data.matrix)?.shape(),
+        plan::observations(cli, Orientation::GenesByCells),
+    )?;
     if cli.command.reject_duplicates() && data.metadata.report.merged_duplicates != 0 {
         return Err("duplicate coordinates in single-cell input".into());
     }

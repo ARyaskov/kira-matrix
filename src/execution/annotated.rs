@@ -100,16 +100,9 @@ pub(super) fn validate_slot(
     .map_err(backed_error)
 }
 
-pub(super) fn read(
-    cli: &Cli,
-    backend: Backend,
-    plan: &ExecutionPlan,
-    stdout: &mut impl Write,
-) -> CliResult {
-    let input = cli.command.input();
-    macro_rules! access {
-        ($method:ident, $($arg:expr),* $(,)?) => {{
-            match backend {
+macro_rules! access_backend {
+        ($backend:expr,$method:ident, $($arg:expr),* $(,)?) => {{
+            match $backend {
                 #[cfg(feature="hdf5")]
                 Backend::H5ad => kira_matrix::h5ad::$method($($arg),*).map_err(kira_matrix::BackedError::from),
                 #[cfg(feature="zarr")]
@@ -117,23 +110,16 @@ pub(super) fn read(
             }
         }};
     }
+pub(super) fn resolve_axes(cli: &Cli, backend: Backend, plan: &ExecutionPlan) -> CliResult {
+    let input = cli.command.input();
     let limits = kira_matrix::SparseLimits {
-        max_entries: if plan.resources.block.is_some() {
-            cli.max_input_entries
-        } else {
-            cli.max_entries
-        },
+        max_entries: cli.max_input_entries,
         max_segments: cli.max_segments,
     };
-    if matches!(cli.command, Command::Layers(_)) {
-        for name in access!(layers, &input.input).map_err(backed_error)? {
-            writeln!(stdout, "{name}")?;
-        }
-        return Ok(());
-    }
     let slot = anndata_slot(input.layer.as_deref());
     if identity::needed(cli) {
-        let features = access!(
+        let features = access_backend!(
+            backend,
             axis_labels,
             &input.input,
             slot,
@@ -141,7 +127,8 @@ pub(super) fn read(
             cli.max_segments
         )
         .map_err(backed_error)?;
-        let obs = access!(
+        let obs = access_backend!(
+            backend,
             axis_labels,
             &input.input,
             slot,
@@ -150,6 +137,9 @@ pub(super) fn read(
         )
         .map_err(backed_error)?;
         identity::bind(cli, &features, &obs)?;
+        let shape = access_backend!(backend, sparse_shape, &input.input, slot, limits)
+            .map_err(backed_error)?;
+        identity::resolve(cli, shape, plan.axes.observations)?;
         if matches!(
             cli.command,
             Command::Pseudobulk {
@@ -157,9 +147,11 @@ pub(super) fn read(
                 ..
             }
         ) {
-            let types = access!(feature_types, &input.input, slot, cli.max_segments)
-                .map_err(backed_error)?;
-            let names = access!(
+            let types =
+                access_backend!(backend, feature_types, &input.input, slot, cli.max_segments)
+                    .map_err(backed_error)?;
+            let names = access_backend!(
+                backend,
                 variable_field,
                 &input.input,
                 slot,
@@ -184,38 +176,54 @@ pub(super) fn read(
             );
         }
     }
-    if let Command::Pseudobulk { labels, .. } = &cli.command {
-        if matches!(cli.observations, Some(Direction::Columns)) {
-            return Err("AnnData pseudobulk requires observations on rows".into());
+    Ok(())
+}
+
+pub(super) fn read(
+    cli: &Cli,
+    backend: Backend,
+    plan: &ExecutionPlan,
+    stdout: &mut impl Write,
+) -> CliResult {
+    let input = cli.command.input();
+    let limits = kira_matrix::SparseLimits {
+        max_entries: if plan.resources.block.is_some() {
+            cli.max_input_entries
+        } else {
+            cli.max_entries
+        },
+        max_segments: cli.max_segments,
+    };
+    if matches!(cli.command, Command::Layers(_)) {
+        for name in access_backend!(backend, layers, &input.input).map_err(backed_error)? {
+            writeln!(stdout, "{name}")?;
         }
-        labels
-            .set(
-                access!(
-                    axis_labels,
-                    &input.input,
-                    slot,
-                    Axis::Rows,
-                    cli.max_segments
-                )
-                .map_err(backed_error)?,
-            )
-            .map_err(|_| "duplicate axis assignment")?;
+        return Ok(());
     }
+    let slot = anndata_slot(input.layer.as_deref());
     if matches!(cli.command, Command::Obs(_) | Command::Var(_)) {
         let axis = if matches!(cli.command, Command::Obs(_)) {
             Axis::Rows
         } else {
             Axis::Columns
         };
-        for label in access!(axis_labels, &input.input, slot, axis, cli.max_segments)
-            .map_err(backed_error)?
+        for label in access_backend!(
+            backend,
+            axis_labels,
+            &input.input,
+            slot,
+            axis,
+            cli.max_segments
+        )
+        .map_err(backed_error)?
         {
             writeln!(stdout, "{label:?}")?;
         }
         return Ok(());
     }
     if matches!(cli.command, Command::Shape(_)) {
-        let shape = access!(sparse_shape, &input.input, slot, limits).map_err(backed_error)?;
+        let shape = access_backend!(backend, sparse_shape, &input.input, slot, limits)
+            .map_err(backed_error)?;
         writeln!(stdout, "{}\t{}", shape.rows, shape.cols)?;
         return Ok(());
     }
@@ -241,11 +249,18 @@ pub(super) fn read(
             ] {
                 let mut observed = Vec::new();
                 for (path, slot) in [(&input.input, slot), (&binary.right, right_slot)] {
-                    let values = access!(variable_field, path, slot, limits.max_segments, names)
-                        .map_err(backed_error)?;
+                    let values = access_backend!(
+                        backend,
+                        variable_field,
+                        path,
+                        slot,
+                        limits.max_segments,
+                        names
+                    )
+                    .map_err(backed_error)?;
                     if let Some(values) = values {
-                        let shape =
-                            access!(sparse_shape, path, slot, limits).map_err(backed_error)?;
+                        let shape = access_backend!(backend, sparse_shape, path, slot, limits)
+                            .map_err(backed_error)?;
                         if values.len() as u64 != shape.cols
                             || values
                                 .iter()
@@ -291,7 +306,8 @@ pub(super) fn read(
                 block,
                 backend,
                 |writer, options| {
-                    access!(
+                    access_backend!(
+                        backend,
                         concatenate_backed,
                         (&input.input, slot),
                         (binary.right.as_path(), right_slot),
@@ -305,13 +321,15 @@ pub(super) fn read(
         }
         if let Command::Select { output, rows, cols } = &cli.command {
             let options = selection_options(cli, rows, cols, block)?;
-            let result = access!(select_backed, &input.input, slot, limits, options)
-                .map_err(backed_error)?;
+            let result =
+                access_backend!(backend, select_backed, &input.input, slot, limits, options)
+                    .map_err(backed_error)?;
             return save_backed_result(output, result, cli.max_segments);
         }
         if let Command::Pseudobulk { output, .. } | Command::Aggregate { output, .. } = &cli.command
         {
-            let shape = access!(sparse_shape, &input.input, slot, limits).map_err(backed_error)?;
+            let shape = access_backend!(backend, sparse_shape, &input.input, slot, limits)
+                .map_err(backed_error)?;
             let observations = plan.axes.observations;
             check_axis_length(shape, observations, cli.max_segments)?;
             let design = grouping::resolve(
@@ -322,7 +340,8 @@ pub(super) fn read(
             let group_count = design.count;
             macro_rules! grouped {
                 ($method:ident) => {
-                    access!(
+                    access_backend!(
+                        backend,
                         $method,
                         &input.input,
                         slot,
@@ -352,9 +371,11 @@ pub(super) fn read(
             ..
         } = &cli.command
         {
-            let shape = access!(sparse_shape, &input.input, slot, limits).map_err(backed_error)?;
+            let shape = access_backend!(backend, sparse_shape, &input.input, slot, limits)
+                .map_err(backed_error)?;
             let right = read_dense_panel(right, shape, *right_columns, cli.max_entries)?;
-            let product = access!(
+            let product = access_backend!(
+                backend,
                 spmm_backed,
                 &input.input,
                 slot,
@@ -370,10 +391,19 @@ pub(super) fn read(
             return write_dense_panel(stdout, &product, *right_columns);
         }
         if let Command::Matvec { vector, .. } = &cli.command {
-            let shape = access!(sparse_shape, &input.input, slot, limits).map_err(backed_error)?;
-            let vector = read_reduction_vector(vector, shape, cli.max_segments)?;
-            let result = access!(matvec_backed, &input.input, slot, limits, &vector, block,)
+            let shape = access_backend!(backend, sparse_shape, &input.input, slot, limits)
                 .map_err(backed_error)?;
+            let vector = read_reduction_vector(vector, shape, cli.max_segments)?;
+            let result = access_backend!(
+                backend,
+                matvec_backed,
+                &input.input,
+                slot,
+                limits,
+                &vector,
+                block,
+            )
+            .map_err(backed_error)?;
             for value in result {
                 writeln!(stdout, "{value}")?;
             }
@@ -381,7 +411,8 @@ pub(super) fn read(
         }
         if let Command::Normalize { output, target_sum } = &cli.command {
             return normalize_backed(output, |writer, layout| {
-                access!(
+                access_backend!(
+                    backend,
                     normalize_backed,
                     &input.input,
                     slot,
@@ -397,10 +428,21 @@ pub(super) fn read(
             cli,
             block,
             stdout,
-            |axis, entries| access!(sum_backed, &input.input, slot, limits, axis, entries),
-            |options| access!(slice_backed, &input.input, slot, limits, options),
+            |axis, entries| {
+                access_backend!(
+                    backend,
+                    sum_backed,
+                    &input.input,
+                    slot,
+                    limits,
+                    axis,
+                    entries
+                )
+            },
+            |options| access_backend!(backend, slice_backed, &input.input, slot, limits, options),
             |axis, ddof, entries| {
-                access!(
+                access_backend!(
+                    backend,
                     moments_backed,
                     &input.input,
                     slot,
@@ -411,7 +453,8 @@ pub(super) fn read(
                 )
             },
             |writer, options| {
-                access!(
+                access_backend!(
+                    backend,
                     write_market_backed,
                     &input.input,
                     slot,
@@ -422,7 +465,8 @@ pub(super) fn read(
             },
         );
     }
-    let matrix = access!(read_sparse, &input.input, slot, limits).map_err(backed_error)?;
+    let matrix =
+        access_backend!(backend, read_sparse, &input.input, slot, limits).map_err(backed_error)?;
     execute_typed(cli, matrix, Orientation::ObservationsByVariables, stdout)
 }
 

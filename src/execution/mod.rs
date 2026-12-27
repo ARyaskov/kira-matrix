@@ -121,6 +121,16 @@ fn dispatch(cli: &Cli, plan: &ExecutionPlan, stdout: &mut impl Write) -> CliResu
     let input = cli.command.input();
     let format = plan.source.format;
     #[cfg(any(feature = "hdf5", feature = "zarr"))]
+    if identity::needed(cli) {
+        match format {
+            #[cfg(feature = "hdf5")]
+            InputFormat::H5ad => annotated::resolve_axes(cli, annotated::Backend::H5ad, plan)?,
+            #[cfg(feature = "zarr")]
+            InputFormat::Zarr => annotated::resolve_axes(cli, annotated::Backend::Zarr, plan)?,
+            _ => {}
+        }
+    }
+    #[cfg(any(feature = "hdf5", feature = "zarr"))]
     if let Some(state) = plan.measurement.state
         && matches!(format, InputFormat::H5ad | InputFormat::Zarr)
     {

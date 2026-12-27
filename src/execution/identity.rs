@@ -9,6 +9,7 @@ pub(super) fn needed(cli: &Cli) -> bool {
 
 pub(super) fn requires_labels(cli: &Cli) -> bool {
     cli.command.input().feature_ids.is_some()
+        || cli.command.input().observation_ids.is_some()
         || matches!(
             cli.command,
             Command::Pseudobulk { .. }
@@ -41,23 +42,81 @@ pub(super) fn bind(cli: &Cli, features: &[String], obs: &[String]) -> CliResult 
     Ok(())
 }
 
+/// Preserve whitespace and leading zeros. The numeric vector parser trims
+/// fields and imposes a much smaller line limit than metadata allows.
+pub(super) fn read_ids(path: &Path, n: u64) -> Result<Vec<String>, Box<dyn Error>> {
+    use std::io::Read;
+    let mut file = BufReader::new(File::open(path)?);
+    let mut ids = Vec::new();
+    const MAX: u64 = 1 << 20;
+    loop {
+        let mut line = String::new();
+        let bytes = file.by_ref().take(MAX + 1).read_line(&mut line)? as u64;
+        if bytes == 0 {
+            break;
+        }
+        if bytes > MAX || ids.len() as u64 >= n {
+            return Err("too many or oversized axis labels".into());
+        }
+        if line.ends_with('\n') {
+            line.pop();
+            if line.ends_with('\r') {
+                line.pop();
+            }
+        }
+        ids.try_reserve(1)?;
+        ids.push(line);
+    }
+    if ids.len() as u64 != n {
+        return Err("axis label count mismatch".into());
+    }
+    Ok(ids)
+}
+
 pub(super) fn resolve(cli: &Cli, shape: kira_matrix::Shape, obs: Direction) -> CliResult {
     let input = cli.command.input();
-    let (_, n) = Axis::from(obs).order(shape.rows, shape.cols);
-    if let Some(path) = &input.feature_ids {
-        let ids = read_lines::<String>(path, n)?;
-        FeatureAxis::new(ids.clone())?;
-        if let Some(actual) = input.resolved_features.get() {
-            if actual != &ids {
-                return Err("ordered feature IDs differ from embedded labels".into());
+    let (m, n) = Axis::from(obs).order(shape.rows, shape.cols);
+    if let Some(previous) = input.validated_axes.get() {
+        if *previous != (m, n) {
+            return Err("matrix shape changed after axis resolution".into());
+        }
+        return Ok(());
+    }
+    for (path, axis, len, name) in [
+        (&input.feature_ids, &input.resolved_features, n, "feature"),
+        (
+            &input.observation_ids,
+            &input.resolved_observations,
+            m,
+            "observation",
+        ),
+    ] {
+        if let Some(actual) = axis.get()
+            && actual.len() as u64 != len
+        {
+            return Err(format!("embedded {name} IDs differ from matrix dimensions").into());
+        }
+        if let Some(path) = path {
+            let ids = read_ids(path, len)?;
+            FeatureAxis::new(ids.clone())?;
+            if let Some(actual) = axis.get() {
+                if actual != &ids {
+                    return Err(format!("ordered {name} IDs differ from embedded labels").into());
+                }
+            } else {
+                axis.set(ids).map_err(|_| "axis already assigned")?;
             }
-        } else {
-            input
-                .resolved_features
-                .set(ids)
-                .map_err(|_| "feature axis already assigned")?;
         }
     }
+    check_operands(cli, obs)?;
+    input
+        .validated_axes
+        .set((m, n))
+        .map_err(|_| "axes already resolved".into())
+}
+
+fn check_operands(cli: &Cli, obs: Direction) -> CliResult {
+    let input = cli.command.input();
     let (row_ids, col_ids, product) = match &cli.command {
         Command::Add(b) | Command::Subtract(b) | Command::Multiply(b) => {
             (&b.right_row_ids, &b.right_column_ids, false)
@@ -79,9 +138,8 @@ pub(super) fn resolve(cli: &Cli, shape: kira_matrix::Shape, obs: Direction) -> C
     };
     let check = |path: &Option<std::path::PathBuf>, expected: Option<&Vec<String>>| -> CliResult {
         match (path, expected) {
-            (None, None) => Ok(()),
             (Some(path), Some(ids)) => {
-                let actual = FeatureAxis::new(read_lines(path, ids.len() as u64)?)?;
+                let actual = FeatureAxis::new(read_ids(path, ids.len() as u64)?)?;
                 if actual.ids() != ids {
                     return Err("right operand axis order differs".into());
                 }
@@ -119,7 +177,7 @@ pub(super) fn weights(
         .ok_or("external IDF requires feature IDs or --positional")?;
     let mut ids = Vec::new();
     let mut weights = Vec::new();
-    for line in read_lines::<String>(path, n)? {
+    for line in read_ids(path, n)? {
         let (id, v) = line
             .split_once('\t')
             .ok_or("expected feature ID and IDF weight separated by a tab")?;

@@ -196,3 +196,44 @@ fn labelled_operands_require_matching_barcodes_and_gene_ids() {
         assert_eq!(run.status.success(), valid, "{run:?}");
     }
 }
+
+#[test]
+fn bare_operands_require_explicit_matching_and_preserve_text_ids() {
+    use std::{fs, process::Command};
+    let d = tempfile::tempdir().unwrap();
+    let file = |s: &str| d.path().join(s);
+    fs::write(
+        file("a.mtx"),
+        "%%MatrixMarket matrix coordinate integer general\n1 1 1\n1 1 5\n",
+    )
+    .unwrap();
+    let run = |extra: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_kira-matrix"))
+            .current_dir(d.path())
+            .args([
+                "add", "--input", "a.mtx", "--right", "a.mtx", "--output", "out.mtx",
+            ])
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    assert!(!run(&[]).status.success());
+    assert!(run(&["--positional"]).status.success());
+    let id = format!(" 001{} ", "x".repeat(300));
+    fs::write(file("left"), format!("{id}\n")).unwrap();
+    let flags = [
+        "--feature-ids",
+        "left",
+        "--observation-ids",
+        "left",
+        "--right-row-ids",
+        "left",
+        "--right-column-ids",
+        "right",
+    ];
+    for (label, ok) in [(id.trim(), false), (id.as_str(), true)] {
+        fs::write(file("right"), format!("{label}\r\n")).unwrap();
+        let cmd = run(&flags);
+        assert_eq!(cmd.status.success(), ok, "{cmd:?}");
+    }
+}

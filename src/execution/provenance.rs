@@ -53,7 +53,10 @@ pub(super) fn capture(cli: &Cli, path: &Path) -> Result<Json, Box<dyn Error>> {
     }
     let mut files = BTreeMap::new();
     digest(&input.input, &mut files)?;
-    if let Some(ids) = &input.feature_ids {
+    for ids in [&input.feature_ids, &input.observation_ids]
+        .into_iter()
+        .flatten()
+    {
         digest(ids, &mut files)?;
     }
     match &cli.command {

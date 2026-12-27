@@ -273,6 +273,7 @@ fn cli_multiplication_and_fusion_use_the_numerical_core() {
         program
     };
     let product = invoke("spgemm")
+        .arg("--positional")
         .arg("--right")
         .arg(&input)
         .output()

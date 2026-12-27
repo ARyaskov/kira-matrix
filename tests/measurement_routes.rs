@@ -106,6 +106,7 @@ fn byte_budget_charges_operands_scratch_and_axis_buffers_before_publication() {
     };
     assert_eq!(run("6200", "sum", &[]).stdout, b"10\n");
     let args = [
+        "--positional",
         "--output",
         out.to_str().unwrap(),
         "--right",

@@ -568,6 +568,11 @@ pub struct Input {
     /// Ordered feature IDs. Must match embedded metadata when available.
     #[arg(long)]
     pub feature_ids: Option<PathBuf>,
+    /// Observation labels in matrix order, checked against embedded identifiers.
+    #[arg(long)]
+    pub observation_ids: Option<PathBuf>,
+    #[arg(skip)]
+    pub validated_axes: std::sync::OnceLock<(u64, u64)>,
     #[arg(skip)]
     pub resolved_features: std::sync::OnceLock<Vec<String>>,
     #[arg(skip)]

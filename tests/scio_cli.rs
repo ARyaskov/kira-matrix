@@ -196,7 +196,7 @@ fn repeated_symbols_do_not_replace_versioned_ids() {
     );
 }
 #[test]
-fn observation_axis_follows_source_and_can_be_overridden() {
+fn observation_axis_is_explicit_only_on_bare_matrices() {
     let d = tempfile::tempdir().unwrap();
     let p = d.path().join("matrix.mtx");
     let out = d.path().join("out.mtx");
@@ -208,7 +208,7 @@ fn observation_axis_follows_source_and_can_be_overridden() {
     for (format, axis, expected) in [
         ("scio-u64", None, "25\n75\n"),
         ("matrix-market", Some("columns"), "25\n75\n"),
-        ("scio-u64", Some("rows"), "10\n75\n"),
+        ("matrix-market", Some("rows"), "10\n75\n"),
     ] {
         let mut args = vec![
             "normalize",
@@ -702,5 +702,35 @@ fn checked_real_counts_reject_rounded_tokens_and_duplicate_totals() {
         );
         assert_eq!(result.status.success(), ok, "{values} {result:?}");
         assert_eq!(out.exists(), ok);
+    }
+}
+
+#[test]
+fn provenance_cannot_authorize_positional_operands() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = |s: &str| dir.path().join(s);
+    fs::write(
+        file("matrix.mtx"),
+        "%%MatrixMarket matrix coordinate integer general\n1 1 1\n1 1 2\n",
+    )
+    .unwrap();
+    for report in [false, true] {
+        let mut args = Command::new(env!("CARGO_BIN_EXE_kira-matrix"));
+        args.current_dir(dir.path()).args([
+            "add",
+            "--input",
+            "matrix.mtx",
+            "--input-format",
+            "scio-u64",
+            "--right",
+            "matrix.mtx",
+            "--output",
+            "sum.mtx",
+        ]);
+        if report {
+            args.args(["--provenance", "run.json"]);
+        }
+        assert!(!args.output().unwrap().status.success());
+        assert!(!file("sum.mtx").exists());
     }
 }

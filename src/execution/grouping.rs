@@ -43,11 +43,12 @@ pub(super) fn resolve(cli: &Cli, n: u64) -> Result<Design, Box<dyn Error>> {
             annotations: BTreeMap::new(),
         });
     };
+    let input = cli.command.input();
     let ordered;
-    let ids = match (labels.get(), cell_ids) {
+    let ids = match (labels.get().or(input.resolved_observations.get()), cell_ids) {
         (Some(ids), None) if !sample_key => ids,
         (Some(ids), Some(path)) if *sample_key => {
-            ordered = read_lines::<String>(path, n)?;
+            ordered = identity::read_ids(path, n)?;
             if ordered.len() != ids.len()
                 || ordered.iter().zip(ids).any(|(pair, barcode)| {
                     !pair.split_once('\t').is_some_and(|(sample, id)| {
@@ -65,7 +66,7 @@ pub(super) fn resolve(cli: &Cli, n: u64) -> Result<Design, Box<dyn Error>> {
             );
         }
         (None, Some(path)) => {
-            ordered = read_lines::<String>(path, n)?;
+            ordered = identity::read_ids(path, n)?;
             &ordered
         }
         _ => return Err("supply --cell-ids only for an unlabelled matrix".into()),

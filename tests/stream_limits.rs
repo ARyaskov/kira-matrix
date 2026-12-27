@@ -37,7 +37,7 @@ fn binary_results_share_one_entry_limit_and_allow_cancellation() {
     std::fs::write(&right, format!("{header}1 2 9\n")).unwrap();
     let run = |command: &str| {
         std::process::Command::new(env!("CARGO_BIN_EXE_kira-matrix"))
-            .args([command, "--input"])
+            .args([command, "--positional", "--input"])
             .arg(&left)
             .arg("--right")
             .arg(&right)
