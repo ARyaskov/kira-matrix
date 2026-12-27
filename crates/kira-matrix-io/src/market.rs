@@ -417,21 +417,7 @@ pub fn write_matrix_market<T: MarketValue, I: Index, P: Index>(
     Ok(())
 }
 
-/// A whole-file sum, with 128-bit integer accumulation for streaming input.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum StreamSum {
-    Integer(i128),
-    Real(f64),
-}
-
-impl std::fmt::Display for StreamSum {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Integer(value) => write!(f, "{value}"),
-            Self::Real(value) => write!(f, "{value}"),
-        }
-    }
-}
+pub use kira_matrix_core::WideSum as StreamSum;
 
 /// Reduces a general coordinate stream in constant managed memory. Coordinates
 /// must be strictly increasing in the specified traversal order. Duplicates

@@ -2,9 +2,11 @@
 
 use std::{collections::HashMap, io::Write, num::NonZeroUsize, ops::Range};
 
+use kira_matrix_core::support::ReductionVector;
+
 use crate::{
-    Axis, CooMatrix, DType, DuplicatePolicy, Error, ExactCast, Layout, Numeric, Shape,
-    SparseMatrix, Value, ZeroPolicy, filled, market::StreamSum,
+    Axis, CooMatrix, DuplicatePolicy, Error, ExactCast, Layout, Numeric, Shape, SparseMatrix,
+    Value, ZeroPolicy, filled, market::StreamSum,
 };
 
 pub type BackedError = Box<dyn std::error::Error + Send + Sync>;
@@ -12,7 +14,7 @@ pub type BackedError = Box<dyn std::error::Error + Send + Sync>;
 pub(crate) struct PreparedConcatenation<S> {
     pub left: S,
     pub right: S,
-    pub kind: DType,
+    pub kind: crate::DType,
     pub axes: crate::ConcatenationAxes,
     pub alignment: Option<crate::Alignment>,
 }
@@ -139,11 +141,7 @@ impl<T: Value> Backing<'_, T> {
         T: ExactCast,
     {
         let major = self.layout.major_len(self.shape)?;
-        let zero = if matches!(T::DTYPE, DType::F32 | DType::F64) {
-            StreamSum::Real(0.0)
-        } else {
-            StreamSum::Integer(0)
-        };
+        let zero = StreamSum::zero(T::DTYPE);
         if let Some(axis) = axis {
             let (length, _) = axis.order(self.shape.rows, self.shape.cols);
             let length =
@@ -154,13 +152,13 @@ impl<T: Value> Backing<'_, T> {
             let mut sums = filled(length, zero)?;
             self.visit(0..major, block, |row, col, value| {
                 let (index, _) = axis.order(row, col);
-                add(&mut sums[index as usize], value.numeric())
+                Ok(sums[index as usize].add_value(value.numeric())?)
             })?;
             Ok(BackedSums::Axis(sums))
         } else {
             let mut sum = zero;
             self.visit(0..major, block, |_, _, value| {
-                add(&mut sum, value.numeric())
+                Ok(sum.add_value(value.numeric())?)
             })?;
             Ok(BackedSums::Total(sum))
         }
@@ -216,42 +214,12 @@ impl<T: Value> Backing<'_, T> {
             return Err(Error::LimitExceeded("backed vector axis length").into());
         }
         let major = self.layout.major_len(self.shape)?;
-        if matches!(T::DTYPE, DType::F32 | DType::F64) {
-            let vector = vector
-                .iter()
-                .copied()
-                .map(f64::from_numeric)
-                .collect::<Result<Vec<_>, _>>()?;
-            let mut output = filled(rows, StreamSum::Real(0.0))?;
-            self.visit(0..major, block, |row, col, value| {
-                add(
-                    &mut output[row as usize],
-                    Numeric::Float(value.exact_f64()? * vector[col as usize]),
-                )
-            })?;
-            Ok(output)
-        } else {
-            let vector = vector
-                .iter()
-                .map(|value| match value {
-                    Numeric::Integer(number) => Ok(*number),
-                    Numeric::Float(_) => Err(Error::InvalidValue(
-                        "integer backed matrix requires an integer vector",
-                    )),
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            let mut output = filled(rows, StreamSum::Integer(0))?;
-            self.visit(0..major, block, |row, col, value| {
-                let Numeric::Integer(value) = value.numeric() else {
-                    return Err(Error::InvalidStructure("expected an integer matrix").into());
-                };
-                let product = value
-                    .checked_mul(vector[col as usize])
-                    .ok_or(Error::Overflow("backed integer multiplication"))?;
-                add(&mut output[row as usize], Numeric::Integer(product))
-            })?;
-            Ok(output)
-        }
+        let vector = ReductionVector::new(T::DTYPE, vector)?;
+        let mut output = filled(rows, StreamSum::zero(T::DTYPE))?;
+        self.visit(0..major, block, |row, col, value| {
+            Ok(output[row as usize].add_value(vector.product(col as usize, value.numeric())?)?)
+        })?;
+        Ok(output)
     }
 
     pub fn normalize_rows(
@@ -722,19 +690,6 @@ fn write_market_entry<T: crate::market::MarketValue>(
     } else {
         write!(writer, "{} {} ", row + 1, col + 1)?;
         value.write_token(writer)?;
-    }
-    Ok(())
-}
-
-fn add(sum: &mut StreamSum, value: Numeric) -> Result<(), BackedError> {
-    match (sum, value) {
-        (StreamSum::Integer(sum), Numeric::Integer(value)) => {
-            *sum = sum
-                .checked_add(value)
-                .ok_or(Error::Overflow("backed integer sum"))?
-        }
-        (StreamSum::Real(sum), Numeric::Float(value)) => *sum = Value::add(*sum, value)?,
-        _ => return Err(Error::InvalidStructure("inconsistent backed numeric dtype").into()),
     }
     Ok(())
 }

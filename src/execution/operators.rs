@@ -126,11 +126,11 @@ where
         Command::Sum(reduction) => {
             if let Some(axis) = reduction.axis {
                 check_axis_length(shape, axis, cli.max_segments)?;
-                for sum in matrix.sums_parallel(axis.into(), cli.threads)? {
+                for sum in matrix.sums_wide_parallel(axis.into(), cli.threads)? {
                     writeln!(stdout, "{sum}")?;
                 }
             } else {
-                writeln!(stdout, "{}", matrix.sum()?)?;
+                writeln!(stdout, "{}", matrix.sum_wide()?)?;
             }
         }
         Command::Nnz(_) => writeln!(stdout, "{}", matrix.nnz())?,
@@ -330,10 +330,8 @@ where
             write_dense_panel(stdout, &product, *right_columns)?;
         }
         Command::Matvec { vector, .. } => {
-            check_axis_length(shape, Direction::Rows, cli.max_segments)?;
-            check_axis_length(shape, Direction::Columns, cli.max_segments)?;
-            let values = read_lines::<T::Sum>(vector, shape.cols)?;
-            for result in kira_matrix::matvec(matrix, &values)? {
+            let values = read_reduction_vector(vector, shape, cli.max_segments)?;
+            for result in matrix.matvec_wide(&values)? {
                 writeln!(stdout, "{result}")?;
             }
         }

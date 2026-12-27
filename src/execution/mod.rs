@@ -719,6 +719,30 @@ fn check_axis_length(shape: kira_matrix::Shape, axis: Direction, limit: usize) -
     Ok(())
 }
 
+fn read_reduction_vector(
+    path: &Path,
+    shape: kira_matrix::Shape,
+    max_segments: usize,
+) -> Result<Vec<kira_matrix::Numeric>, Box<dyn Error>> {
+    struct VectorValue(kira_matrix::Numeric);
+    impl std::str::FromStr for VectorValue {
+        type Err = std::num::ParseFloatError;
+        fn from_str(text: &str) -> Result<Self, Self::Err> {
+            if let Ok(value) = text.parse::<i128>() {
+                Ok(Self(kira_matrix::Numeric::Integer(value)))
+            } else {
+                Ok(Self(kira_matrix::Numeric::Float(text.parse()?)))
+            }
+        }
+    }
+    check_axis_length(shape, Direction::Rows, max_segments)?;
+    check_axis_length(shape, Direction::Columns, max_segments)?;
+    Ok(read_lines::<VectorValue>(path, shape.cols)?
+        .into_iter()
+        .map(|value| value.0)
+        .collect())
+}
+
 fn read_lines<T: std::str::FromStr>(path: &Path, expected: u64) -> Result<Vec<T>, Box<dyn Error>> {
     use std::io::Read;
     let mut input = BufReader::new(File::open(path)?);

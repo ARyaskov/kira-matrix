@@ -7,6 +7,7 @@ mod number;
 mod operations;
 mod parallel;
 mod pipeline;
+mod reductions;
 mod spmm;
 mod statistics;
 
@@ -19,12 +20,16 @@ pub use matrix::{
 pub use number::{DType, Index, Value};
 pub use operations::{Axis, concatenate};
 pub use pipeline::{Transform, TransformPlan};
+pub use reductions::WideSum;
 pub use spmm::{spmm, spmm_parallel};
 pub use statistics::{ExactFloat, Moments};
 
 #[doc(hidden)]
 pub mod support {
-    pub use crate::{operations::selection_positions, spmm::RowKernel, statistics::Running};
+    pub use crate::{
+        operations::selection_positions, reductions::ReductionVector, spmm::RowKernel,
+        statistics::Running,
+    };
 }
 
 /// Errors returned by matrix constructors and numerical operations.

@@ -96,3 +96,11 @@ group accumulators and panels. Streamed output can exceed that size.
 `--block-entries` controls the read window. `--max-segments` limits axes.
 `--memory-bytes` controls managed decomposition workspace. These settings
 do not limit total process RSS or codec caches.
+
+## Reduction arithmetic
+
+The CLI uses checked signed 128-bit integers for integer sums and
+matrix-vector products in either execution mode. The input element type
+restricts stored values. It does not constrain the sign of the integer
+vector or limit an integer result to 64 bits. Both execution modes use
+64-bit floating-point accumulation for real matrices.
