@@ -144,15 +144,22 @@ impl<T: ExactCast, I: Index, P: Index> SparseView<'_, T, I, P> {
             (self.layout(), axis),
             (Layout::Csr, Axis::Rows) | (Layout::Csc, Axis::Columns)
         ) {
-            crate::parallel::for_each_chunk_mut(&mut sums, 1, workers, |start, output| {
-                for (major, sum) in (start..).zip(output) {
-                    let (_, values) = self.segment(major).expect("validated segment");
-                    for &value in values {
-                        sum.push(value.numeric())?;
+            crate::parallel::for_each_chunk_mut(
+                &mut sums,
+                1,
+                self.indptr(),
+                32_768,
+                workers,
+                |start, output| {
+                    for (major, sum) in (start..).zip(output) {
+                        let (_, values) = self.segment(major).expect("validated segment");
+                        for &value in values {
+                            sum.push(value.numeric())?;
+                        }
                     }
-                }
-                Ok(())
-            })?;
+                    Ok(())
+                },
+            )?;
         } else {
             for (row, col, value) in self.entries() {
                 let (target, _) = axis.order(row, col);

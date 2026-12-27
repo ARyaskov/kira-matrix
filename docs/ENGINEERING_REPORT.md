@@ -18,7 +18,7 @@ SciPy 1.18.1 with NumPy 2.5.5 passed 36 format round trips and separate duplicat
 
 ## Performance and memory
 
-The [benchmark record](BENCHMARKS.md) documents measured reference results, data, CPU and limitations. The in-memory kernels are currently single-threaded. Streamed Matrix Market sums, external coordinate canonicalization and existing KIRA mappings cover limited out-of-core paths. Multithreaded scaling measurements, custom compressed formats and end-to-end time and RSS benchmarks on real biological workloads remain open.
+The [benchmark record](BENCHMARKS.md) documents measured reference results, data, CPU and limitations. Aligned axis sums and dense panel products can distribute independent compressed segments across workers. Streamed Matrix Market sums, external coordinate canonicalization and existing KIRA mappings cover limited out-of-core paths. Multithreaded scaling measurements, custom compressed formats and end-to-end time and RSS benchmarks on real biological workloads remain open.
 
 ## Security and release
 

@@ -33,9 +33,14 @@ pub fn spmm_parallel<T: ExactFloat + Sync, I: Index + Sync, P: Index + Sync>(
     let kernel = RowKernel::new()?;
     let mut output = spmm_output(matrix, right, right_cols, max_output_entries)?;
     if right_cols != 0 {
-        crate::parallel::for_each_chunk_mut(&mut output, right_cols, workers, |start, output| {
-            multiply_rows(matrix, right, right_cols, &kernel, start, output)
-        })?;
+        crate::parallel::for_each_chunk_mut(
+            &mut output,
+            right_cols,
+            matrix.indptr(),
+            65_536,
+            workers,
+            |start, output| multiply_rows(matrix, right, right_cols, &kernel, start, output),
+        )?;
     }
     Ok(output)
 }

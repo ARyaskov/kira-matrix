@@ -20,6 +20,21 @@ Run `KIRA_MATRIX_BENCH_SIDE=100000 cargo bench --locked --bench workloads`. For 
 
 Peak scratch per kernel, comparative timing, speedup, RSS deltas, cold-cache throughput, solver timings, compression and cross-platform performance were not measured. No comparative performance claim is made. See [verification scope](ENGINEERING_REPORT.md) for scientific and deployment gaps.
 
+## Parallel kernel measurements
+
+The workload also measures row sums and a dense panel product on uniform and
+skewed row lengths. The skew puts the wide rows adjacent at the start of the
+matrix. It measures each case with one and four requested workers. Outer
+setup and checking results are excluded from the per-kernel timings.
+
+Workers receive contiguous whole rows. Work estimates come from the stored
+entry offsets plus one unit per row. Output order and arithmetic order within
+a row remain fixed. The host's parallelism and the number of rows bound the
+worker count. Small operations keep a single worker based on estimated work.
+A single unusually long row still belongs to one worker. Use the isolated
+kernel measurements alongside the process timings to distinguish computation
+from input parsing and output serialization.
+
 ## Matrix Market process comparison
 
 A separate one-sample comparison summed 1,000,000 values in a general, CSR-ordered Matrix Market file, 1,000,000 by 64, with one stored nonzero per row and density 0.015625. Input size was 12,218,923 bytes. The exact oracle and all three executables returned 8,999,964. KIRA's eager path used u64 values and structures; SciPy converted the integer coordinate reader output to CSR. The configured thread count was one. GNU time includes process setup and reports elapsed time to hundredths of a second.

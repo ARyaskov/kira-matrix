@@ -88,4 +88,64 @@ fn main() {
     benchmark("group_missing_0_1_pct", (nnz / 1000) as usize);
     benchmark("group_missing_1_pct", (nnz / 100) as usize);
     benchmark("group_missing_10_pct", (nnz / 10) as usize);
+    parallel_workloads(side);
+}
+
+fn parallel_workloads(side: u32) {
+    use kira_matrix::{SparseMatrix, spmm_parallel};
+    use std::num::NonZeroUsize;
+
+    let rows = side as usize;
+    let panel_width = 16;
+    let right = vec![2.0; rows * panel_width];
+    for skewed in [false, true] {
+        let mut offsets = vec![0_u64];
+        let mut indices = Vec::new();
+        let mut values = Vec::new();
+        let widths: Vec<_> = (0..side)
+            .map(|row| {
+                if skewed {
+                    if row < side / 8 { side.min(256) } else { 1 }
+                } else {
+                    8
+                }
+            })
+            .collect();
+        for &row_width in &widths {
+            for index in 0..row_width {
+                indices.push(index);
+                values.push(1_u32);
+            }
+            offsets.push(values.len() as u64);
+        }
+        let matrix = SparseMatrix::new(
+            Shape::new(u64::from(side), u64::from(side)),
+            Layout::Csr,
+            offsets,
+            indices,
+            values,
+        )
+        .unwrap();
+        for requested in [1, 4] {
+            let workers = NonZeroUsize::new(requested).unwrap();
+            let distribution = if skewed { "skewed" } else { "uniform" };
+            let sums = measure(&format!("sums_{distribution}_{requested}"), || {
+                matrix.view().sums_parallel(Axis::Rows, workers).unwrap()
+            });
+            assert!(
+                sums.iter()
+                    .copied()
+                    .eq(widths.iter().copied().map(u64::from))
+            );
+            let product = measure(&format!("spmm_{distribution}_{requested}"), || {
+                spmm_parallel(matrix.view(), &right, panel_width, right.len(), workers).unwrap()
+            });
+            assert!(
+                product
+                    .chunks_exact(panel_width)
+                    .zip(&widths)
+                    .all(|(row, &n)| { row.iter().all(|&value| value == 2.0 * f64::from(n)) })
+            );
+        }
+    }
 }

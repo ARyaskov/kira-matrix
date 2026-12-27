@@ -62,17 +62,24 @@ impl<T: Value, I: Index, P: Index> SparseView<'_, T, I, P> {
             return self.sums(axis);
         }
         let mut sums = filled(self.indptr().len() - 1, T::Sum::default())?;
-        crate::parallel::for_each_chunk_mut(&mut sums, 1, workers, |start, output| {
-            for (major, sum) in (start..).zip(output) {
-                let (_, segment) = self.segment(major).expect("validated segment");
-                let mut accumulator = CompensatedSum::<T::Sum>::default();
-                for &value in segment {
-                    accumulator.push(value.widen())?;
+        crate::parallel::for_each_chunk_mut(
+            &mut sums,
+            1,
+            self.indptr(),
+            32_768,
+            workers,
+            |start, output| {
+                for (major, sum) in (start..).zip(output) {
+                    let (_, segment) = self.segment(major).expect("validated segment");
+                    let mut accumulator = CompensatedSum::<T::Sum>::default();
+                    for &value in segment {
+                        accumulator.push(value.widen())?;
+                    }
+                    *sum = accumulator.finish()?;
                 }
-                *sum = accumulator.finish()?;
-            }
-            Ok(())
-        })?;
+                Ok(())
+            },
+        )?;
         Ok(sums)
     }
 
