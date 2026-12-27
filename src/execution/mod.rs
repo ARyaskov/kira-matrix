@@ -101,7 +101,9 @@ mod output;
 mod provenance;
 use output::*;
 
-pub(super) fn run(cli: &Cli, stdout: &mut impl Write) -> CliResult {
+pub(super) fn run(mut args: Cli, stdout: &mut impl Write) -> CliResult {
+    plan::ResourceBudget::apply(&mut args)?;
+    let cli = &args;
     kira_matrix::check_hardware()?;
     let plan = ExecutionPlan::resolve(cli)?;
     let Some(path) = &cli.provenance else {
@@ -441,7 +443,12 @@ fn dispatch(cli: &Cli, plan: &ExecutionPlan, stdout: &mut impl Write) -> CliResu
             let limits = ReadLimits {
                 max_hdf5_dataset_bytes: input
                     .hdf5_buffer_bytes
-                    .map_or(ReadLimits::default().max_hdf5_dataset_bytes, |n| n.get()),
+                    .map_or(ReadLimits::default().max_hdf5_dataset_bytes, |n| n.get())
+                    .min(
+                        plan.resources
+                            .bytes
+                            .map_or(usize::MAX, |n| n.get().saturating_sub(4096) / 8),
+                    ),
                 max_axis_len: plan.resources.segments,
                 max_entries: plan.resources.eager,
                 ..ReadLimits::default()

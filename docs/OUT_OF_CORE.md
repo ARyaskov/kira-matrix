@@ -135,3 +135,15 @@ Block size and worker count preserve the order of terms in each accumulator
 for a fixed stored layout. Converting between CSR and CSC can change the
 order of a total reduction, so compensation does not guarantee bitwise
 identical results across layouts for arbitrary real values.
+
+### Managed numerical memory
+
+`--max-memory-bytes` imposes a conservative admission budget in addition to
+entry, segment and solver limits. It reserves fixed I/O and parallel scratch
+first, then divides the remainder between simultaneous entry buffers (half),
+axis vectors (one quarter), read blocks and operator workspaces (one eighth
+each). The entry charge includes conversion, sorting, temporary operands and
+output. Group and sparse product plans also allow for hash accumulators.
+The effective caps are in the provenance plan. This can reject a workload
+whose actual peak would fit. It does not cap process RSS, variable-length
+labels, native libraries, page cache or compression workspace.

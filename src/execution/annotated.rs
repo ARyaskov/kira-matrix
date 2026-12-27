@@ -78,9 +78,12 @@ pub(super) fn validate_slot(
         max_entries: r.streamed,
         max_segments: r.segments,
     };
-    let block = r
-        .block
-        .unwrap_or(std::num::NonZeroUsize::new(65536).unwrap());
+    let block = r.block.unwrap_or_else(|| {
+        std::num::NonZeroUsize::new(r.bytes.map_or(65536, |v| {
+            (v.get().saturating_sub(4096) / 1024).clamp(1, 65536)
+        }))
+        .unwrap()
+    });
     let domain = plan::validator(Some(state));
     let slot = anndata_slot(layer);
     match plan.source.format {
@@ -423,7 +426,7 @@ pub(super) fn transfer_anndata(
     let options = WriteOptions {
         block_entries: cli
             .block_entries
-            .unwrap_or(WriteOptions::default().block_entries),
+            .unwrap_or_else(|| plan::window(cli, WriteOptions::default().block_entries)),
         anndata_compatible: output.anndata_compatible,
     };
     let (rows, cols) = match &cli.command {

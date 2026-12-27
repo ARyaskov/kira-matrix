@@ -83,3 +83,42 @@ fn both_stacked_matrices_must_satisfy_paired_declarations() {
         assert_eq!(run.status.success(), x > 0 && y > 0, "{run:?}");
     }
 }
+
+#[test]
+fn byte_budget_charges_operands_scratch_and_axis_buffers_before_publication() {
+    let d = tempfile::tempdir().unwrap();
+    let file = d.path().join("source.mtx");
+    std::fs::write(
+        &file,
+        "%%MatrixMarket matrix coordinate integer general\n2 2 4\n1 1 1\n1 2 2\n2 1 3\n2 2 4\n",
+    )
+    .unwrap();
+    let out = d.path().join("out.mtx");
+    let run = |bytes: &str, cmd: &str, extra: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_kira-matrix"))
+            .arg(cmd)
+            .arg("--input")
+            .arg(&file)
+            .args(["--max-memory-bytes", bytes])
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    assert_eq!(run("6200", "sum", &[]).stdout, b"10\n");
+    let args = [
+        "--output",
+        out.to_str().unwrap(),
+        "--right",
+        file.to_str().unwrap(),
+    ];
+    assert!(!run("6200", "add", &args).status.success());
+    assert!(!out.exists());
+    let ok = run("100000", "add", &args);
+    assert!(ok.status.success(), "{ok:?}");
+    let error = run(
+        "10000",
+        "spmm",
+        &["--right", "never-open", "--right-columns", "1000"],
+    );
+    assert!(String::from_utf8_lossy(&error.stderr).contains("worker scratch"));
+}

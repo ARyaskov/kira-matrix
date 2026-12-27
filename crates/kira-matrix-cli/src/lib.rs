@@ -39,6 +39,9 @@ pub struct Cli {
     /// Maximum records for eager inputs and materialized sparse outputs or dense panels.
     #[arg(long, global = true, default_value_t = 10_000_000)]
     pub max_entries: usize,
+    /// Cap the planned numerical buffers, including conversion and worker scratch.
+    #[arg(long, global = true)]
+    pub max_memory_bytes: Option<std::num::NonZeroUsize>,
     #[arg(long, global = true, default_value_t = 10_000_000)]
     pub max_segments: usize,
     /// Maximum records per read for backed H5AD and Zarr operations.

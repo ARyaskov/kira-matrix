@@ -20,6 +20,7 @@ pub(super) struct MeasurementSchema {
     pub unit: Option<Unit>,
 }
 pub(super) struct ResourceBudget {
+    pub bytes: Option<NonZeroUsize>,
     pub eager: usize,
     pub streamed: usize,
     pub segments: usize,
@@ -43,6 +44,115 @@ pub(super) struct ExecutionPlan {
     pub output: OutputPlan,
     pub missing: MissingPolicy,
     precision: &'static str,
+}
+
+/// Partition a managed numeric working set before a reader reserves its arrays.
+/// Metadata strings, allocator and native codec overhead are outside this contract.
+impl ResourceBudget {
+    pub fn apply(cli: &mut Cli) -> CliResult {
+        let Some(total) = cli.max_memory_bytes.map(NonZeroUsize::get) else {
+            return Ok(());
+        };
+        let workers = cli
+            .threads
+            .get()
+            .min(std::thread::available_parallelism().map_or(1, NonZeroUsize::get));
+        let mut fixed = 4096usize;
+        if let Command::Spmm { right_columns, .. } = &cli.command {
+            fixed = fixed
+                .checked_add(
+                    workers
+                        .checked_mul(*right_columns)
+                        .and_then(|n| n.checked_mul(8))
+                        .ok_or("worker buffer overflow")?,
+                )
+                .ok_or("worker scratch overflow")?;
+        }
+        if let Command::Canonicalize {
+            external: true,
+            merge_fan_in,
+            ..
+        } = &cli.command
+        {
+            fixed = fixed
+                .checked_add(
+                    merge_fan_in
+                        .checked_add(3)
+                        .and_then(|x| x.checked_mul(8192 + 64))
+                        .ok_or("external buffer overflow")?,
+                )
+                .ok_or("external memory overflow")?;
+        }
+        let available = total
+            .checked_sub(fixed)
+            .filter(|&n| n >= 1024)
+            .ok_or("--max-memory-bytes is too small for fixed buffers and worker scratch")?;
+        // Half for input, conversion, intermediate and output entries. Include
+        // triplets, sorted copies, both compressed operands and hash table slack.
+        let per_entry = match cli.command {
+            Command::Spgemm(_)
+            | Command::Crossprod(_)
+            | Command::Tcrossprod(_)
+            | Command::Aggregate { .. }
+            | Command::Pseudobulk { .. } => 384,
+            Command::Add(_)
+            | Command::Subtract(_)
+            | Command::Multiply(_)
+            | Command::Vstack(_)
+            | Command::Hstack(_) => 320,
+            _ => 192,
+        };
+        cli.max_entries = cli.max_entries.min(available / 2 / per_entry);
+        // Independent offset, dense accumulator and reorder vectors.
+        cli.max_segments = cli.max_segments.min(available / 4 / 128);
+        cli.block_entries = cli.block_entries.map(|b| window(cli, b));
+        let workspace = available / 8;
+        match &mut cli.command {
+            Command::Canonicalize {
+                run_entries,
+                external: true,
+                ..
+            } => *run_entries = (*run_entries).min(NonZeroUsize::new(workspace / 64).unwrap()),
+            Command::Svd(d)
+            | Command::Pca(d)
+            | Command::Lsi {
+                decomposition: d, ..
+            }
+            | Command::FitLsi {
+                fit: FitProjection {
+                    decomposition: d, ..
+                },
+                ..
+            }
+            | Command::FitPca {
+                fit: FitProjection {
+                    decomposition: d, ..
+                },
+            } => d.memory_bytes = d.memory_bytes.min(workspace),
+            Command::Project(p) => {
+                p.max_model_bytes = p.max_model_bytes.min((workspace / 2) as u64);
+                p.max_score_values = p.max_score_values.min(workspace / 16);
+            }
+            Command::Crossprod(p)
+            | Command::Tcrossprod(p)
+            | Command::Spgemm(BinaryProduct { product: p, .. }) => {
+                p.max_row_candidates = p.max_row_candidates.min(workspace / 128)
+            }
+            Command::Vstack(s) | Command::Hstack(s)
+                if s.missing_export == Some(MissingExport::MaskLayer) =>
+            {
+                let cap = NonZeroUsize::new(workspace).unwrap();
+                s.missing_mask_bytes = Some(s.missing_mask_bytes.map_or(cap, |v| v.min(cap)));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+pub(super) fn window(cli: &Cli, requested: NonZeroUsize) -> NonZeroUsize {
+    cli.max_memory_bytes.map_or(requested, |n| {
+        requested.min(NonZeroUsize::new((n.get().saturating_sub(4096) / 8 / 128).max(1)).unwrap())
+    })
 }
 
 impl ExecutionPlan {
@@ -251,7 +361,7 @@ impl ExecutionPlan {
         let block = cli.block_entries.or_else(|| {
             (matches!(format, InputFormat::H5ad | InputFormat::Zarr)
                 && matches!(cli.command, Command::Vstack(_) | Command::Hstack(_)))
-            .then(|| NonZeroUsize::new(65536).unwrap())
+            .then(|| window(cli, NonZeroUsize::new(65536).unwrap()))
         });
         let output = cli.command.output();
         let extension = output
@@ -289,6 +399,7 @@ impl ExecutionPlan {
                 unit: cli.measurement_unit,
             },
             resources: ResourceBudget {
+                bytes: cli.max_memory_bytes,
                 eager: cli.max_entries,
                 streamed: cli.max_input_entries,
                 segments: cli.max_segments,
@@ -325,7 +436,7 @@ impl ExecutionPlan {
             "measurement":{"state":self.measurement.state.map(|s|format!("{s:?}")),"unit":self.measurement.unit.map(|u|format!("{u:?}"))},
             "missing":{"dense_as_zero":self.missing.dense_zero,"joined_as_zero":self.missing.joined_zero},
             "precision":self.precision,
-            "resources":{"max_entries":r.eager,"max_input_entries":r.streamed,"max_segments":r.segments,"threads":r.workers},
+            "resources":{"max_memory_bytes":r.bytes,"max_entries":r.eager,"max_input_entries":r.streamed,"max_segments":r.segments,"threads":r.workers},
             "output":{"extension":self.output.extension,"layer":self.output.layer,"reject_duplicates":self.output.reject_duplicates}
         })
     }
