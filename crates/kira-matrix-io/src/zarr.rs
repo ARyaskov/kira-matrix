@@ -510,6 +510,8 @@ pub(crate) fn prepare_concatenation(
     limits: ZarrLimits,
     options: crate::ConcatenateOptions<'_>,
 ) -> Result<PreparedConcatenation<SparseGroup>, BackedError> {
+    let source_paths = [left.0, right.0];
+    let source_slots = [left.1, right.1];
     options.keys.validate(options.join)?;
     let shared_axis = match options.axis {
         Axis::Rows => Axis::Columns,
@@ -543,13 +545,37 @@ pub(crate) fn prepare_concatenation(
             Error::InvalidStructure("backed concatenation requires matching dtypes").into(),
         );
     }
-    let (axes, alignment) = crate::ConcatenationAxes::new(
+    let (mut axes, alignment) = crate::ConcatenationAxes::new(
         stacked,
         shared,
         [left.shape, right.shape],
         options,
         limits.max_segments,
     )?;
+    for (side, source) in source_paths.into_iter().enumerate() {
+        if let Some(coverage) = missing_coverage(source)? {
+            if source_slots[side] != MatrixSlot::X && !options.treat_unmeasured_as_zero {
+                return Err(
+                    "joined coverage only identifies measurements in the primary slot".into(),
+                );
+            }
+            crate::anndata::coverage::apply_existing(
+                &mut axes,
+                side,
+                coverage,
+                || {
+                    axis_keys(
+                        source,
+                        MatrixSlot::X,
+                        options.axis,
+                        Some("kira_source"),
+                        limits.max_segments,
+                    )
+                },
+                options,
+            )?;
+        }
+    }
     Ok(PreparedConcatenation {
         left,
         right,
@@ -667,17 +693,19 @@ pub fn layers(path: &Path) -> Result<Vec<String>, ZarrError> {
 
 /// Reports whether this joined dataset declares a missing-fill coverage mask.
 pub fn has_missing_coverage(path: &Path) -> Result<bool, ZarrError> {
-    const POLICY: &str = "uns/kira_concat/fill_policy";
+    Ok(missing_coverage(path)?.is_some())
+}
+
+fn missing_coverage(
+    path: &Path,
+) -> Result<Option<crate::anndata::coverage::CompactCoverage>, ZarrError> {
+    if !path.join("uns").exists() {
+        return Ok(None);
+    }
     if !path.join("uns/kira_concat").exists() {
-        return Ok(false);
+        return Ok(None);
     }
-    let policy = Array::open(open(path)?, &format!("/{POLICY}"))?;
-    if !policy.shape().is_empty() {
-        return Err(Error::InvalidStructure("expected scalar joined fill policy").into());
-    }
-    Ok(read_all::<String>(&policy)?
-        .first()
-        .is_some_and(|value| value == "missing"))
+    crate::anndata::coverage::read_missing(path, crate::anndata::AnnDataFormat::Zarr, false)
 }
 
 /// Reads text index arrays on the selected primary or raw axes.

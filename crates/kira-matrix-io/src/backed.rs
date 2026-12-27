@@ -829,6 +829,8 @@ pub struct ConcatenateOptions<'a> {
     pub join: crate::Join,
     pub keys: crate::JoinKeys<'a>,
     pub fill: crate::FillPolicy,
+    /// Explicitly interpret unavailable measurements already present in the sources as zero.
+    pub treat_unmeasured_as_zero: bool,
     pub axis: Axis,
     pub block_entries: NonZeroUsize,
     pub layout: Option<Layout>,

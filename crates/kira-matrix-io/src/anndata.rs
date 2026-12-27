@@ -7,6 +7,7 @@ use std::io;
 
 use serde_json::Value as Json;
 
+pub(crate) mod coverage;
 #[cfg(feature = "hdf5")]
 mod hdf5;
 mod joined;

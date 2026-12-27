@@ -58,6 +58,17 @@ pub fn write_concatenated(
     let (source_path, source_format) = source;
     let (destination_path, destination_format) = destination;
     check_write_options(destination_format, options)?;
+    for (side, path) in [source_path, metadata.right_path].into_iter().enumerate() {
+        let has_missing = match source_format {
+            #[cfg(feature = "hdf5")]
+            AnnDataFormat::H5ad => crate::h5ad::has_missing_coverage(path)?,
+            #[cfg(feature = "zarr")]
+            AnnDataFormat::Zarr => crate::zarr::has_missing_coverage(path)?,
+        };
+        if has_missing && !axes.zero_imputed_inputs[side] && !axes.composed_inputs[side] {
+            return Err("join source has unavailable measurements".into());
+        }
+    }
     with_codec_pool([source_format, destination_format], || {
         let fields = metadata::read_joined(
             source_path,
@@ -246,6 +257,7 @@ fn joined_tree(
         left_len,
         coverage,
         fill,
+        zero_imputed_inputs,
         ..
     } = axes;
     let fill_name = match fill {
@@ -304,6 +316,10 @@ fn joined_tree(
             ("right", array(ArrayData::Bool(right))),
             ("stacked_axis", text_scalar(stacked_axis)),
             ("fill_policy", text_scalar(fill_name)),
+            (
+                "zero_imputed_inputs",
+                array(ArrayData::Bool(zero_imputed_inputs.to_vec())),
+            ),
             (
                 "missing_export",
                 text_scalar(match missing_export {

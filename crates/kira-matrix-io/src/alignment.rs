@@ -153,6 +153,9 @@ pub struct ConcatenationAxes {
     pub left_len: usize,
     pub coverage: [Vec<bool>; 2],
     pub fill: FillPolicy,
+    /// Each flag records explicit zero imputation of that source's existing coverage.
+    pub(crate) zero_imputed_inputs: [bool; 2],
+    pub(crate) composed_inputs: [bool; 2],
     pub(crate) shared_positions: Option<[Vec<Option<u64>>; 2]>,
 }
 
@@ -163,6 +166,10 @@ impl ConcatenationAxes {
         } else {
             &self.shared
         }
+    }
+
+    pub fn zero_imputed_inputs(&self) -> [bool; 2] {
+        self.zero_imputed_inputs
     }
 
     pub fn source(&self, position: usize) -> &'static str {
@@ -250,6 +257,8 @@ impl ConcatenationAxes {
                 left_len,
                 coverage,
                 fill: options.fill,
+                zero_imputed_inputs: [false; 2],
+                composed_inputs: [false; 2],
                 shared_positions: alignment
                     .as_ref()
                     .map(|a| [a.left.clone(), a.right.clone()]),

@@ -153,6 +153,35 @@ def check_annotated_result(directory, suffix, left, right):
     np.testing.assert_array_equal(observed_mask(with_subset), [[True, False], [False, True]])
     np.testing.assert_array_equal(with_subset.layers["kira_observed"], [[True, False], [False, True]])
 
+    rejoined = directory / f"rejoined{suffix}"
+    rejoin = [sys.argv[1], "vstack", "--input", subset, "--right", subset,
+              "--output", rejoined, "--metadata-merge", "drop-explicitly"]
+    denied = subprocess.run(rejoin, capture_output=True)
+    assert denied.returncode and b"unavailable measurements" in denied.stderr
+    assert not rejoined.exists()
+    subprocess.run([*rejoin, "--treat-unmeasured-as-zero"], check=True)
+    reread = (ad.read_h5ad if suffix == ".h5ad" else ad.read_zarr)(rejoined)
+    np.testing.assert_array_equal(reread.uns["kira_concat"]["zero_imputed_inputs"], [True, True])
+    np.testing.assert_array_equal(reread.X.toarray(), [[5, 0], [0, 3], [5, 0], [0, 3]])
+
+    left_only = directory / f"left-only{suffix}"
+    subprocess.run([sys.argv[1], "select", "--input", masked, "--output", left_only,
+                    "--rows", "0", "--cols", "3,0"], check=True)
+    third = directory / f"third{suffix}"
+    third_panel = ad.AnnData(sparse.csr_matrix([[20, 10]], dtype=np.int32))
+    third_panel.var_names = ["a", "c"]
+    (third_panel.write_h5ad if suffix == ".h5ad" else third_panel.write_zarr)(third)
+    composed = directory / f"composed{suffix}"
+    subprocess.run([sys.argv[1], "vstack", "--input", left_only, "--right", third,
+                    "--output", composed, "--join", "outer", "--fill-policy", "missing",
+                    "--missing-export", "mask-layer", "--metadata-merge", "drop-explicitly"], check=True)
+    joined = (ad.read_h5ad if suffix == ".h5ad" else ad.read_zarr)(composed)
+    assert list(joined.var_names) == ["c", "a"]
+    np.testing.assert_array_equal(joined.X.toarray(), [[0, 1], [10, 20]])
+    np.testing.assert_array_equal(observed_mask(joined), [[False, True], [True, True]])
+    np.testing.assert_array_equal(joined.layers["kira_observed"], [[False, True], [True, True]])
+    assert not np.any(joined.uns["kira_concat"]["zero_imputed_inputs"])
+
     hleft, hright, hout = (directory / (name + suffix) for name in ("hleft", "hright", "hjoined"))
     for source, target in ((left, hleft), (right, hright)):
         transposed = (ad.read_h5ad if suffix == ".h5ad" else ad.read_zarr)(source).T

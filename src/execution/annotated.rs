@@ -56,10 +56,13 @@ pub(super) fn check_missing_coverage(cli: &Cli, format: InputFormat) -> CliResul
     } else {
         format
     };
-    let mut missing = has_missing(format, &input.input).map_err(backed_error)?;
-    if let Command::Vstack(stack) | Command::Hstack(stack) = &cli.command {
-        missing |= has_missing(format, &stack.right).map_err(backed_error)?;
+    if matches!(cli.command, Command::Vstack(_) | Command::Hstack(_))
+        && matches!(format, InputFormat::H5ad | InputFormat::Zarr)
+    {
+        // Validate represented coordinates after aligning the retained keys.
+        return Ok(());
     }
+    let missing = has_missing(format, &input.input).map_err(backed_error)?;
     if missing && !input.treat_unmeasured_as_zero {
         return Err("joined input contains unavailable measurements; use --treat-unmeasured-as-zero only when zero fill is appropriate".into());
     }
@@ -687,6 +690,7 @@ fn concatenate_backed(
             FillPolicy::Zero => kira_matrix::FillPolicy::Zero,
             FillPolicy::Missing => kira_matrix::FillPolicy::Missing,
         },
+        treat_unmeasured_as_zero: output.source.treat_unmeasured_as_zero,
         axis,
         block_entries: block,
         layout: output.storage.and_then(Storage::layout),
@@ -726,7 +730,13 @@ fn concatenate_backed(
                 return Err("missing fill requires .mtxbundle, .h5ad or .zarr output".into());
             }
             atomic_output(&output.output, |writer| {
-                write(writer, options).map_err(backed_error)?;
+                let axes = write(writer, options).map_err(backed_error)?;
+                if axes.zero_imputed_inputs().contains(&true) && cli.provenance.is_none() {
+                    return Err(
+                        "provide --provenance or an annotated output to record zero imputation"
+                            .into(),
+                    );
+                }
                 Ok(())
             })
         }
@@ -848,13 +858,27 @@ fn write_bundle_axes(bundle: &Path, axes: &kira_matrix::ConcatenationAxes) -> Cl
         Ok(())
     })?;
     atomic_output(&bundle.join("join.tsv"), |writer| {
-        writeln!(writer, "stacked_axis\tfill_policy")?;
-        writeln!(
-            writer,
-            "{}\t{}",
-            stacked_axis_name(axes.axis),
-            fill_policy_name(axes.fill)
-        )?;
+        let [left, right] = axes.zero_imputed_inputs();
+        if left || right {
+            writeln!(
+                writer,
+                "stacked_axis\tfill_policy\tleft_zero_imputed\tright_zero_imputed"
+            )?;
+            writeln!(
+                writer,
+                "{}\t{}\t{left}\t{right}",
+                stacked_axis_name(axes.axis),
+                fill_policy_name(axes.fill)
+            )?;
+        } else {
+            writeln!(writer, "stacked_axis\tfill_policy")?;
+            writeln!(
+                writer,
+                "{}\t{}",
+                stacked_axis_name(axes.axis),
+                fill_policy_name(axes.fill)
+            )?;
+        }
         Ok(())
     })
 }

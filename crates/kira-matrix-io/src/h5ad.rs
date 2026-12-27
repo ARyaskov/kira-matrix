@@ -449,6 +449,8 @@ pub(crate) fn prepare_concatenation(
     limits: H5adLimits,
     options: crate::ConcatenateOptions<'_>,
 ) -> Result<PreparedConcatenation<SparseGroup>, BackedError> {
+    let source_paths = [left.0, right.0];
+    let source_slots = [left.1, right.1];
     options.keys.validate(options.join)?;
     let shared_axis = match options.axis {
         Axis::Rows => Axis::Columns,
@@ -482,13 +484,37 @@ pub(crate) fn prepare_concatenation(
             Error::InvalidStructure("backed concatenation requires matching dtypes").into(),
         );
     }
-    let (axes, alignment) = crate::ConcatenationAxes::new(
+    let (mut axes, alignment) = crate::ConcatenationAxes::new(
         stacked,
         shared,
         [left.info.shape, right.info.shape],
         options,
         limits.max_segments,
     )?;
+    for (side, source) in source_paths.into_iter().enumerate() {
+        if let Some(coverage) = missing_coverage(source)? {
+            if source_slots[side] != MatrixSlot::X && !options.treat_unmeasured_as_zero {
+                return Err(
+                    "joined coverage only identifies measurements in the primary slot".into(),
+                );
+            }
+            crate::anndata::coverage::apply_existing(
+                &mut axes,
+                side,
+                coverage,
+                || {
+                    Ok(axis_keys(
+                        source,
+                        MatrixSlot::X,
+                        options.axis,
+                        Some("kira_source"),
+                        limits.max_segments,
+                    )?)
+                },
+                options,
+            )?;
+        }
+    }
     Ok(PreparedConcatenation {
         left,
         right,
@@ -675,13 +701,22 @@ fn indexes(dataset: Dataset) -> Result<Vec<u64>, H5adError> {
 
 /// Reports whether this joined dataset declares a missing-fill coverage mask.
 pub fn has_missing_coverage(path: &Path) -> Result<bool, H5adError> {
+    Ok(missing_coverage(path)?.is_some())
+}
+
+fn missing_coverage(
+    path: &Path,
+) -> Result<Option<crate::anndata::coverage::CompactCoverage>, H5adError> {
     let file = File::open(path)?;
-    if !file.link_exists("uns") || !file.link_exists("uns/kira_concat") {
-        return Ok(false);
+    if !file.link_exists("uns") {
+        return Ok(None);
     }
-    let policy = file.dataset("uns/kira_concat/fill_policy")?;
-    let value = policy.read_scalar::<VarLenUnicode>()?;
-    Ok(value.as_str() == "missing")
+    let uns = file.group("uns")?;
+    if !uns.link_exists("kira_concat") {
+        return Ok(None);
+    }
+    crate::anndata::coverage::read_missing(path, crate::anndata::AnnDataFormat::H5ad, false)
+        .map_err(|error| H5adError::Io(io::Error::new(io::ErrorKind::InvalidData, error)))
 }
 
 /// Reads the selected AnnData observation or feature index. Feature labels
