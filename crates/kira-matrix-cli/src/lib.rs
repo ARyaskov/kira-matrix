@@ -16,6 +16,9 @@ pub fn parse(version: &'static str) -> Cli {
     about = "Typed sparse numerical matrix operations for the KIRA ecosystem"
 )]
 pub struct Cli {
+    /// Maximum workers for compressed-axis sums and CSR panel products.
+    #[arg(long, global = true, default_value = "1")]
+    pub threads: std::num::NonZeroUsize,
     /// Observation axis. Defaults to columns for KIRA and scio, rows otherwise.
     #[arg(long, global = true, value_enum)]
     pub observations: Option<Direction>,
@@ -171,7 +174,7 @@ pub enum Command {
     },
     /// Apply log(1 + x) to stored values.
     Log1p(Output),
-    /// Apply native KIRA TF-IDF along the observation axis.
+    /// Apply the selected TF-IDF profile along the observation axis.
     Tfidf {
         #[command(flatten)]
         output: Output,
@@ -186,7 +189,7 @@ pub enum Command {
     /// Compute a truncated sparse SVD.
     #[cfg_attr(not(feature = "linalg"), command(skip))]
     Svd(Decompose),
-    /// Apply native KIRA TF-IDF and compute a truncated SVD.
+    /// Apply the selected TF-IDF profile and compute a truncated SVD.
     #[cfg_attr(not(feature = "linalg"), command(skip))]
     Lsi {
         #[command(flatten)]

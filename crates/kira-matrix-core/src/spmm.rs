@@ -1,3 +1,5 @@
+use std::num::NonZeroUsize;
+
 use crate::{Error, ExactFloat, Index, Layout, Shape, SparseView, check_hardware, filled};
 
 /// Multiplies CSR by a dense row-major f64 matrix. The output is
@@ -12,6 +14,38 @@ pub fn spmm<T: ExactFloat, I: Index, P: Index>(
     max_output_entries: usize,
 ) -> Result<Vec<f64>, Error> {
     let kernel = RowKernel::new()?;
+    let mut output = spmm_output(matrix, right, right_cols, max_output_entries)?;
+    if right_cols != 0 {
+        multiply_rows(matrix, right, right_cols, &kernel, 0, &mut output)?;
+    }
+    Ok(output)
+}
+
+/// Multiplies CSR by a dense row-major panel with a bounded number of
+/// threads. Each result uses the same accumulation order as `spmm`.
+pub fn spmm_parallel<T: ExactFloat + Sync, I: Index + Sync, P: Index + Sync>(
+    matrix: SparseView<'_, T, I, P>,
+    right: &[f64],
+    right_cols: usize,
+    max_output_entries: usize,
+    workers: NonZeroUsize,
+) -> Result<Vec<f64>, Error> {
+    let kernel = RowKernel::new()?;
+    let mut output = spmm_output(matrix, right, right_cols, max_output_entries)?;
+    if right_cols != 0 {
+        crate::parallel::for_each_chunk_mut(&mut output, right_cols, workers, |start, output| {
+            multiply_rows(matrix, right, right_cols, &kernel, start, output)
+        })?;
+    }
+    Ok(output)
+}
+
+fn spmm_output<T: ExactFloat, I: Index, P: Index>(
+    matrix: SparseView<'_, T, I, P>,
+    right: &[f64],
+    right_cols: usize,
+    max_output_entries: usize,
+) -> Result<Vec<f64>, Error> {
     if matrix.layout() != Layout::Csr {
         return Err(Error::InvalidStructure(
             "sparse-dense multiplication requires CSR input",
@@ -33,11 +67,18 @@ pub fn spmm<T: ExactFloat, I: Index, P: Index>(
     if right.iter().any(|value| !value.is_finite()) {
         return Err(Error::InvalidValue("nonfinite dense input"));
     }
-    if right_cols == 0 {
-        return Ok(Vec::new());
-    }
-    let mut output = filled(size, 0.0)?;
-    for (row, segment) in output.chunks_exact_mut(right_cols).enumerate() {
+    filled(size, 0.0)
+}
+
+fn multiply_rows<T: ExactFloat, I: Index, P: Index>(
+    matrix: SparseView<'_, T, I, P>,
+    right: &[f64],
+    right_cols: usize,
+    kernel: &RowKernel,
+    start: usize,
+    output: &mut [f64],
+) -> Result<(), Error> {
+    for (row, segment) in (start..).zip(output.chunks_exact_mut(right_cols)) {
         let (cols, values) = matrix.segment(row).expect("validated row");
         for (&col, &value) in cols.iter().zip(values) {
             let offset = col.to_u64() as usize * right_cols;
@@ -51,7 +92,7 @@ pub fn spmm<T: ExactFloat, I: Index, P: Index>(
             return Err(Error::Overflow("dense product arithmetic"));
         }
     }
-    Ok(output)
+    Ok(())
 }
 
 /// Capability checked once before a matrix traversal.

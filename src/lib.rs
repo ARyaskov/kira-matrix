@@ -24,7 +24,7 @@ mod operator;
 pub use kira_matrix_core::{
     Axis, CooMatrix, DType, DuplicatePolicy, Error, ExactCast, ExactFloat, Index, Layout, Moments,
     Numeric, Shape, SparseBlock, SparseBlocks, SparseMatrix, SparseView, Transform, TransformPlan,
-    TypedSparseMatrix, Value, ZeroPolicy, check_hardware, concatenate, spmm,
+    TypedSparseMatrix, Value, ZeroPolicy, check_hardware, concatenate, spmm, spmm_parallel,
 };
 use kira_matrix_core::{capacity, filled};
 #[cfg(feature = "hdf5")]

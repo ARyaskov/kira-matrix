@@ -5,6 +5,7 @@ mod cast;
 mod matrix;
 mod number;
 mod operations;
+mod parallel;
 mod pipeline;
 mod spmm;
 mod statistics;
@@ -18,7 +19,7 @@ pub use matrix::{
 pub use number::{DType, Index, Value};
 pub use operations::{Axis, concatenate};
 pub use pipeline::{Transform, TransformPlan};
-pub use spmm::spmm;
+pub use spmm::{spmm, spmm_parallel};
 pub use statistics::{ExactFloat, Moments};
 
 #[doc(hidden)]

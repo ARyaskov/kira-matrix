@@ -1101,9 +1101,10 @@ fn execute<T, I>(
     stdout: &mut impl Write,
 ) -> CliResult
 where
-    T: ExactCast + CliValue,
+    T: ExactCast + CliValue + Sync,
     T::Sum: Arithmetic + ExactCast + CliValue + Value<Sum = T::Sum> + std::str::FromStr,
-    I: kira_matrix::Index,
+    I: kira_matrix::Index + Sync,
+    T::Sum: Send,
 {
     let shape = matrix.shape();
     let observations = cli
@@ -1210,7 +1211,7 @@ where
         Command::Sum(reduction) => {
             if let Some(axis) = reduction.axis {
                 check_axis_length(shape, axis, cli.max_segments)?;
-                for sum in matrix.sums(axis.into())? {
+                for sum in matrix.sums_parallel(axis.into(), cli.threads)? {
                     writeln!(stdout, "{sum}")?;
                 }
             } else {
@@ -1386,7 +1387,13 @@ where
         } => {
             let left = kira_matrix::Csr::new(matrix, cli.max_segments)?;
             let dense = read_dense_panel(right, shape, *right_columns, cli.max_entries)?;
-            let product = kira_matrix::spmm(left.view(), &dense, *right_columns, cli.max_entries)?;
+            let product = kira_matrix::spmm_parallel(
+                left.view(),
+                &dense,
+                *right_columns,
+                cli.max_entries,
+                cli.threads,
+            )?;
             write_dense_panel(stdout, &product, *right_columns)?;
         }
         Command::Matvec { vector, .. } => {

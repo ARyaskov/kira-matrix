@@ -1,4 +1,4 @@
-use std::{collections::HashMap, ops::Range};
+use std::{collections::HashMap, num::NonZeroUsize, ops::Range};
 
 use crate::{
     CooMatrix, DuplicatePolicy, Error, Index, Layout, Shape, SparseMatrix, SparseView, Value,
@@ -40,6 +40,35 @@ impl<T: Value, I: Index, P: Index> SparseView<'_, T, I, P> {
             let (index, _) = axis.order(row, col);
             sums[index as usize] = sums[index as usize].add(value.widen())?;
         }
+        Ok(sums)
+    }
+
+    /// Sums independent compressed rows or columns using at most `workers`
+    /// threads, including the caller. The host's available parallelism also
+    /// bounds the thread count. Reductions across segments use the serial path.
+    pub fn sums_parallel(self, axis: Axis, workers: NonZeroUsize) -> Result<Vec<T::Sum>, Error>
+    where
+        T: Sync,
+        I: Sync,
+        P: Sync,
+        T::Sum: Send,
+    {
+        if !matches!(
+            (self.layout(), axis),
+            (Layout::Csr, Axis::Rows) | (Layout::Csc, Axis::Columns)
+        ) {
+            return self.sums(axis);
+        }
+        let mut sums = filled(self.indptr().len() - 1, T::Sum::default())?;
+        crate::parallel::for_each_chunk_mut(&mut sums, 1, workers, |start, output| {
+            for (major, sum) in (start..).zip(output) {
+                let (_, segment) = self.segment(major).expect("validated segment");
+                *sum = segment
+                    .iter()
+                    .try_fold(T::Sum::default(), |sum, &value| sum.add(value.widen()))?;
+            }
+            Ok(())
+        })?;
         Ok(sums)
     }
 
