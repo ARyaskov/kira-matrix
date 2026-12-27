@@ -146,6 +146,9 @@ pub(super) fn run(cli: &Cli, stdout: &mut impl Write) -> CliResult {
         requested => requested,
     };
 
+    #[cfg(any(feature = "hdf5", feature = "zarr"))]
+    annotated::check_missing_coverage(cli, format)?;
+
     if cli.command.needs_observations()
         && cli.observations.is_none()
         && matches!(format, InputFormat::MatrixMarket | InputFormat::ScipyNpz)
@@ -158,6 +161,10 @@ pub(super) fn run(cli: &Cli, stdout: &mut impl Write) -> CliResult {
         }
         let annotated_inputs = matches!(format, InputFormat::H5ad | InputFormat::Zarr);
         let has_keys = stack.join_key.is_some() || stack.left_join_key.is_some();
+        if stack.fill_policy.is_some() && (!annotated_inputs || stack.join != Some(JoinMode::Outer))
+        {
+            return Err("--fill-policy requires an outer AnnData join".into());
+        }
         if has_keys && (!annotated_inputs || stack.join == Some(JoinMode::Positional)) {
             return Err("join keys require a label-aligned AnnData join".into());
         }
@@ -258,10 +265,11 @@ pub(super) fn run(cli: &Cli, stdout: &mut impl Write) -> CliResult {
             if !source_is_anndata {
                 return Err("annotated output requires AnnData H5AD or Zarr input".into());
             }
+            let concatenates = matches!(cli.command, Command::Vstack(_) | Command::Hstack(_));
             let changes_container = h5ad != matches!(format, InputFormat::H5ad);
             let selects_axes =
                 matches!(cli.command, Command::Slice { .. } | Command::Select { .. });
-            if changes_container || selects_axes || output.anndata_compatible {
+            if !concatenates && (changes_container || selects_axes || output.anndata_compatible) {
                 #[cfg(any(feature = "hdf5", feature = "zarr"))]
                 return transfer_anndata(cli, input, format, output, h5ad);
                 #[cfg(not(any(feature = "hdf5", feature = "zarr")))]
@@ -285,6 +293,8 @@ pub(super) fn run(cli: &Cli, stdout: &mut impl Write) -> CliResult {
                     | Command::Add(_)
                     | Command::Subtract(_)
                     | Command::Multiply(_)
+                    | Command::Vstack(_)
+                    | Command::Hstack(_)
             ) {
                 return Err("this operation changes the axes of the dataset; export to a matrix-only format".into());
             }

@@ -9,6 +9,14 @@ use crate::{
 
 pub type BackedError = Box<dyn std::error::Error + Send + Sync>;
 
+pub(crate) struct PreparedConcatenation<S> {
+    pub left: S,
+    pub right: S,
+    pub kind: DType,
+    pub axes: crate::ConcatenationAxes,
+    pub alignment: Option<crate::Alignment>,
+}
+
 /// A single total or one result per requested mathematical axis label.
 #[derive(Debug)]
 pub enum BackedSums {
@@ -445,6 +453,60 @@ impl<T: Value> Backing<'_, T> {
         Ok(())
     }
 
+    /// Collects an aligned join as a typed sparse matrix under an entry budget.
+    pub fn concatenate_sparse(
+        &self,
+        right: &Self,
+        options: ConcatenateOptions<'_>,
+        axes: &crate::ConcatenationAxes,
+        alignment: Option<crate::Alignment>,
+        max_entries: usize,
+    ) -> Result<SparseMatrix<T, u64>, BackedError> {
+        let shape = Shape::new(
+            axes.labels(Axis::Rows).len() as u64,
+            axes.labels(Axis::Columns).len() as u64,
+        );
+        let layout = options.layout.unwrap_or(Layout::Csr);
+        let stored = self
+            .stored
+            .checked_add(right.stored)
+            .ok_or(Error::Overflow("concatenated entry count"))?;
+        if options.join != crate::Join::Inner && stored > max_entries {
+            return Err(Error::LimitExceeded("materialized concatenation entries").into());
+        }
+        let mut entries = crate::capacity(stored.min(max_entries))?;
+        let maps = alignment
+            .as_ref()
+            .map(|aligned| [&aligned.left, &aligned.right]);
+        for (side, source) in [self, right].into_iter().enumerate() {
+            let offset = if side == 0 { 0 } else { axes.left_len as u64 };
+            source.visit(
+                0..source.layout.major_len(source.shape)?,
+                options.block_entries,
+                |row, col, value| {
+                    let (stacked, shared) = options.axis.order(row, col);
+                    if let Some(shared) =
+                        maps.map_or(Some(shared), |maps| maps[side][shared as usize])
+                    {
+                        if entries.len() == max_entries {
+                            return Err(
+                                Error::LimitExceeded("materialized concatenation entries").into()
+                            );
+                        }
+                        let (row, col) = options.axis.order(offset + stacked, shared);
+                        entries.push((row, col, value));
+                    }
+                    Ok(())
+                },
+            )?;
+        }
+        Ok(CooMatrix::new(shape, entries)?.compress(
+            layout,
+            DuplicatePolicy::Reject,
+            ZeroPolicy::Keep,
+        )?)
+    }
+
     pub fn select(
         &self,
         options: SelectionOptions<'_>,
@@ -739,6 +801,7 @@ pub struct ComputeLimits {
 pub struct ConcatenateOptions<'a> {
     pub join: crate::Join,
     pub keys: crate::JoinKeys<'a>,
+    pub fill: crate::FillPolicy,
     pub axis: Axis,
     pub block_entries: NonZeroUsize,
     pub layout: Option<Layout>,

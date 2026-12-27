@@ -38,25 +38,39 @@ Whole-dataset AnnData `convert`, `slice` and `select` use rectangular blocks. An
 AnnData `vstack` aligns variable IDs and `hstack` aligns observation IDs.
 The default `--join exact` checks uniqueness and ordered equality. Use
 `inner` for the intersection in left order, `outer` for left order followed
-by right-only labels with zero fill, or `positional` to ignore annotations.
-Zero fill assumes structural absence means zero. The Matrix Market result
-carries no annotations. Use `Alignment::new` to obtain the ordered labels.
-The inner join counts retained records in a separate bounded scan.
+by right-only labels, or `positional` to skip identifier matching. An outer
+join rejects keys absent from one input by default. Use `--fill-policy zero`
+when an absent key represents a measured zero or `--fill-policy missing`
+when the coordinate was unavailable. A matrix value is implicit zero for
+either policy, so missing fill requires a result that also carries coverage.
+
+Plain `.mtx` writes the numerical matrix only. A `.mtxbundle` output
+directory is published with `matrix.mtx`, `obs.tsv`, `var.tsv`,
+`coverage.tsv`, and `join.tsv`. Select `.h5ad` or `.zarr` to write a
+standalone AnnData object with the joined matrix in `X`. The stacked axis
+gets `left:` and `right:` identifier prefixes and columns with the original
+identifiers and their input membership. Other source annotations and derived
+analysis objects are outside the joined object.
+
+The coverage flags record the presence of every shared key in each input.
+For AnnData, they appear at `uns/kira_concat/left` and
+`uns/kira_concat/right` in shared-axis order. When the recorded fill policy
+is `missing`, a false flag for the relevant input means every value for
+that key from that input is unavailable. Standard AnnData readers can access
+these flags as metadata. Algorithms must apply the flags before treating
+implicit zeros as measured quantities. Numerical CLI commands reject a joined
+AnnData input with a missing-fill policy unless the caller explicitly passes
+`--treat-unmeasured-as-zero`. Annotated axis selection rejects these inputs
+while reindexing of the coverage metadata is unsupported.
+
+The Matrix Market writers stream bounded blocks and the inner join counts
+retained records in a separate pass. Annotated output uses a materialized
+typed sparse result subject to `--max-entries`.
 
 The right slot inherits `--layer`. To combine differently named slots, set
 `--right-layer` and declare identical `--left-state` and `--right-state`.
 These are caller assertions. AnnData slot names alone cannot certify units.
 Bare numerical matrices are combined by position.
-
-### Independent limits
-
-`--max-input-entries` limits each numerical backed scan, ordered Matrix
-Market stream or external sort input. By default this is the platform index
-limit. `--max-entries` still caps eager reads and materialized backed selections,
-group accumulators and panels. Streamed output can exceed that size.
-`--block-entries` controls the read window. `--max-segments` limits axes.
-`--memory-bytes` controls managed decomposition workspace. These settings
-do not limit total process RSS or codec caches.
 
 For biological joins, point `--join-key` at a stable text ID column on the
 shared axis. Use `--left-join-key` and `--right-join-key` when the same
@@ -72,3 +86,13 @@ Use paired `--left-reference` / `--right-reference`, `--left-unit` /
 declarations to assert a common reference and annotation release, measurement
 unit and assay modality. The command compares the declared values exactly.
 File content alone cannot verify these caller assertions.
+
+### Independent limits
+
+`--max-input-entries` limits each numerical backed scan, ordered Matrix
+Market stream or external sort input. By default this is the platform index
+limit. `--max-entries` still caps eager reads and materialized backed selections,
+group accumulators and panels. Streamed output can exceed that size.
+`--block-entries` controls the read window. `--max-segments` limits axes.
+`--memory-bytes` controls managed decomposition workspace. These settings
+do not limit total process RSS or codec caches.

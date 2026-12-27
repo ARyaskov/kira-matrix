@@ -9,12 +9,14 @@ use serde_json::Value as Json;
 
 #[cfg(feature = "hdf5")]
 mod hdf5;
+mod joined;
 mod portable;
 mod select;
 mod stream;
 #[cfg(feature = "zarr")]
 mod zarr;
 
+pub use joined::write_concatenated;
 pub use select::{AxisSelection, SelectionLimits};
 
 pub type TransferError = Box<dyn std::error::Error + Send + Sync>;

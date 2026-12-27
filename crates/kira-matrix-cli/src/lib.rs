@@ -320,6 +320,13 @@ pub enum Unit {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum FillPolicy {
+    Reject,
+    Zero,
+    Missing,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum Scale {
     Counts,
     FractionalCounts,
@@ -338,6 +345,9 @@ pub struct Stack {
     /// Compare shared axis labels for AnnData. Bare matrices are positional.
     #[arg(long, value_enum)]
     pub join: Option<JoinMode>,
+    /// Treatment of features or observations absent from one input in an outer join.
+    #[arg(long, value_enum)]
+    pub fill_policy: Option<FillPolicy>,
     /// Use a text column on the shared axis from both inputs.
     #[arg(long, conflicts_with_all = ["left_join_key", "right_join_key"])]
     pub join_key: Option<String>,
@@ -421,6 +431,9 @@ pub struct Input {
     /// Accept absent measurements as zero only for a documented dense export.
     #[arg(long)]
     pub missing_as_zero: bool,
+    /// Permit numerical operations to interpret unavailable joined measurements as zero.
+    #[arg(long)]
+    pub treat_unmeasured_as_zero: bool,
     /// AnnData variable column containing stable identifiers.
     #[arg(long)]
     pub gene_id_column: Option<String>,

@@ -1,5 +1,7 @@
 //! Alignment of the shared axis in an annotated concatenation.
-use crate::Error;
+use std::collections::HashSet;
+
+use crate::{Axis, Error, Shape};
 
 /// Optional names of text columns to use in place of the AnnData indices.
 /// Both names must refer to identifiers in the same namespace.
@@ -127,6 +129,129 @@ impl Alignment {
             left: l,
             right: r,
         }))
+    }
+}
+
+/// Treatment of coordinates absent because the inputs have different axis keys.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FillPolicy {
+    #[default]
+    Reject,
+    Zero,
+    Missing,
+}
+
+/// Metadata of a joined matrix. The coverage vectors have one flag per shared
+/// identifier and input. For a missing-fill join, an implicit value is missing
+/// when its stacked identifier's source has no coverage of that shared key.
+#[derive(Debug)]
+pub struct ConcatenationAxes {
+    pub axis: Axis,
+    pub shared: Vec<String>,
+    pub stacked: Vec<String>,
+    pub original_ids: Vec<String>,
+    pub left_len: usize,
+    pub coverage: [Vec<bool>; 2],
+    pub fill: FillPolicy,
+}
+
+impl ConcatenationAxes {
+    pub fn labels(&self, axis: Axis) -> &[String] {
+        if axis == self.axis {
+            &self.stacked
+        } else {
+            &self.shared
+        }
+    }
+
+    pub fn source(&self, position: usize) -> &'static str {
+        if position < self.left_len {
+            "left"
+        } else {
+            "right"
+        }
+    }
+
+    pub(crate) fn new(
+        stacked: [Vec<String>; 2],
+        [left_shared, right_shared]: [Vec<String>; 2],
+        [left_shape, right_shape]: [Shape; 2],
+        options: crate::ConcatenateOptions<'_>,
+        axis_limit: usize,
+    ) -> Result<(Self, Option<Alignment>), Error> {
+        let (left_along, left_across) = options.axis.order(left_shape.rows, left_shape.cols);
+        let (right_along, right_across) = options.axis.order(right_shape.rows, right_shape.cols);
+        if (stacked[0].len() as u64, left_shared.len() as u64) != (left_along, left_across)
+            || (stacked[1].len() as u64, right_shared.len() as u64) != (right_along, right_across)
+        {
+            return Err(Error::InvalidStructure(
+                "axis labels do not match matrix dimensions",
+            ));
+        }
+        let alignment =
+            Alignment::new(left_shared.clone(), right_shared, options.join, axis_limit)?;
+        let shared = if let Some(alignment) = &alignment {
+            alignment.labels.clone()
+        } else {
+            if left_across != right_across {
+                return Err(Error::ShapeMismatch {
+                    left: left_shape,
+                    right: right_shape,
+                });
+            }
+            left_shared
+        };
+        let mut coverage = [vec![false; shared.len()], vec![false; shared.len()]];
+        if let Some(alignment) = &alignment {
+            for (covered, mapping) in coverage.iter_mut().zip([&alignment.left, &alignment.right]) {
+                for position in mapping.iter().flatten() {
+                    covered[*position as usize] = true;
+                }
+            }
+        } else {
+            coverage.iter_mut().for_each(|covered| covered.fill(true));
+        }
+        if options.fill == FillPolicy::Reject
+            && coverage.iter().any(|covered| covered.contains(&false))
+        {
+            return Err(Error::InvalidStructure(
+                "join requires an explicit fill policy for absent keys",
+            ));
+        }
+        let total = stacked[0]
+            .len()
+            .checked_add(stacked[1].len())
+            .ok_or(Error::Overflow("concatenated axis length"))?;
+        if total > axis_limit {
+            return Err(Error::LimitExceeded("concatenated axis length"));
+        }
+        let left_len = stacked[0].len();
+        let mut joined_ids = Vec::with_capacity(total);
+        let mut original_ids = Vec::with_capacity(total);
+        for (source, ids) in ["left", "right"].into_iter().zip(stacked) {
+            let mut seen = HashSet::with_capacity(ids.len());
+            for id in &ids {
+                if id.trim().is_empty() || !seen.insert(id.as_str()) {
+                    return Err(Error::InvalidStructure(
+                        "stacked axis requires unique nonempty identifiers per input",
+                    ));
+                }
+                joined_ids.push(format!("{source}:{id}"));
+            }
+            original_ids.extend(ids);
+        }
+        Ok((
+            Self {
+                axis: options.axis,
+                shared,
+                stacked: joined_ids,
+                original_ids,
+                left_len,
+                coverage,
+                fill: options.fill,
+            },
+            alignment,
+        ))
     }
 }
 

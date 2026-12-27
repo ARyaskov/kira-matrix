@@ -1,11 +1,56 @@
 //! One numerical dispatch path for sparse H5AD and Zarr.
 use super::*;
 
+#[derive(Clone, Copy)]
 pub(super) enum Backend {
     #[cfg(feature = "hdf5")]
     H5ad,
     #[cfg(feature = "zarr")]
     Zarr,
+}
+
+pub(super) fn check_missing_coverage(cli: &Cli, format: InputFormat) -> CliResult {
+    fn has_missing(format: InputFormat, path: &Path) -> Result<bool, kira_matrix::BackedError> {
+        match format {
+            #[cfg(feature = "hdf5")]
+            InputFormat::H5ad => Ok(kira_matrix::h5ad::has_missing_coverage(path)?),
+            #[cfg(feature = "zarr")]
+            InputFormat::Zarr => kira_matrix::zarr::has_missing_coverage(path),
+            _ => Ok(false),
+        }
+    }
+    let input = cli.command.input();
+    let annotated_output = cli.command.output().is_some_and(|output| {
+        output
+            .output
+            .extension()
+            .is_some_and(|ext| ext == "h5ad" || ext == "zarr")
+    });
+    let selects_axes = matches!(cli.command, Command::Slice { .. } | Command::Select { .. });
+    if matches!(
+        cli.command,
+        Command::Inspect(_)
+            | Command::Validate(_)
+            | Command::Shape(_)
+            | Command::Layers(_)
+            | Command::Obs(_)
+            | Command::Var(_)
+    ) || (annotated_output && matches!(cli.command, Command::Convert(_)))
+    {
+        return Ok(());
+    }
+
+    let mut missing = has_missing(format, &input.input).map_err(backed_error)?;
+    if let Command::Vstack(stack) | Command::Hstack(stack) = &cli.command {
+        missing |= has_missing(format, &stack.right).map_err(backed_error)?;
+    }
+    if missing && selects_axes && annotated_output {
+        return Err("annotated axis selection cannot reindex joined coverage".into());
+    }
+    if missing && !input.treat_unmeasured_as_zero {
+        return Err("joined input contains unavailable measurements; use --treat-unmeasured-as-zero only when zero fill is appropriate".into());
+    }
+    Ok(())
 }
 
 pub(super) fn read(cli: &Cli, backend: Backend, stdout: &mut impl Write) -> CliResult {
@@ -86,19 +131,33 @@ pub(super) fn read(cli: &Cli, backend: Backend, stdout: &mut impl Write) -> CliR
             .map_err(backed_error)?;
         }
         if let Command::Vstack(binary) | Command::Hstack(binary) = &cli.command {
-            return concatenate_backed(cli, binary, block, |writer, options| {
-                access!(
-                    concatenate_backed,
-                    (&input.input, slot),
-                    (
-                        &binary.right,
-                        anndata_slot(binary.right_layer.as_deref().or(input.layer.as_deref())),
-                    ),
-                    limits,
-                    writer,
-                    options,
-                )
-            });
+            let right_slot = anndata_slot(binary.right_layer.as_deref().or(input.layer.as_deref()));
+            return concatenate_backed(
+                cli,
+                binary,
+                block,
+                backend,
+                |writer, options| {
+                    access!(
+                        concatenate_backed,
+                        (&input.input, slot),
+                        (binary.right.as_path(), right_slot),
+                        limits,
+                        writer,
+                        options,
+                    )
+                },
+                |options| {
+                    access!(
+                        concatenate_annotated,
+                        (&input.input, slot),
+                        (binary.right.as_path(), right_slot),
+                        limits,
+                        options,
+                        cli.max_entries,
+                    )
+                },
+            );
         }
         if let Command::Select { output, rows, cols } = &cli.command {
             let options = selection_options(cli, rows, cols, block)?;
@@ -360,14 +419,49 @@ fn concatenate_backed(
     cli: &Cli,
     binary: &Stack,
     block: std::num::NonZeroUsize,
+    backend: Backend,
     write: impl FnOnce(
         &mut dyn Write,
         kira_matrix::ConcatenateOptions<'_>,
-    ) -> Result<(), kira_matrix::BackedError>,
+    ) -> Result<kira_matrix::ConcatenationAxes, kira_matrix::BackedError>,
+    collect: impl FnOnce(
+        kira_matrix::ConcatenateOptions<'_>,
+    ) -> Result<
+        (
+            kira_matrix::TypedSparseMatrix,
+            kira_matrix::ConcatenationAxes,
+        ),
+        kira_matrix::BackedError,
+    >,
 ) -> CliResult {
+    use kira_matrix::anndata::{self, AnnDataFormat, WriteOptions};
     let output = &binary.output;
-    if output.output.extension().is_none_or(|ext| ext != "mtx") {
-        return Err("backed concatenation requires .mtx output".into());
+    if output.output_layer.is_some() {
+        return Err("concatenation writes the joined matrix to X".into());
+    }
+    let extension = output.output.extension().and_then(|ext| ext.to_str());
+    let source_format = match backend {
+        #[cfg(feature = "hdf5")]
+        Backend::H5ad => AnnDataFormat::H5ad,
+        #[cfg(feature = "zarr")]
+        Backend::Zarr => AnnDataFormat::Zarr,
+    };
+    for source in [&output.source.input, &binary.right] {
+        let source = source.canonicalize()?;
+        let destination_parent = output
+            .output
+            .parent()
+            .filter(|part| !part.as_os_str().is_empty())
+            .unwrap_or(Path::new("."))
+            .canonicalize()?;
+        if output
+            .output
+            .canonicalize()
+            .is_ok_and(|path| path == source)
+            || (source_format == AnnDataFormat::Zarr && destination_parent.starts_with(source))
+        {
+            return Err("joined output must be outside the input datasets".into());
+        }
     }
     let axis = if matches!(cli.command, Command::Vstack(_)) {
         Axis::Rows
@@ -391,13 +485,135 @@ fn concatenate_backed(
             JoinMode::Outer => kira_matrix::Join::Outer,
             JoinMode::Positional => kira_matrix::Join::Positional,
         },
+        fill: match binary.fill_policy.unwrap_or(FillPolicy::Reject) {
+            FillPolicy::Reject => kira_matrix::FillPolicy::Reject,
+            FillPolicy::Zero => kira_matrix::FillPolicy::Zero,
+            FillPolicy::Missing => kira_matrix::FillPolicy::Missing,
+        },
         axis,
         block_entries: block,
         layout: output.storage.and_then(Storage::layout),
     };
-    atomic_output(&output.output, |writer| {
-        write(writer, options).map_err(backed_error)
+    match extension {
+        Some("mtx") => {
+            if options.fill == kira_matrix::FillPolicy::Missing {
+                return Err("missing fill requires .mtxbundle, .h5ad or .zarr output".into());
+            }
+            atomic_output(&output.output, |writer| {
+                write(writer, options).map_err(backed_error)?;
+                Ok(())
+            })
+        }
+        Some("mtxbundle") => {
+            let destination = &output.output;
+            let parent = destination
+                .parent()
+                .filter(|path| !path.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            if destination.symlink_metadata().is_ok() {
+                return Err("Matrix Market bundle destination already exists".into());
+            }
+            let temporary = tempfile::tempdir_in(parent)?;
+            let bundle = temporary.path().join("bundle");
+            std::fs::create_dir(&bundle)?;
+            let mut matrix = BufWriter::new(File::create(bundle.join("matrix.mtx"))?);
+            let axes = write(&mut matrix, options).map_err(backed_error)?;
+            matrix.flush()?;
+            matrix.get_ref().sync_all()?;
+            drop(matrix);
+            write_bundle_axes(&bundle, &axes)?;
+            if destination.symlink_metadata().is_ok() {
+                return Err("Matrix Market bundle destination already exists".into());
+            }
+            std::fs::rename(bundle, destination)?;
+            Ok(())
+        }
+        Some("h5ad" | "zarr") => {
+            let output_format = if extension == Some("h5ad") {
+                AnnDataFormat::H5ad
+            } else {
+                AnnDataFormat::Zarr
+            };
+            let (matrix, axes) = collect(options).map_err(backed_error)?;
+            anndata::write_concatenated(
+                (&output.source.input, source_format),
+                (&output.output, output_format),
+                matrix,
+                axes,
+                WriteOptions {
+                    block_entries: block,
+                    anndata_compatible: output.anndata_compatible,
+                },
+            )
+            .map_err(backed_error)
+        }
+        _ => Err("backed concatenation requires .mtx, .mtxbundle, .h5ad or .zarr output".into()),
+    }
+}
+
+fn write_bundle_axes(bundle: &Path, axes: &kira_matrix::ConcatenationAxes) -> CliResult {
+    fn write_field(sink: &mut impl Write, field: &str) -> std::io::Result<()> {
+        if field.contains(['\t', '\n', '\r', '"']) {
+            write!(sink, "\"{}\"", field.replace('"', "\"\""))
+        } else {
+            sink.write_all(field.as_bytes())
+        }
+    }
+    for (axis, name) in [(Axis::Rows, "obs.tsv"), (Axis::Columns, "var.tsv")] {
+        atomic_output(&bundle.join(name), |writer| {
+            if axis == axes.axis {
+                writeln!(writer, "id\tsource\toriginal_id")?;
+            } else {
+                writeln!(writer, "id")?;
+            }
+            for (index, value) in axes.labels(axis).iter().enumerate() {
+                write_field(writer, value)?;
+                if axis == axes.axis {
+                    write!(writer, "\t{}\t", axes.source(index))?;
+                    write_field(writer, &axes.original_ids[index])?;
+                }
+                writeln!(writer)?;
+            }
+            Ok(())
+        })?;
+    }
+    atomic_output(&bundle.join("coverage.tsv"), |writer| {
+        writeln!(writer, "id\tleft_observed\tright_observed")?;
+        for (index, key) in axes.shared.iter().enumerate() {
+            write_field(writer, key)?;
+            writeln!(
+                writer,
+                "\t{}\t{}",
+                axes.coverage[0][index], axes.coverage[1][index]
+            )?;
+        }
+        Ok(())
+    })?;
+    atomic_output(&bundle.join("join.tsv"), |writer| {
+        writeln!(writer, "stacked_axis\tfill_policy")?;
+        writeln!(
+            writer,
+            "{}\t{}",
+            stacked_axis_name(axes.axis),
+            fill_policy_name(axes.fill)
+        )?;
+        Ok(())
     })
+}
+
+fn stacked_axis_name(axis: Axis) -> &'static str {
+    match axis {
+        Axis::Rows => "obs",
+        Axis::Columns => "var",
+    }
+}
+
+fn fill_policy_name(policy: kira_matrix::FillPolicy) -> &'static str {
+    match policy {
+        kira_matrix::FillPolicy::Reject => "reject",
+        kira_matrix::FillPolicy::Zero => "zero",
+        kira_matrix::FillPolicy::Missing => "missing",
+    }
 }
 
 fn normalize_backed(

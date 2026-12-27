@@ -1,4 +1,5 @@
 """Test annotation-aware joins using independently written sparse AnnData inputs."""
+import csv
 import subprocess
 import sys
 import tempfile
@@ -37,9 +38,13 @@ def exercise(directory, suffix):
     store(right, ["b", "c", "a"], [4, 5, 6])
     join(fail=True)
     np.testing.assert_array_equal(join("--join", "inner", "--block-entries", "1"), [[1, 2], [6, 4]])
-    np.testing.assert_array_equal(join("--join", "outer"), [[1, 2, 3, 0], [6, 4, 0, 5]])
+    join("--join", "outer", fail=True)
+    join("--join", "outer", "--fill-policy", "missing", fail=True)
+    np.testing.assert_array_equal(join("--join", "outer", "--fill-policy", "zero"),
+                                  [[1, 2, 3, 0], [6, 4, 0, 5]])
+    check_annotated_result(directory, suffix, left, right)
     np.testing.assert_array_equal(join("--join", "positional"), [[1, 2, 3], [4, 5, 6]])
-    join("--join", "outer", "--right-layer", "counts", fail=True)
+    join("--join", "outer", "--fill-policy", "zero", "--right-layer", "counts", fail=True)
     join("--join", "inner", "--left-state", "counts", "--right-state", "normalized", fail=True)
     np.testing.assert_array_equal(join("--join", "inner", "--layer", "counts"), [[2, 4], [12, 8]])
     np.testing.assert_array_equal(join("--join", "inner", "--right-layer", "counts",
@@ -62,6 +67,50 @@ def exercise(directory, suffix):
     join("--join", "inner", *key_flags, fail=True)
     store(right, ["geneX", "geneY"], [23, 41], "gene_ids", ["ENSG1", "ENSG1"])
     join("--join", "inner", *key_flags, fail=True)
+
+
+def check_annotated_result(directory, suffix, left, right):
+    expected = [[1, 2, 3, 0], [6, 4, 0, 5]]
+    out = directory / f"joined{suffix}"
+    bundle = directory / f"{suffix[1:]}.mtxbundle"
+    base = [sys.argv[1], "vstack", "--input", left, "--right", right,
+            "--join", "outer", "--fill-policy", "missing", "--block-entries", "1"]
+    result = subprocess.run([*base, "--max-entries", "5", "--output", out], capture_output=True)
+    assert result.returncode != 0 and not out.exists(), result.stderr
+    subprocess.run([*base, "--output", out], check=True)
+    data = (ad.read_h5ad if suffix == ".h5ad" else ad.read_zarr)(out)
+    np.testing.assert_array_equal(data.X.toarray(), expected)
+    assert data.X.dtype == np.int32, data.X.dtype
+    assert list(data.obs_names) == ["left:0", "right:0"]
+    assert list(data.var_names) == ["a", "b", "d", "c"]
+    assert list(data.obs["kira_original_id"]) == ["0", "0"]
+    assert list(data.obs["kira_source"]) == ["left", "right"]
+    metadata = data.uns["kira_concat"]
+    assert metadata["fill_policy"] == "missing" and metadata["stacked_axis"] == "obs"
+    np.testing.assert_array_equal(metadata["left"], [True, True, True, False])
+    np.testing.assert_array_equal(metadata["right"], [True, True, False, True])
+
+    sum_command = [sys.argv[1], "sum", "--input", out]
+    unknown = subprocess.run(sum_command, capture_output=True)
+    assert unknown.returncode != 0 and b"unavailable measurements" in unknown.stderr
+    explicit = subprocess.run([*sum_command, "--treat-unmeasured-as-zero"],
+                              capture_output=True, check=True)
+    assert int(explicit.stdout) == 21
+
+    subprocess.run([*base, "--output", bundle], check=True)
+    np.testing.assert_array_equal(mmread(bundle / "matrix.mtx", spmatrix=True).toarray(), expected)
+
+    def read_tsv(name):
+        with (bundle / name).open(newline="", encoding="utf-8") as table:
+            return list(csv.reader(table, delimiter="\t"))
+
+    assert read_tsv("obs.tsv") == [["id", "source", "original_id"],
+                                   ["left:0", "left", "0"], ["right:0", "right", "0"]]
+    assert read_tsv("var.tsv") == [["id"], ["a"], ["b"], ["d"], ["c"]]
+    assert read_tsv("coverage.tsv") == [["id", "left_observed", "right_observed"],
+                                        ["a", "true", "true"], ["b", "true", "true"],
+                                        ["d", "true", "false"], ["c", "false", "true"]]
+    assert read_tsv("join.tsv") == [["stacked_axis", "fill_policy"], ["obs", "missing"]]
 
 
 if __name__ == "__main__":

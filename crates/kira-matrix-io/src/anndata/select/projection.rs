@@ -125,7 +125,7 @@ fn mapped_run(positions: &Positions, start: usize, end: usize) -> Range<usize> {
     first..first + (end - start)
 }
 
-pub(super) fn memory(shape: Vec<usize>, values: ArrayData) -> Box<dyn InputArray> {
+pub(in crate::anndata) fn memory(shape: Vec<usize>, values: ArrayData) -> Box<dyn InputArray> {
     Box::new(MemoryArray {
         shape,
         dtype: values.dtype(),

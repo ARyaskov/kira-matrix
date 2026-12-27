@@ -18,7 +18,7 @@ use hdf5_metno::{
 use crate::{
     Axis, BackedError, BackedSums, DType, Error, Layout, SelectionOptions, Shape, SliceOptions,
     SparseMatrix, TypedSparseMatrix,
-    backed::{Backing, dispatch_dtype, dispatch_sum_dtype},
+    backed::{Backing, PreparedConcatenation, dispatch_dtype, dispatch_sum_dtype},
 };
 
 #[derive(Debug)]
@@ -384,34 +384,96 @@ pub fn spmm_backed(
 }
 
 /// Streams two same-dtype sparse slots into a joined Matrix Market matrix.
+/// Coverage from a missing-fill join must be persisted by the caller.
 pub fn concatenate_backed(
     left: (&Path, MatrixSlot<'_>),
     right: (&Path, MatrixSlot<'_>),
     limits: H5adLimits,
     writer: impl std::io::Write,
     options: crate::ConcatenateOptions<'_>,
-) -> Result<(), BackedError> {
-    options.keys.validate(options.join)?;
-    let alignment = if options.join == crate::Join::Positional {
-        None
-    } else {
-        let axis = match options.axis {
-            Axis::Rows => Axis::Columns,
-            Axis::Columns => Axis::Rows,
+) -> Result<crate::ConcatenationAxes, BackedError> {
+    let PreparedConcatenation {
+        left,
+        right,
+        kind,
+        axes,
+        alignment,
+    } = prepare_concatenation(left, right, limits, options)?;
+    macro_rules! concatenate {
+        ($type:ty, $kind:ident) => {
+            left.backing::<$type>().concatenate(
+                &right.backing::<$type>(),
+                writer,
+                options,
+                alignment,
+            )?
         };
-        crate::Alignment::new(
-            axis_keys(left.0, left.1, axis, options.keys.left, limits.max_segments)?,
-            axis_keys(
-                right.0,
-                right.1,
-                axis,
-                options.keys.right,
-                limits.max_segments,
-            )?,
-            options.join,
-            limits.max_segments,
-        )?
+    }
+    dispatch_dtype!(kind, concatenate);
+    Ok(axes)
+}
+
+/// Collects a typed, bounded join with both labeled axes and compact coverage.
+pub fn concatenate_annotated(
+    left: (&Path, MatrixSlot<'_>),
+    right: (&Path, MatrixSlot<'_>),
+    limits: H5adLimits,
+    options: crate::ConcatenateOptions<'_>,
+    max_entries: usize,
+) -> Result<(TypedSparseMatrix, crate::ConcatenationAxes), BackedError> {
+    let PreparedConcatenation {
+        left,
+        right,
+        kind,
+        axes,
+        alignment,
+    } = prepare_concatenation(left, right, limits, options)?;
+    macro_rules! concatenate {
+        ($type:ty, $kind:ident) => {
+            TypedSparseMatrix::$kind(left.backing::<$type>().concatenate_sparse(
+                &right.backing::<$type>(),
+                options,
+                &axes,
+                alignment,
+                max_entries,
+            )?)
+        };
+    }
+    let matrix = dispatch_dtype!(kind, concatenate);
+    Ok((matrix, axes))
+}
+
+fn prepare_concatenation(
+    left: (&Path, MatrixSlot<'_>),
+    right: (&Path, MatrixSlot<'_>),
+    limits: H5adLimits,
+    options: crate::ConcatenateOptions<'_>,
+) -> Result<PreparedConcatenation<SparseGroup>, BackedError> {
+    options.keys.validate(options.join)?;
+    let shared_axis = match options.axis {
+        Axis::Rows => Axis::Columns,
+        Axis::Columns => Axis::Rows,
     };
+    let stacked = [
+        axis_labels(left.0, left.1, options.axis, limits.max_segments)?,
+        axis_labels(right.0, right.1, options.axis, limits.max_segments)?,
+    ];
+    let shared = [
+        axis_keys(
+            left.0,
+            left.1,
+            shared_axis,
+            options.keys.left,
+            limits.max_segments,
+        )?,
+        axis_keys(
+            right.0,
+            right.1,
+            shared_axis,
+            options.keys.right,
+            limits.max_segments,
+        )?,
+    ];
     let left = open_sparse(left.0, left.1, limits)?;
     let right = open_sparse(right.0, right.1, limits)?;
     let kind = dtype(&left.data)?;
@@ -420,17 +482,20 @@ pub fn concatenate_backed(
             Error::InvalidStructure("backed concatenation requires matching dtypes").into(),
         );
     }
-    macro_rules! concatenate {
-        ($type:ty, $kind:ident) => {
-            left.backing::<$type>().concatenate(
-                &right.backing::<$type>(),
-                writer,
-                options,
-                alignment,
-            )
-        };
-    }
-    dispatch_dtype!(kind, concatenate)
+    let (axes, alignment) = crate::ConcatenationAxes::new(
+        stacked,
+        shared,
+        [left.info.shape, right.info.shape],
+        options,
+        limits.max_segments,
+    )?;
+    Ok(PreparedConcatenation {
+        left,
+        right,
+        kind,
+        axes,
+        alignment,
+    })
 }
 
 impl SparseGroup {
@@ -606,6 +671,17 @@ fn indexes(dataset: Dataset) -> Result<Vec<u64>, H5adError> {
             "sparse offsets and indexes require 32-bit or 64-bit integers",
         )),
     }
+}
+
+/// Reports whether this joined dataset declares a missing-fill coverage mask.
+pub fn has_missing_coverage(path: &Path) -> Result<bool, H5adError> {
+    let file = File::open(path)?;
+    if !file.link_exists("uns") || !file.link_exists("uns/kira_concat") {
+        return Ok(false);
+    }
+    let policy = file.dataset("uns/kira_concat/fill_policy")?;
+    let value = policy.read_scalar::<VarLenUnicode>()?;
+    Ok(value.as_str() == "missing")
 }
 
 /// Reads the selected AnnData observation or feature index. Feature labels

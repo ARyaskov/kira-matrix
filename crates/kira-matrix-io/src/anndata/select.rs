@@ -13,7 +13,7 @@ use super::{
 };
 use crate::{Error, Layout};
 
-mod projection;
+pub(super) mod projection;
 mod sparse;
 
 /// Positional selection for one AnnData axis.
