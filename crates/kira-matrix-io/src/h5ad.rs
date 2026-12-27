@@ -62,19 +62,14 @@ impl From<Error> for H5adError {
 
 pub use crate::MatrixSlot;
 
-#[derive(Clone, Copy, Debug)]
-pub struct H5adLimits {
-    pub max_entries: usize,
-    pub max_segments: usize,
-}
+pub use crate::SparseLimits as H5adLimits;
 
-impl Default for H5adLimits {
-    fn default() -> Self {
-        Self {
-            max_entries: 10_000_000,
-            max_segments: 10_000_000,
-        }
-    }
+pub fn sparse_shape(
+    path: &Path,
+    slot: MatrixSlot<'_>,
+    limits: H5adLimits,
+) -> Result<Shape, H5adError> {
+    Ok(inspect_sparse(path, slot, limits)?.shape)
 }
 
 #[derive(Clone, Copy, Debug)]

@@ -20,11 +20,7 @@ use crate::{
 
 pub type ZarrError = Box<dyn std::error::Error + Send + Sync>;
 
-#[derive(Clone, Copy, Debug)]
-pub struct ZarrLimits {
-    pub max_entries: usize,
-    pub max_segments: usize,
-}
+pub use crate::SparseLimits as ZarrLimits;
 
 type Store = Arc<FilesystemStore>;
 type ZarrArray = Array<FilesystemStore>;

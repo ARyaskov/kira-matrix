@@ -57,3 +57,19 @@ pub use backed::{
     BackedError, BackedSums, ComputeLimits, ConcatenateOptions, MarketExport, SelectionOptions,
     SliceOptions,
 };
+
+/// Shared sparse array bounds for AnnData backends.
+#[derive(Clone, Copy, Debug)]
+pub struct SparseLimits {
+    pub max_entries: usize,
+    pub max_segments: usize,
+}
+
+impl Default for SparseLimits {
+    fn default() -> Self {
+        Self {
+            max_entries: 10_000_000,
+            max_segments: 10_000_000,
+        }
+    }
+}

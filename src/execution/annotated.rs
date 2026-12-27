@@ -1,0 +1,431 @@
+//! One numerical dispatch path for sparse H5AD and Zarr.
+use super::*;
+
+pub(super) enum Backend {
+    #[cfg(feature = "hdf5")]
+    H5ad,
+    #[cfg(feature = "zarr")]
+    Zarr,
+}
+
+pub(super) fn read(cli: &Cli, backend: Backend, stdout: &mut impl Write) -> CliResult {
+    let input = cli.command.input();
+    macro_rules! access {
+        ($method:ident, $($arg:expr),* $(,)?) => {{
+            match backend {
+                #[cfg(feature="hdf5")]
+                Backend::H5ad => kira_matrix::h5ad::$method($($arg),*).map_err(kira_matrix::BackedError::from),
+                #[cfg(feature="zarr")]
+                Backend::Zarr => kira_matrix::zarr::$method($($arg),*),
+            }
+        }};
+    }
+    let limits = kira_matrix::SparseLimits {
+        max_entries: if backed_block(cli).is_some() {
+            cli.max_input_entries
+        } else {
+            cli.max_entries
+        },
+        max_segments: cli.max_segments,
+    };
+    if matches!(cli.command, Command::Layers(_)) {
+        for name in access!(layers, &input.input).map_err(backed_error)? {
+            writeln!(stdout, "{name}")?;
+        }
+        return Ok(());
+    }
+    let slot = anndata_slot(input.layer.as_deref());
+    if matches!(cli.command, Command::Obs(_) | Command::Var(_)) {
+        let axis = if matches!(cli.command, Command::Obs(_)) {
+            Axis::Rows
+        } else {
+            Axis::Columns
+        };
+        for label in access!(axis_labels, &input.input, slot, axis, cli.max_segments)
+            .map_err(backed_error)?
+        {
+            writeln!(stdout, "{label:?}")?;
+        }
+        return Ok(());
+    }
+    if matches!(cli.command, Command::Shape(_)) {
+        let shape = access!(sparse_shape, &input.input, slot, limits).map_err(backed_error)?;
+        writeln!(stdout, "{}\t{}", shape.rows, shape.cols)?;
+        return Ok(());
+    }
+    if let Some(block) = backed_block(cli) {
+        if let Command::Vstack(binary) | Command::Hstack(binary) = &cli.command {
+            return concatenate_backed(cli, binary, block, |writer, options| {
+                access!(
+                    concatenate_backed,
+                    (&input.input, slot),
+                    (
+                        &binary.right,
+                        anndata_slot(binary.right_layer.as_deref().or(input.layer.as_deref())),
+                    ),
+                    limits,
+                    writer,
+                    options,
+                )
+            });
+        }
+        if let Command::Select { output, rows, cols } = &cli.command {
+            let options = selection_options(cli, rows, cols, block)?;
+            let result = access!(select_backed, &input.input, slot, limits, options)
+                .map_err(backed_error)?;
+            return save_backed_result(output, result, cli.max_segments);
+        }
+        if let Command::Aggregate {
+            output,
+            groups,
+            group_count,
+        } = &cli.command
+        {
+            let shape = access!(sparse_shape, &input.input, slot, limits).map_err(backed_error)?;
+            let observations = cli.observations.unwrap_or(Direction::Rows);
+            check_axis_length(shape, observations, cli.max_segments)?;
+            if *group_count > cli.max_segments as u64 {
+                return Err("group count exceeds --max-segments".into());
+            }
+            let groups = read_lines::<u64>(
+                groups,
+                Axis::from(observations).order(shape.rows, shape.cols).0,
+            )?;
+            let result = access!(
+                group_backed,
+                &input.input,
+                slot,
+                limits,
+                observations.into(),
+                &groups,
+                *group_count,
+                kira_matrix::ComputeLimits {
+                    block_entries: block,
+                    max_output_entries: cli.max_entries,
+                },
+            )
+            .map_err(backed_error)?;
+            return save_backed_result(output, result, cli.max_segments);
+        }
+        if let Command::Spmm {
+            right,
+            right_columns,
+            ..
+        } = &cli.command
+        {
+            let shape = access!(sparse_shape, &input.input, slot, limits).map_err(backed_error)?;
+            let right = read_dense_panel(right, shape, *right_columns, cli.max_entries)?;
+            let product = access!(
+                spmm_backed,
+                &input.input,
+                slot,
+                limits,
+                &right,
+                *right_columns,
+                kira_matrix::ComputeLimits {
+                    block_entries: block,
+                    max_output_entries: cli.max_entries,
+                },
+            )
+            .map_err(backed_error)?;
+            return write_dense_panel(stdout, &product, *right_columns);
+        }
+        if let Command::Matvec { vector, .. } = &cli.command {
+            let shape = access!(sparse_shape, &input.input, slot, limits).map_err(backed_error)?;
+            let vector = read_backed_vector(vector, shape, cli.max_segments)?;
+            let result = access!(matvec_backed, &input.input, slot, limits, &vector, block,)
+                .map_err(backed_error)?;
+            for value in result {
+                writeln!(stdout, "{value}")?;
+            }
+            return Ok(());
+        }
+        if let Command::Normalize { output, target_sum } = &cli.command {
+            return normalize_backed(output, |writer, layout| {
+                access!(
+                    normalize_backed,
+                    &input.input,
+                    slot,
+                    limits,
+                    writer,
+                    (
+                        cli.observations.unwrap_or(Direction::Rows).into(),
+                        *target_sum,
+                    ),
+                    block,
+                    layout,
+                )
+            });
+        }
+        return execute_backed(
+            cli,
+            block,
+            stdout,
+            |axis, entries| access!(sum_backed, &input.input, slot, limits, axis, entries),
+            |options| access!(slice_backed, &input.input, slot, limits, options),
+            |axis, ddof, entries| {
+                access!(
+                    moments_backed,
+                    &input.input,
+                    slot,
+                    limits,
+                    axis,
+                    ddof,
+                    entries,
+                )
+            },
+            |writer, options| {
+                access!(
+                    write_market_backed,
+                    &input.input,
+                    slot,
+                    limits,
+                    writer,
+                    options,
+                )
+            },
+        );
+    }
+    let matrix = access!(read_sparse, &input.input, slot, limits).map_err(backed_error)?;
+    execute_typed(cli, matrix, "observations-by-variables", stdout)
+}
+
+pub(super) fn transfer_anndata(
+    cli: &Cli,
+    input: &Input,
+    format: InputFormat,
+    output: &Output,
+    h5ad: bool,
+) -> CliResult {
+    use kira_matrix::anndata::{self, AnnDataFormat, AxisSelection, SelectionLimits, WriteOptions};
+
+    if input.layer.is_some()
+        || output.output_layer.is_some()
+        || output.storage.is_some()
+        || output.reject_duplicates
+    {
+        return Err("whole-dataset AnnData transfer requires input and output without slot or storage options".into());
+    }
+    let source = match format {
+        InputFormat::H5ad => AnnDataFormat::H5ad,
+        InputFormat::Zarr => AnnDataFormat::Zarr,
+        _ => return Err("expected an AnnData source".into()),
+    };
+    let destination = if h5ad {
+        AnnDataFormat::H5ad
+    } else {
+        AnnDataFormat::Zarr
+    };
+    let options = WriteOptions {
+        block_entries: cli
+            .block_entries
+            .unwrap_or(WriteOptions::default().block_entries),
+        anndata_compatible: output.anndata_compatible,
+    };
+    let (rows, cols) = match &cli.command {
+        Command::Convert(_) => {
+            return anndata::transcode_with_options(
+                &input.input,
+                source,
+                &output.output,
+                destination,
+                options,
+            )
+            .map_err(backed_error);
+        }
+        Command::Slice { rows, cols, .. } => (
+            rows.clone()
+                .map_or(AxisSelection::All, AxisSelection::Range),
+            cols.clone()
+                .map_or(AxisSelection::All, AxisSelection::Range),
+        ),
+        Command::Select { rows, cols, .. } => {
+            (AxisSelection::Indices(rows), AxisSelection::Indices(cols))
+        }
+        _ => return Err("cross-format AnnData output supports convert, slice and select".into()),
+    };
+    let limits = SelectionLimits {
+        max_entries: cli.max_entries,
+        max_segments: cli.max_segments,
+    };
+    anndata::select_axes_with_options(
+        &input.input,
+        source,
+        &output.output,
+        destination,
+        (rows, cols),
+        limits,
+        options,
+    )
+    .map_err(backed_error)
+}
+
+fn read_backed_vector(
+    path: &Path,
+    shape: kira_matrix::Shape,
+    max_segments: usize,
+) -> Result<Vec<kira_matrix::Numeric>, Box<dyn Error>> {
+    struct VectorValue(kira_matrix::Numeric);
+    impl std::str::FromStr for VectorValue {
+        type Err = std::num::ParseFloatError;
+        fn from_str(text: &str) -> Result<Self, Self::Err> {
+            if let Ok(value) = text.parse::<i128>() {
+                Ok(Self(kira_matrix::Numeric::Integer(value)))
+            } else {
+                Ok(Self(kira_matrix::Numeric::Float(text.parse()?)))
+            }
+        }
+    }
+    check_axis_length(shape, Direction::Rows, max_segments)?;
+    check_axis_length(shape, Direction::Columns, max_segments)?;
+    Ok(read_lines::<VectorValue>(path, shape.cols)?
+        .into_iter()
+        .map(|value| value.0)
+        .collect())
+}
+
+pub(super) fn backed_error(error: kira_matrix::BackedError) -> Box<dyn Error> {
+    error
+}
+
+fn selection_options<'a>(
+    cli: &Cli,
+    rows: &'a [u64],
+    cols: &'a [u64],
+    block: std::num::NonZeroUsize,
+) -> Result<kira_matrix::SelectionOptions<'a>, Box<dyn Error>> {
+    if rows.len() > cli.max_segments || cols.len() > cli.max_segments {
+        return Err("selection axis length exceeds --max-segments".into());
+    }
+    Ok(kira_matrix::SelectionOptions {
+        rows,
+        cols,
+        block_entries: block,
+        max_output_entries: cli.max_entries,
+    })
+}
+
+fn save_backed_result(
+    output: &Output,
+    result: kira_matrix::TypedSparseMatrix,
+    max_segments: usize,
+) -> CliResult {
+    with_matrix!(result, matrix => save(output, matrix.view(), max_segments))
+}
+
+fn backed_block(cli: &Cli) -> Option<std::num::NonZeroUsize> {
+    cli.block_entries.or_else(|| {
+        matches!(cli.command, Command::Vstack(_) | Command::Hstack(_))
+            .then(|| std::num::NonZeroUsize::new(65536).unwrap())
+    })
+}
+
+fn concatenate_backed(
+    cli: &Cli,
+    binary: &Stack,
+    block: std::num::NonZeroUsize,
+    write: impl FnOnce(
+        &mut dyn Write,
+        kira_matrix::ConcatenateOptions,
+    ) -> Result<(), kira_matrix::BackedError>,
+) -> CliResult {
+    let output = &binary.output;
+    if output.output.extension().is_none_or(|ext| ext != "mtx") {
+        return Err("backed concatenation requires .mtx output".into());
+    }
+    let axis = if matches!(cli.command, Command::Vstack(_)) {
+        Axis::Rows
+    } else {
+        Axis::Columns
+    };
+    let options = kira_matrix::ConcatenateOptions {
+        join: match binary.join.unwrap_or(JoinMode::Exact) {
+            JoinMode::Exact => kira_matrix::Join::Exact,
+            JoinMode::Inner => kira_matrix::Join::Inner,
+            JoinMode::Outer => kira_matrix::Join::Outer,
+            JoinMode::Positional => kira_matrix::Join::Positional,
+        },
+        axis,
+        block_entries: block,
+        layout: output.storage.and_then(Storage::layout),
+    };
+    atomic_output(&output.output, |writer| {
+        write(writer, options).map_err(backed_error)
+    })
+}
+
+fn normalize_backed(
+    output: &Output,
+    write: impl FnOnce(&mut dyn Write, Option<Layout>) -> Result<(), kira_matrix::BackedError>,
+) -> CliResult {
+    if output.output.extension().is_none_or(|ext| ext != "mtx") {
+        return Err("backed normalization requires .mtx output".into());
+    }
+    atomic_output(&output.output, |writer| {
+        write(writer, output.storage.and_then(Storage::layout)).map_err(backed_error)
+    })
+}
+
+fn execute_backed(
+    cli: &Cli,
+    block: std::num::NonZeroUsize,
+    stdout: &mut impl Write,
+    sum: impl FnOnce(
+        Option<Axis>,
+        std::num::NonZeroUsize,
+    ) -> Result<kira_matrix::BackedSums, kira_matrix::BackedError>,
+    slice: impl FnOnce(
+        kira_matrix::SliceOptions,
+    ) -> Result<kira_matrix::TypedSparseMatrix, kira_matrix::BackedError>,
+    stats: impl FnOnce(
+        Axis,
+        u64,
+        std::num::NonZeroUsize,
+    ) -> Result<Vec<kira_matrix::Moments>, kira_matrix::BackedError>,
+    export: impl FnOnce(
+        &mut dyn Write,
+        kira_matrix::MarketExport,
+    ) -> Result<(), kira_matrix::BackedError>,
+) -> CliResult {
+    match &cli.command {
+        Command::Sum(reduction) => {
+            match sum(reduction.axis.map(Axis::from), block).map_err(backed_error)? {
+                kira_matrix::BackedSums::Total(total) => writeln!(stdout, "{total}")?,
+                kira_matrix::BackedSums::Axis(values) => {
+                    for value in values {
+                        writeln!(stdout, "{value}")?;
+                    }
+                }
+            }
+        }
+        Command::Slice { output, rows, cols } => {
+            let matrix = slice(kira_matrix::SliceOptions {
+                rows: rows.clone(),
+                cols: cols.clone(),
+                block_entries: block,
+                max_output_entries: cli.max_entries,
+            })
+            .map_err(backed_error)?;
+            with_matrix!(matrix, matrix => save(output, matrix.view(), cli.max_segments))?;
+        }
+        Command::Stats { axis, ddof, .. } => operators::write_stats(
+            stdout,
+            stats((*axis).into(), *ddof, block).map_err(backed_error)?,
+        )?,
+        Command::Convert(output) | Command::Transpose(output) => {
+            if output.output.extension().is_none_or(|ext| ext != "mtx") {
+                return Err("backed conversion and transpose currently require .mtx output".into());
+            }
+            let options = kira_matrix::MarketExport {
+                block_entries: block,
+                transpose: matches!(cli.command, Command::Transpose(_)),
+                layout: output.storage.and_then(Storage::layout),
+            };
+            atomic_output(&output.output, |writer| {
+                export(writer, options).map_err(backed_error)
+            })?;
+        }
+        _ => return Err("unsupported backed execution command".into()),
+    }
+    Ok(())
+}

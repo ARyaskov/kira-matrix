@@ -1,0 +1,711 @@
+use std::{
+    error::Error,
+    fs::File,
+    io::{self, BufRead, BufReader, BufWriter, Write},
+    path::Path,
+};
+
+use kira_matrix::{
+    Arithmetic, Axis, DuplicatePolicy, ExactCast, Layout, SparseView, Value, ZeroPolicy,
+    market::{MarketMatrix, MarketOptions, MarketValue, read_matrix_market, write_matrix_market},
+};
+use kira_matrix_cli::*;
+
+type CliResult = Result<(), Box<dyn Error>>;
+#[cfg(feature = "npz")]
+trait NpzCliValue: kira_matrix::npz::NpyValue {}
+#[cfg(feature = "npz")]
+impl<T: kira_matrix::npz::NpyValue> NpzCliValue for T {}
+#[cfg(not(feature = "npz"))]
+trait NpzCliValue {}
+#[cfg(not(feature = "npz"))]
+impl<T> NpzCliValue for T {}
+
+#[cfg(feature = "hdf5")]
+trait H5adCliValue: kira_matrix::h5ad::H5adValue {}
+#[cfg(feature = "hdf5")]
+impl<T: kira_matrix::h5ad::H5adValue> H5adCliValue for T {}
+#[cfg(not(feature = "hdf5"))]
+trait H5adCliValue {}
+#[cfg(not(feature = "hdf5"))]
+impl<T> H5adCliValue for T {}
+
+#[cfg(feature = "zarr")]
+trait ZarrCliValue: kira_matrix::zarr::ZarrValue {}
+#[cfg(feature = "zarr")]
+impl<T: kira_matrix::zarr::ZarrValue> ZarrCliValue for T {}
+#[cfg(not(feature = "zarr"))]
+trait ZarrCliValue {}
+#[cfg(not(feature = "zarr"))]
+impl<T> ZarrCliValue for T {}
+
+trait CliValue: MarketValue + NpzCliValue + H5adCliValue + ZarrCliValue {}
+impl<T: MarketValue + NpzCliValue + H5adCliValue + ZarrCliValue> CliValue for T {}
+
+#[cfg(feature = "linalg")]
+fn svd_options(args: &Decompose) -> kira_matrix::SvdOptions {
+    kira_matrix::SvdOptions {
+        rank: args.rank,
+        oversampling: args.oversampling,
+        power_iterations: args.power_iterations,
+        projected_iterations: args.projected_iterations,
+        seed: args.seed,
+        tolerance: args.tolerance,
+        memory_bytes: args.memory_bytes,
+    }
+}
+
+fn product_limits(args: &Product, max_entries: usize) -> kira_matrix::ProductLimits {
+    kira_matrix::ProductLimits {
+        output_entries: max_entries,
+        row_candidates: args.max_row_candidates,
+        products: args.max_products,
+    }
+}
+
+#[cfg(any(feature = "npz", feature = "hdf5", feature = "zarr"))]
+macro_rules! with_matrix {
+    ($value:expr, $matrix:ident => $call:expr) => {
+        match $value {
+            kira_matrix::TypedSparseMatrix::Bool($matrix) => $call,
+            kira_matrix::TypedSparseMatrix::U8($matrix) => $call,
+            kira_matrix::TypedSparseMatrix::U16($matrix) => $call,
+            kira_matrix::TypedSparseMatrix::U32($matrix) => $call,
+            kira_matrix::TypedSparseMatrix::U64($matrix) => $call,
+            kira_matrix::TypedSparseMatrix::I32($matrix) => $call,
+            kira_matrix::TypedSparseMatrix::I64($matrix) => $call,
+            kira_matrix::TypedSparseMatrix::F32($matrix) => $call,
+            kira_matrix::TypedSparseMatrix::F64($matrix) => $call,
+        }
+    };
+}
+
+#[cfg(any(feature = "hdf5", feature = "zarr"))]
+mod annotated;
+#[cfg(any(feature = "hdf5", feature = "zarr"))]
+use annotated::transfer_anndata;
+mod operators;
+use operators::execute;
+mod output;
+use output::*;
+
+pub(super) fn run(cli: &Cli, stdout: &mut impl Write) -> CliResult {
+    kira_matrix::check_hardware()?;
+    let input = cli.command.input();
+    let format = match input.input_format {
+        InputFormat::Auto if input.input.extension().is_some_and(|ext| ext == "mtx") => {
+            InputFormat::MatrixMarket
+        }
+        InputFormat::Auto if input.input.extension().is_some_and(|ext| ext == "npz") => {
+            InputFormat::ScipyNpz
+        }
+        InputFormat::Auto if input.input.extension().is_some_and(|ext| ext == "h5ad") => {
+            InputFormat::H5ad
+        }
+        InputFormat::Auto if input.input.extension().is_some_and(|ext| ext == "zarr") => {
+            InputFormat::Zarr
+        }
+        InputFormat::Auto
+            if input
+                .input
+                .file_name()
+                .is_some_and(|name| name == "kira-organelle.bin") =>
+        {
+            InputFormat::KiraCache
+        }
+        InputFormat::Auto
+            if input
+                .input
+                .file_name()
+                .is_some_and(|name| name == "expr.bin") =>
+        {
+            InputFormat::ExprBin
+        }
+        InputFormat::Auto => {
+            return Err(
+                "unrecognized input path; specify --input-format for a supported format".into(),
+            );
+        }
+        requested => requested,
+    };
+
+    if let Command::Vstack(stack) | Command::Hstack(stack) = &cli.command {
+        if stack.left_state != stack.right_state {
+            return Err("incompatible measurement states".into());
+        }
+        if matches!(format, InputFormat::H5ad | InputFormat::Zarr) {
+            if stack
+                .right_layer
+                .as_deref()
+                .is_some_and(|name| name != input.layer.as_deref().unwrap_or("X"))
+                && stack.left_state.is_none()
+            {
+                return Err(
+                    "different slots require matching --left-state and --right-state".into(),
+                );
+            }
+        } else if stack.right_layer.is_some()
+            || stack.join.is_some_and(|j| j != JoinMode::Positional)
+        {
+            return Err("label joins and right layer selection require AnnData".into());
+        }
+    }
+    if input.symbols && !matches!(cli.command, Command::Var(_)) {
+        return Err("--symbols requires var".into());
+    }
+    let custom_columns = input.gene_id_column.is_some() || input.gene_symbol_column.is_some();
+    if (input.hdf5_buffer_bytes.is_some()
+        || input.shared_labels
+        || input.missing_as_zero
+        || input.symbols
+        || custom_columns)
+        && !matches!(
+            format,
+            InputFormat::ScioF32 | InputFormat::ScioU64 | InputFormat::ScioF64
+        )
+    {
+        return Err("single-cell options require a single-cell reader".into());
+    }
+    if cli.block_entries.is_some()
+        && (!matches!(format, InputFormat::H5ad | InputFormat::Zarr)
+            || !matches!(
+                cli.command,
+                Command::Sum(_)
+                    | Command::Slice { .. }
+                    | Command::Select { .. }
+                    | Command::Aggregate { .. }
+                    | Command::Vstack(_)
+                    | Command::Hstack(_)
+                    | Command::Spmm { .. }
+                    | Command::Stats { .. }
+                    | Command::Convert(_)
+                    | Command::Transpose(_)
+                    | Command::Matvec { .. }
+                    | Command::Normalize { .. }
+            ))
+    {
+        return Err("--block-entries requires sum, stats, slice, select, aggregate, vstack, hstack, convert, transpose, matvec, spmm or normalize with H5AD or Zarr input".into());
+    }
+    if let Some(output) = cli.command.output() {
+        let extension = output.output.extension().and_then(|ext| ext.to_str());
+        let h5ad = extension == Some("h5ad");
+        let zarr = extension == Some("zarr");
+        if output.anndata_compatible
+            && (!h5ad
+                || !matches!(
+                    cli.command,
+                    Command::Convert(_) | Command::Slice { .. } | Command::Select { .. }
+                ))
+        {
+            return Err(
+                "--anndata-compatible requires convert, slice or select with H5AD output".into(),
+            );
+        }
+        if !h5ad && !zarr && output.output_layer.is_some() {
+            return Err("--output-layer requires AnnData H5AD or Zarr output".into());
+        }
+        if h5ad || zarr {
+            if h5ad && !cfg!(feature = "hdf5") {
+                return Err("AnnData H5AD output requires the hdf5 build feature".into());
+            }
+            if zarr && !cfg!(feature = "zarr") {
+                return Err("AnnData Zarr output requires the zarr build feature".into());
+            }
+            let source_is_anndata = matches!(format, InputFormat::H5ad | InputFormat::Zarr);
+            if !source_is_anndata {
+                return Err("annotated output requires AnnData H5AD or Zarr input".into());
+            }
+            let changes_container = h5ad != matches!(format, InputFormat::H5ad);
+            let selects_axes =
+                matches!(cli.command, Command::Slice { .. } | Command::Select { .. });
+            if changes_container || selects_axes || output.anndata_compatible {
+                #[cfg(any(feature = "hdf5", feature = "zarr"))]
+                return transfer_anndata(cli, input, format, output, h5ad);
+                #[cfg(not(any(feature = "hdf5", feature = "zarr")))]
+                return Err("AnnData transfer requires the corresponding build features".into());
+            }
+            if !matches!(
+                cli.command,
+                Command::Convert(_)
+                    | Command::Canonicalize { .. }
+                    | Command::SelectLayer(_)
+                    | Command::Cast { .. }
+                    | Command::Scale { .. }
+                    | Command::Clip { .. }
+                    | Command::Run { .. }
+                    | Command::EliminateZeros(_)
+                    | Command::Binarize(_)
+                    | Command::Normalize { .. }
+                    | Command::Tfidf { .. }
+                    | Command::Log1p(_)
+                    | Command::Sqrt(_)
+                    | Command::Add(_)
+                    | Command::Subtract(_)
+                    | Command::Multiply(_)
+            ) {
+                return Err("this operation changes the axes of the dataset; export to a matrix-only format".into());
+            }
+            if matches!(output.storage, Some(Storage::Coo)) {
+                return Err("sparse AnnData supports CSR and CSC storage".into());
+            }
+            if matches!(cli.command, Command::Convert(_))
+                && output.storage.is_none()
+                && !output.reject_duplicates
+                && input.layer.is_none()
+                && output.output_layer.is_none()
+            {
+                #[cfg(feature = "hdf5")]
+                if h5ad {
+                    return Ok(kira_matrix::h5ad::copy_h5ad(&input.input, &output.output)?);
+                }
+                #[cfg(feature = "zarr")]
+                if zarr {
+                    return kira_matrix::zarr::copy_zarr(&input.input, &output.output)
+                        .map_err(zarr_error);
+                }
+            }
+        }
+    }
+    if input.layer.is_some()
+        && !matches!(
+            format,
+            InputFormat::H5ad
+                | InputFormat::Zarr
+                | InputFormat::ScioF32
+                | InputFormat::ScioU64
+                | InputFormat::ScioF64
+        )
+    {
+        return Err("layer selection requires an AnnData input".into());
+    }
+    if matches!(cli.command, Command::SelectLayer(_)) && input.layer.is_none() {
+        return Err("select-layer requires --layer".into());
+    }
+    if matches!(
+        cli.command,
+        Command::Layers(_) | Command::Obs(_) | Command::Var(_)
+    ) && !matches!(format, InputFormat::H5ad | InputFormat::Zarr)
+        && !(matches!(
+            format,
+            InputFormat::ScioF32 | InputFormat::ScioF64 | InputFormat::ScioU64
+        ) && matches!(cli.command, Command::Obs(_) | Command::Var(_)))
+    {
+        return Err("this metadata command requires AnnData H5AD or Zarr input".into());
+    }
+    if let Command::Sum(Reduction {
+        stream_order: Some(order),
+        ..
+    }) = &cli.command
+    {
+        if !matches!(format, InputFormat::MatrixMarket) {
+            return Err("--stream-order requires Matrix Market input".into());
+        }
+        let input = open_coordinate(&input.input)?;
+        let result = kira_matrix::market::stream_matrix_market_sum(
+            input,
+            order.layout().ok_or("--stream-order requires csr or csc")?,
+            cli.max_input_entries,
+        )?;
+        writeln!(stdout, "{result}")?;
+        return Ok(());
+    }
+
+    let options = MarketOptions {
+        duplicates: if cli.command.reject_duplicates() {
+            DuplicatePolicy::Reject
+        } else {
+            DuplicatePolicy::Sum
+        },
+        max_entries: cli.max_entries,
+        max_major_dimension: cli.max_segments,
+        ..MarketOptions::default()
+    };
+    if let Command::Canonicalize {
+        output,
+        external: true,
+        run_entries,
+        merge_fan_in,
+        max_temp_bytes,
+        temp_dir,
+    } = &cli.command
+    {
+        if !matches!(format, InputFormat::MatrixMarket)
+            || output.output.extension().is_none_or(|ext| ext != "mtx")
+        {
+            return Err("--external requires Matrix Market input and .mtx output".into());
+        }
+        let source = open_coordinate(&input.input)?;
+        let layout = output
+            .storage
+            .and_then(Storage::layout)
+            .unwrap_or(Layout::Csr);
+        return atomic_output(&output.output, |writer| {
+            kira_matrix::market::canonicalize_external(
+                source,
+                writer,
+                temp_dir.as_deref(),
+                kira_matrix::market::ExternalOptions {
+                    layout,
+                    duplicates: options.duplicates,
+                    zeros: options.zeros,
+                    run_entries: *run_entries,
+                    merge_fan_in: *merge_fan_in,
+                    max_records: cli.max_input_entries,
+                    max_temp_bytes: *max_temp_bytes,
+                },
+            )?;
+            Ok(())
+        });
+    }
+    match format {
+        InputFormat::MatrixMarket => {
+            let input = open_coordinate(&input.input)?;
+            match read_matrix_market(input, options)? {
+                MarketMatrix::Integer(matrix) => {
+                    execute(cli, matrix.view(), "rows-by-columns", stdout)
+                }
+                MarketMatrix::Unsigned(matrix) => {
+                    execute(cli, matrix.view(), "rows-by-columns", stdout)
+                }
+                MarketMatrix::Real(matrix) => {
+                    execute(cli, matrix.view(), "rows-by-columns", stdout)
+                }
+                MarketMatrix::Pattern(matrix) => {
+                    execute(cli, matrix.view(), "rows-by-columns", stdout)
+                }
+            }
+        }
+        #[cfg(feature = "npz")]
+        InputFormat::ScipyNpz => {
+            use kira_matrix::npz::{NpzLimits, read_npz};
+            let limits = NpzLimits {
+                max_entries: cli.max_entries,
+                max_segments: cli.max_segments,
+                ..NpzLimits::default()
+            };
+            let matrix = read_npz(
+                File::open(&input.input)?,
+                limits,
+                options.duplicates,
+                options.zeros,
+            )?;
+            execute_typed(cli, matrix, "rows-by-columns", stdout)
+        }
+        #[cfg(feature = "hdf5")]
+        InputFormat::H5ad => annotated::read(cli, annotated::Backend::H5ad, stdout),
+        #[cfg(feature = "zarr")]
+        InputFormat::Zarr => annotated::read(cli, annotated::Backend::Zarr, stdout),
+        #[cfg(not(feature = "zarr"))]
+        InputFormat::Zarr => Err("AnnData Zarr input requires the zarr build feature".into()),
+        #[cfg(not(feature = "hdf5"))]
+        InputFormat::H5ad => Err("AnnData H5AD input requires the hdf5 build feature".into()),
+        #[cfg(not(feature = "npz"))]
+        InputFormat::ScipyNpz => Err("SciPy NPZ input requires the npz build feature".into()),
+        #[cfg(feature = "kira")]
+        InputFormat::KiraCache => {
+            use kira_matrix::integration::{kira_shared_sc_cache::mmap_shared_cache, shared_cache};
+            let mapping = mmap_shared_cache(&input.input)?;
+            execute(cli, shared_cache(&mapping)?, "genes-by-cells", stdout)
+        }
+        #[cfg(feature = "kira")]
+        InputFormat::ScioF32 | InputFormat::ScioU64 | InputFormat::ScioF64 => {
+            use kira_matrix::integration::{
+                kira_scio::{H5adSource, ReadLimits, Reader, ReaderOptions},
+                scio,
+            };
+            let limits = ReadLimits {
+                max_hdf5_dataset_bytes: input
+                    .hdf5_buffer_bytes
+                    .map_or(ReadLimits::default().max_hdf5_dataset_bytes, |n| n.get()),
+                max_axis_len: cli.max_segments,
+                max_entries: cli.max_entries,
+                ..ReadLimits::default()
+            };
+            let h5ad_source = match input.layer.as_deref() {
+                None | Some("X") => H5adSource::X,
+                Some("raw/X") => H5adSource::RawX,
+                Some(name) => H5adSource::Layer(name.to_owned()),
+            };
+            if input.layer.is_some()
+                && !input
+                    .input
+                    .extension()
+                    .is_some_and(|extension| extension == "h5ad" || extension == "loom")
+            {
+                return Err("layer selection requires an H5AD or Loom path".into());
+            }
+            let options = ReaderOptions {
+                h5ad_source,
+                strict: true,
+                strip_ensembl_versions: false,
+                ..ReaderOptions::default()
+            };
+            let reader = Reader::with_options(&input.input, options)
+                .with_gene_columns(kira_matrix::integration::kira_scio::GeneColumns {
+                    id: input.gene_id_column.clone(),
+                    symbol: input.gene_symbol_column.clone(),
+                })
+                .with_qc(kira_matrix::integration::kira_scio::QcOptions::sums_only())
+                .with_shared_labels(input.shared_labels)
+                .with_limits(limits);
+            if custom_columns
+                && !matches!(
+                    reader.detected_format()?,
+                    kira_matrix::integration::kira_scio::DetectedFormat::H5ad
+                )
+            {
+                return Err("custom gene columns require H5AD".into());
+            }
+            let reader = if input.missing_as_zero {
+                use kira_matrix::integration::kira_scio::{
+                    DenseOptions, DetectedFormat, MissingValuePolicy,
+                };
+                if !matches!(
+                    reader.detected_format()?,
+                    DetectedFormat::DenseTsvCsv | DetectedFormat::BdRhapsodyWta
+                ) {
+                    return Err("--missing-as-zero requires dense text".into());
+                }
+                reader.with_dense_options(DenseOptions {
+                    missing_values: MissingValuePolicy::TreatAsZero,
+                    ..Default::default()
+                })
+            } else {
+                reader
+            };
+            macro_rules! read {
+                ($ty:ty) => {{
+                    let data = reader.read_typed::<$ty>()?;
+                    if cli.command.reject_duplicates()
+                        && data.metadata.report.merged_duplicates != 0
+                    {
+                        return Err("duplicate coordinates in single-cell input".into());
+                    }
+                    let labels = match cli.command {
+                        Command::Var(_) if input.symbols => Some(&data.metadata.gene_symbols),
+                        Command::Var(_) => Some(&data.metadata.gene_ids),
+                        Command::Obs(_) => Some(&data.metadata.barcodes),
+                        _ => None,
+                    };
+                    if let Some(labels) = labels {
+                        for label in labels {
+                            writeln!(stdout, "{label:?}")?;
+                        }
+                        return Ok(());
+                    }
+                    execute(cli, scio(&data.matrix)?, "genes-by-cells", stdout)
+                }};
+            }
+            match format {
+                InputFormat::ScioU64 => read!(u64),
+                InputFormat::ScioF64 => read!(f64),
+                _ => read!(f32),
+            }
+        }
+        #[cfg(feature = "kira")]
+        InputFormat::ExprBin => {
+            use kira_matrix::integration::{expression, kira_shared_sc_cache::mmap_expr_bin};
+            let mapping = mmap_expr_bin(&input.input)?;
+            execute_expression(cli, expression(&mapping), stdout)
+        }
+        #[cfg(not(feature = "kira"))]
+        InputFormat::KiraCache
+        | InputFormat::ScioF32
+        | InputFormat::ScioU64
+        | InputFormat::ScioF64
+        | InputFormat::ExprBin => Err("KIRA input requires the kira build feature".into()),
+        InputFormat::Auto => unreachable!("format inference is complete"),
+    }
+}
+
+fn open_coordinate(path: &Path) -> Result<Box<dyn BufRead>, Box<dyn Error>> {
+    if path.as_os_str() == "-" {
+        return Ok(Box::new(io::stdin().lock()));
+    }
+    Ok(Box::new(BufReader::new(File::open(path)?)))
+}
+
+#[cfg(any(feature = "npz", feature = "hdf5", feature = "zarr"))]
+fn execute_typed(
+    cli: &Cli,
+    matrix: kira_matrix::TypedSparseMatrix,
+    orientation: &str,
+    stdout: &mut impl Write,
+) -> CliResult {
+    with_matrix!(matrix, matrix => execute(cli, matrix.view(), orientation, stdout))
+}
+
+fn read_dense_panel(
+    path: &Path,
+    shape: kira_matrix::Shape,
+    columns: usize,
+    max_entries: usize,
+) -> Result<Vec<f64>, Box<dyn Error>> {
+    let entries = shape
+        .cols
+        .checked_mul(columns as u64)
+        .ok_or("dense input extent overflow")?;
+    if entries > max_entries as u64 {
+        return Err("dense input exceeds --max-entries".into());
+    }
+    read_lines::<f64>(path, entries)
+}
+
+fn write_dense_panel(stdout: &mut impl Write, product: &[f64], columns: usize) -> CliResult {
+    if columns != 0 {
+        for row in product.chunks_exact(columns) {
+            for (column, value) in row.iter().enumerate() {
+                if column != 0 {
+                    write!(stdout, "\t")?;
+                }
+                write!(stdout, "{value}")?;
+            }
+            writeln!(stdout)?;
+        }
+    }
+    Ok(())
+}
+
+fn as_csr<T: CliValue, I: kira_matrix::Index>(
+    matrix: SparseView<'_, T, I>,
+    max_segments: usize,
+) -> Result<kira_matrix::SparseMatrix<T, u64>, Box<dyn Error>> {
+    check_axis_length(matrix.shape(), Direction::Rows, max_segments)?;
+    Ok(matrix.to_layout(Layout::Csr)?)
+}
+
+fn read_rhs<T: ExactCast>(
+    cli: &Cli,
+    path: &Path,
+) -> Result<kira_matrix::SparseMatrix<T, u64>, Box<dyn Error>> {
+    let options = MarketOptions {
+        duplicates: if cli.command.reject_duplicates() {
+            DuplicatePolicy::Reject
+        } else {
+            DuplicatePolicy::Sum
+        },
+        max_entries: cli.max_entries,
+        max_major_dimension: cli.max_segments,
+        ..MarketOptions::default()
+    };
+    let right = match read_matrix_market(BufReader::new(File::open(path)?), options)? {
+        MarketMatrix::Integer(matrix) => matrix.view().cast::<T>()?,
+        MarketMatrix::Unsigned(matrix) => matrix.view().cast::<T>()?,
+        MarketMatrix::Real(matrix) => matrix.view().cast::<T>()?,
+        MarketMatrix::Pattern(matrix) => matrix.view().cast::<T>()?,
+    };
+    Ok(right)
+}
+
+fn check_axis_length(shape: kira_matrix::Shape, axis: Direction, limit: usize) -> CliResult {
+    let len = match axis {
+        Direction::Rows => shape.rows,
+        Direction::Columns => shape.cols,
+    };
+    if len > limit as u64 {
+        return Err("axis length exceeds --max-segments".into());
+    }
+    Ok(())
+}
+
+fn read_lines<T: std::str::FromStr>(path: &Path, expected: u64) -> Result<Vec<T>, Box<dyn Error>> {
+    use std::io::Read;
+    let mut input = BufReader::new(File::open(path)?);
+    let mut line = String::new();
+    let mut values = Vec::new();
+    loop {
+        line.clear();
+        let bytes = input.by_ref().take(257).read_line(&mut line)?;
+        if bytes == 0 {
+            break;
+        }
+        if bytes > 256 {
+            return Err("vector entries must fit in 256 bytes per line".into());
+        }
+        if values.len() as u64 == expected {
+            return Err("vector contains more lines than the matrix axis".into());
+        }
+        let value = line
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid vector value on line {}", values.len() + 1))?;
+        values.try_reserve(1)?;
+        values.push(value);
+    }
+    if values.len() as u64 != expected {
+        return Err("vector contains fewer lines than the matrix axis".into());
+    }
+    Ok(values)
+}
+
+#[cfg(feature = "kira")]
+fn execute_expression(
+    cli: &Cli,
+    matrix: kira_matrix::integration::ExpressionView<'_>,
+    stdout: &mut impl Write,
+) -> CliResult {
+    let shape = matrix.shape;
+    match &cli.command {
+        Command::Shape(_) => writeln!(stdout, "{}\t{}", shape.rows, shape.cols)?,
+        Command::Inspect(_) => {
+            writeln!(stdout, "rows\t{}", shape.rows)?;
+            writeln!(stdout, "columns\t{}", shape.cols)?;
+            writeln!(stdout, "orientation\tgenes-by-samples")?;
+            writeln!(stdout, "layout\tdense-row-major")?;
+            writeln!(stdout, "dtype\tF32")?;
+            writeln!(stdout, "mode\t{:?}", matrix.mode)?;
+        }
+        Command::Validate(_) => {
+            if matrix.data.iter().any(|value| !value.is_finite()) {
+                return Err("expression matrix contains nonfinite values".into());
+            }
+            writeln!(stdout, "valid")?;
+        }
+        Command::Sum(query) => {
+            let zeros = f64::from(0.0_f32);
+            let sum = |sum: f64, &value: &f32| {
+                if !value.is_finite() {
+                    return Err(kira_matrix::Error::InvalidValue(
+                        "nonfinite expression value",
+                    ));
+                }
+                sum.add(f64::from(value))
+            };
+            match query.axis {
+                None => writeln!(stdout, "{}", matrix.data.iter().try_fold(zeros, sum)?)?,
+                Some(Direction::Rows) => {
+                    check_axis_length(shape, Direction::Rows, cli.max_segments)?;
+                    let cols = usize::try_from(shape.cols)?;
+                    if cols == 0 {
+                        for _ in 0..shape.rows {
+                            writeln!(stdout, "0")?;
+                        }
+                    } else {
+                        for row in matrix.data.chunks_exact(cols) {
+                            writeln!(stdout, "{}", row.iter().try_fold(zeros, sum)?)?;
+                        }
+                    }
+                }
+                Some(Direction::Columns) => {
+                    check_axis_length(shape, Direction::Columns, cli.max_segments)?;
+                    let cols = usize::try_from(shape.cols)?;
+                    if cols != 0 {
+                        let mut sums = Vec::new();
+                        sums.try_reserve_exact(cols)?;
+                        sums.resize(cols, zeros);
+                        for row in matrix.data.chunks_exact(cols) {
+                            for (total, value) in sums.iter_mut().zip(row) {
+                                *total = sum(*total, value)?;
+                            }
+                        }
+                        for total in sums {
+                            writeln!(stdout, "{total}")?;
+                        }
+                    }
+                }
+            }
+        }
+        _ => return Err("expr.bin supports inspect, shape, validate and sum".into()),
+    }
+    Ok(())
+}
