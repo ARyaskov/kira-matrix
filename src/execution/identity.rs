@@ -4,9 +4,11 @@ use kira_matrix::{FeatureAxis, LabelledTfidf, TfidfModel, TfidfProfile};
 
 #[cfg(any(feature = "kira", feature = "zarr"))]
 pub(super) fn needed(cli: &Cli) -> bool {
-    let input = cli.command.input();
-    input.feature_ids.is_some()
-        || cli.provenance.is_some()
+    cli.provenance.is_some() || requires_labels(cli)
+}
+
+pub(super) fn requires_labels(cli: &Cli) -> bool {
+    cli.command.input().feature_ids.is_some()
         || matches!(
             cli.command,
             Command::Pseudobulk { .. }

@@ -358,6 +358,15 @@ impl ExecutionPlan {
             | InputFormat::KiraCache => Orientation::GenesByCells,
             _ => Orientation::Unspecified,
         };
+        if let (Some(expected), Some(selected)) = (orientation.observations(), cli.observations)
+            && Axis::from(selected) != expected
+            && (cli.command.needs_observations() || identity::requires_labels(cli))
+        {
+            return Err(format!(
+                "--observations conflicts with the {orientation} input orientation"
+            )
+            .into());
+        }
         let block = cli.block_entries.or_else(|| {
             (matches!(format, InputFormat::H5ad | InputFormat::Zarr)
                 && matches!(cli.command, Command::Vstack(_) | Command::Hstack(_)))

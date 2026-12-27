@@ -619,3 +619,43 @@ fn raw_measurements_cannot_be_hidden_by_reduction_or_rounding() {
         );
     }
 }
+
+#[test]
+fn biological_axes_cannot_be_relabelled_by_shape() {
+    for columns in [2, 3] {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path();
+        fs::write(p.join("matrix.mtx"), format!("%%MatrixMarket matrix coordinate integer general\n2 {columns} 3\n1 1 10\n1 2 3\n2 2 2\n")).unwrap();
+        fs::write(p.join("features.tsv"), "id1\tA\nid2\tB\n").unwrap();
+        fs::write(
+            p.join("barcodes.tsv"),
+            ["x\n", "y\n", "z\n"][..columns].concat(),
+        )
+        .unwrap();
+        let output = p.join("out.mtx");
+        for axis in ["rows", "columns"] {
+            let cmd = run(
+                p,
+                &[
+                    "normalize",
+                    "--observations",
+                    axis,
+                    "--input-state",
+                    "counts",
+                    "--target-sum",
+                    "100",
+                    "--output",
+                    output.to_str().unwrap(),
+                ],
+            );
+            assert_eq!(cmd.status.success(), axis == "columns", "{cmd:?}");
+            if axis == "rows" {
+                assert!(!output.exists());
+                assert!(String::from_utf8_lossy(&cmd.stderr).contains("orientation"));
+            }
+        }
+        let data = fs::read_to_string(output).unwrap();
+        assert!(data.lines().any(|l| l == "1 2 60"));
+        assert!(data.lines().any(|l| l == "2 2 40"));
+    }
+}
