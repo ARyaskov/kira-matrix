@@ -6,7 +6,8 @@ use std::{
 };
 
 use kira_matrix::{
-    Arithmetic, Axis, DuplicatePolicy, ExactCast, Layout, SparseView, Value, ZeroPolicy,
+    Arithmetic, Axis, DuplicatePolicy, ExactCast, Layout, Orientation, SparseView, Value,
+    ZeroPolicy,
     market::{MarketMatrix, MarketOptions, MarketValue, read_matrix_market, write_matrix_market},
 };
 use kira_matrix_cli::*;
@@ -362,16 +363,16 @@ pub(super) fn run(cli: &Cli, stdout: &mut impl Write) -> CliResult {
             let input = open_coordinate(&input.input)?;
             match read_matrix_market(input, options)? {
                 MarketMatrix::Integer(matrix) => {
-                    execute(cli, matrix.view(), "rows-by-columns", stdout)
+                    execute(cli, matrix.view(), Orientation::Unspecified, stdout)
                 }
                 MarketMatrix::Unsigned(matrix) => {
-                    execute(cli, matrix.view(), "rows-by-columns", stdout)
+                    execute(cli, matrix.view(), Orientation::Unspecified, stdout)
                 }
                 MarketMatrix::Real(matrix) => {
-                    execute(cli, matrix.view(), "rows-by-columns", stdout)
+                    execute(cli, matrix.view(), Orientation::Unspecified, stdout)
                 }
                 MarketMatrix::Pattern(matrix) => {
-                    execute(cli, matrix.view(), "rows-by-columns", stdout)
+                    execute(cli, matrix.view(), Orientation::Unspecified, stdout)
                 }
             }
         }
@@ -389,7 +390,7 @@ pub(super) fn run(cli: &Cli, stdout: &mut impl Write) -> CliResult {
                 options.duplicates,
                 options.zeros,
             )?;
-            execute_typed(cli, matrix, "rows-by-columns", stdout)
+            execute_typed(cli, matrix, Orientation::Unspecified, stdout)
         }
         #[cfg(feature = "hdf5")]
         InputFormat::H5ad => annotated::read(cli, annotated::Backend::H5ad, stdout),
@@ -405,7 +406,12 @@ pub(super) fn run(cli: &Cli, stdout: &mut impl Write) -> CliResult {
         InputFormat::KiraCache => {
             use kira_matrix::integration::{kira_shared_sc_cache::mmap_shared_cache, shared_cache};
             let mapping = mmap_shared_cache(&input.input)?;
-            execute(cli, shared_cache(&mapping)?, "genes-by-cells", stdout)
+            execute(
+                cli,
+                shared_cache(&mapping)?,
+                Orientation::GenesByCells,
+                stdout,
+            )
         }
         #[cfg(feature = "kira")]
         InputFormat::ScioF32 | InputFormat::ScioU64 | InputFormat::ScioF64 => {
@@ -493,7 +499,7 @@ pub(super) fn run(cli: &Cli, stdout: &mut impl Write) -> CliResult {
                         }
                         return Ok(());
                     }
-                    execute(cli, scio(&data.matrix)?, "genes-by-cells", stdout)
+                    execute(cli, scio(&data.matrix)?, Orientation::GenesByCells, stdout)
                 }};
             }
             match format {
@@ -529,7 +535,7 @@ fn open_coordinate(path: &Path) -> Result<Box<dyn BufRead>, Box<dyn Error>> {
 fn execute_typed(
     cli: &Cli,
     matrix: kira_matrix::TypedSparseMatrix,
-    orientation: &str,
+    orientation: Orientation,
     stdout: &mut impl Write,
 ) -> CliResult {
     with_matrix!(matrix, matrix => execute(cli, matrix.view(), orientation, stdout))
@@ -650,7 +656,7 @@ fn execute_expression(
         Command::Inspect(_) => {
             writeln!(stdout, "rows\t{}", shape.rows)?;
             writeln!(stdout, "columns\t{}", shape.cols)?;
-            writeln!(stdout, "orientation\tgenes-by-samples")?;
+            writeln!(stdout, "orientation\t{}", Orientation::GenesBySamples)?;
             writeln!(stdout, "layout\tdense-row-major")?;
             writeln!(stdout, "dtype\tF32")?;
             writeln!(stdout, "mode\t{:?}", matrix.mode)?;

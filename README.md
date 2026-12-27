@@ -72,3 +72,21 @@ KIRA cache summation uses borrowed disk mappings. Streaming Matrix Market summat
 A single x86_64 reference run on an Intel Core i7-12700 reduced 800,000 stored entries into 100,000 row sums in 2.948 ms. See the [benchmark record](docs/BENCHMARKS.md) for the dataset and other measured operations.
 
 The [compatibility guide](docs/COMPATIBILITY.md) records supported formats and the gaps in AnnData, R Matrix, BPCells and out-of-core support. The [engineering report](docs/ENGINEERING_REPORT.md) records verification, benchmark scope and release readiness.
+
+## Integration boundaries
+
+The core implements numerical kernels on mathematical axes. It has no
+dependency on a sample pipeline. File adapters validate and expose data.
+The root library combines typed layers, measurement provenance, axis roles
+and transformations. A consumer chooses the biological model, feature
+filtering, QC thresholds and statistical design. For example, pseudobulk
+membership belongs to the caller. The kernel sums the supplied groups.
+
+`Orientation::observations` distinguishes an unspecified numerical axis from
+a known biological role. `observations_as_rows` provides a borrowed view for
+row-oriented kernels regardless of storage. The CLI defaults to rows for
+unannotated numerical inputs and AnnData, and columns for the single-cell
+reader and shared cache. Override with `--observations rows|columns`.
+
+See [consumer verification](docs/CONSUMERS.md), [bounded HDF5 input](docs/SCIO_HDF5.md),
+[streaming and alignment](docs/OUT_OF_CORE.md), and [decompositions](docs/PCA_SVD_LSI.md).

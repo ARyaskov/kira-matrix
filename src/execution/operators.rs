@@ -3,7 +3,7 @@ use super::*;
 pub(super) fn execute<T, I>(
     cli: &Cli,
     matrix: SparseView<'_, T, I>,
-    orientation: &str,
+    orientation: Orientation,
     stdout: &mut impl Write,
 ) -> CliResult
 where
@@ -15,10 +15,9 @@ where
     let shape = matrix.shape();
     let observations = cli
         .observations
-        .unwrap_or(if orientation == "genes-by-cells" {
-            Direction::Columns
-        } else {
-            Direction::Rows
+        .unwrap_or_else(|| match orientation.observations() {
+            Some(Axis::Columns) => Direction::Columns,
+            _ => Direction::Rows,
         });
     match &cli.command {
         Command::Inspect(_) => {
@@ -175,11 +174,14 @@ where
         } => {
             check_axis_length(shape, Direction::Rows, cli.max_segments)?;
             check_axis_length(shape, Direction::Columns, cli.max_segments)?;
-            let result =
-                kira_matrix::tfidf(oriented(matrix, observations), *scale, weighting(*profile))?;
+            let result = kira_matrix::tfidf(
+                kira_matrix::observations_as_rows(matrix, observations.into()),
+                *scale,
+                weighting(*profile),
+            )?;
             save(
                 output,
-                oriented(result.view(), observations),
+                kira_matrix::observations_as_rows(result.view(), observations.into()),
                 cli.max_segments,
             )?;
         }
@@ -189,7 +191,7 @@ where
         }
         #[cfg(feature = "linalg")]
         Command::Pca(decomposition) => {
-            let matrix = oriented(matrix, observations);
+            let matrix = kira_matrix::observations_as_rows(matrix, observations.into());
             let result = kira_matrix::pca(matrix, svd_options(decomposition))?;
             write_decomposition(
                 stdout,
@@ -200,7 +202,7 @@ where
         }
         #[cfg(feature = "linalg")]
         Command::Svd(decomposition) => {
-            let matrix = oriented(matrix, observations);
+            let matrix = kira_matrix::observations_as_rows(matrix, observations.into());
             let result = kira_matrix::truncated_svd(&matrix, svd_options(decomposition))?;
             write_decomposition(stdout, &result, None, decomposition)?;
         }
@@ -212,7 +214,7 @@ where
         } => {
             check_axis_length(shape, Direction::Rows, cli.max_segments)?;
             check_axis_length(shape, Direction::Columns, cli.max_segments)?;
-            let matrix = oriented(matrix, observations);
+            let matrix = kira_matrix::observations_as_rows(matrix, observations.into());
             let result = kira_matrix::lsi(
                 matrix,
                 *scale,
@@ -344,16 +346,6 @@ fn write_optional_value(output: &mut impl Write, value: Option<f64>) -> io::Resu
     match value {
         Some(observed) => writeln!(output, "{observed}"),
         None => writeln!(output, "NA"),
-    }
-}
-
-fn oriented<T: ExactCast, I: kira_matrix::Index>(
-    matrix: SparseView<'_, T, I>,
-    observations: Direction,
-) -> SparseView<'_, T, I> {
-    match observations {
-        Direction::Rows => matrix,
-        Direction::Columns => matrix.transpose(),
     }
 }
 

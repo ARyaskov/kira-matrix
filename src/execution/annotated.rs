@@ -187,7 +187,7 @@ pub(super) fn read(cli: &Cli, backend: Backend, stdout: &mut impl Write) -> CliR
         );
     }
     let matrix = access!(read_sparse, &input.input, slot, limits).map_err(backed_error)?;
-    execute_typed(cli, matrix, "observations-by-variables", stdout)
+    execute_typed(cli, matrix, Orientation::ObservationsByVariables, stdout)
 }
 
 pub(super) fn transfer_anndata(

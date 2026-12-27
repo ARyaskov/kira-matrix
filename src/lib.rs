@@ -14,6 +14,8 @@
 //! ```
 
 mod algebra;
+mod axes;
+pub use axes::{Orientation, observations_as_rows};
 pub mod dataset;
 #[cfg(feature = "linalg")]
 mod decomposition;
