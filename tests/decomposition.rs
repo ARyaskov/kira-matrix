@@ -197,6 +197,8 @@ fn require_convergence_rejects_cli_output_for_an_inadequate_sketch() {
     let invoke = |power_iterations: &str, require: bool| {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_kira-matrix"));
         cmd.arg("svd").arg("--input").arg(&source).args([
+            "--observations",
+            "rows",
             "--rank",
             "1",
             "--oversampling",
@@ -275,4 +277,33 @@ fn cli_defaults_recover_a_separated_spectrum_without_a_full_sketch() {
             assert!((actual - expected).abs() < 1e-8);
         }
     }
+}
+
+#[test]
+fn small_singular_component_must_meet_its_own_residual_tolerance() {
+    let matrix = matrix(
+        Shape::new(5, 4),
+        vec![(0, 0, 1.0e7), (1, 1, 2.0), (2, 2, 1.5), (3, 3, 1.0)],
+    );
+    let options = SvdOptions {
+        rank: 2,
+        oversampling: 0,
+        power_iterations: 0,
+        tolerance: 1e-6,
+        ..SvdOptions::default()
+    };
+    let result = truncated_svd(&matrix.view(), options).unwrap();
+    assert!(result.orthogonality_tolerance_met);
+    assert!(!result.residual_tolerance_met);
+    assert!(!result.converged);
+    let leading = result.singular_values[0];
+    assert!(
+        result
+            .residual_norms
+            .iter()
+            .all(|r| r / leading < options.tolerance)
+    );
+    let small = result.singular_values[1];
+    assert!((result.relative_residuals[1] - result.residual_norms[1] / small).abs() < 1e-12);
+    assert!(result.relative_residuals[1] > 1e-3);
 }

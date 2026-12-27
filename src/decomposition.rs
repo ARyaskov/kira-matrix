@@ -59,7 +59,14 @@ pub struct TruncatedSvd {
     pub left: Vec<f64>,
     pub right: Vec<f64>,
     pub residual_norms: Vec<f64>,
+    /// Componentwise residual norms, scaled by singular values with a roundoff floor.
+    pub relative_residuals: Vec<f64>,
+    /// Maximum of the left and right Gram errors.
     pub orthogonality_error: f64,
+    pub left_orthogonality_error: f64,
+    pub right_orthogonality_error: f64,
+    pub residual_tolerance_met: bool,
+    pub orthogonality_tolerance_met: bool,
     pub converged: bool,
     pub power_iterations: usize,
     pub managed_bytes: usize,
@@ -150,7 +157,7 @@ pub fn truncated_svd(
     // nalgebra's projected input, bidiagonal factors and ordering scratch.
     let panel_elements = [
         row_panel, col_panel, col_panel, col_panel, col_panel, square, square, cols, cols, width,
-        width, width, width, rank, rank, left_size, right_size,
+        width, width, width, rank, rank, rank, left_size, right_size,
     ]
     .into_iter()
     .try_fold(0_usize, |total, count| total.checked_add(count))
@@ -248,19 +255,36 @@ pub fn truncated_svd(
     {
         return Err(Error::Overflow("SVD residual or singular value").into());
     }
-    let orthogonality_error =
-        orthogonality_error(&left, rank).max(orthogonality_error(&right, rank));
+    let left_orthogonality_error = orthogonality_error(&left, rank);
+    let right_orthogonality_error = orthogonality_error(&right, rank);
+    let orthogonality_error = left_orthogonality_error.max(right_orthogonality_error);
     let scale = singular_values[0].max(f64::MIN_POSITIVE);
-    let converged = residual_norms
-        .iter()
-        .all(|value| value / scale <= options.tolerance);
+    let roundoff = 32.0 * f64::EPSILON;
+    let orthogonality_tolerance_met =
+        orthogonality_error <= options.tolerance.max(roundoff * rank as f64);
+    let mut relative_residuals = crate::capacity(rank)?;
+    let mut residual_tolerance_met = true;
+    for (&residual, &singular) in residual_norms.iter().zip(&singular_values) {
+        // Compare in units of the largest returned value to avoid calculating
+        // an absolute tolerance that could underflow at a small matrix scale.
+        let relative_scale = singular / scale;
+        let relative_to_leading = residual / scale;
+        relative_residuals.push(relative_to_leading / relative_scale.max(roundoff));
+        residual_tolerance_met &=
+            relative_to_leading <= options.tolerance * relative_scale + roundoff;
+    }
     Ok(TruncatedSvd {
         singular_values,
         left,
         right,
         residual_norms,
+        relative_residuals,
         orthogonality_error,
-        converged,
+        left_orthogonality_error,
+        right_orthogonality_error,
+        residual_tolerance_met,
+        orthogonality_tolerance_met,
+        converged: residual_tolerance_met && orthogonality_tolerance_met,
         power_iterations: options.power_iterations,
         managed_bytes,
     })

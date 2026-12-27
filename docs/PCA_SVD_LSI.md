@@ -25,9 +25,15 @@ The optional second command accepts the filtered gene-barcode matrix from
 It records the input SHA-256 and checks a reproducible subset of 256 nonempty
 cells and 256 variable genes after per-cell normalization and log1p.
 These preprocessing steps define the input to the decomposition comparison.
-The reported convergence flag bounds Ritz residuals relative to the leading
-returned singular value. The reference comparisons additionally test the
-accuracy of the leading spectrum and subspace.
+The reported convergence flag checks each two-sided residual against the
+requested tolerance times its corresponding singular value, with an
+absolute roundoff allowance of 32 machine epsilons times the largest
+returned singular value. The reported per-component relative residual
+uses the same roundoff allowance as a denominator floor. The flag also
+checks the left and right Gram errors against the requested tolerance with
+a rank-dependent roundoff floor. These checks characterize the returned
+triplets. The reference comparisons additionally test accuracy of the
+leading spectrum and subspace.
 
 The same script exercises the CLI without decomposition tuning flags for
 PCA, SVD and LSI. The separated-spectrum controls require accurate leading

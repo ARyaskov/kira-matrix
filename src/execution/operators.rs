@@ -374,11 +374,33 @@ fn write_decomposition(
     explained_variance: Option<&[f64]>,
     options: &Decompose,
 ) -> CliResult {
+    let status = match (
+        result.residual_tolerance_met,
+        result.orthogonality_tolerance_met,
+    ) {
+        (true, true) => "tolerance_met",
+        (false, true) => "residual_tolerance_exceeded",
+        (true, false) => "orthogonality_tolerance_exceeded",
+        (false, false) => "residual_and_orthogonality_tolerances_exceeded",
+    };
     if options.require_convergence && !result.converged {
-        return Err("decomposition did not meet the requested residual tolerance".into());
+        return Err(format!(
+            "decomposition did not meet the requested residual tolerance or orthogonality tolerance ({status})"
+        ).into());
     }
     let vectors = options.vectors;
     writeln!(output, "converged\t{}", result.converged)?;
+    writeln!(output, "convergence_status\t{status}")?;
+    writeln!(
+        output,
+        "left_orthogonality_error\t{}",
+        result.left_orthogonality_error
+    )?;
+    writeln!(
+        output,
+        "right_orthogonality_error\t{}",
+        result.right_orthogonality_error
+    )?;
     writeln!(
         output,
         "orthogonality_error\t{}",
@@ -392,6 +414,11 @@ fn write_decomposition(
             output,
             "residual_norm\t{component}\t{}",
             result.residual_norms[component]
+        )?;
+        writeln!(
+            output,
+            "relative_residual\t{component}\t{}",
+            result.relative_residuals[component]
         )?;
         if let Some(variance) = explained_variance {
             writeln!(
