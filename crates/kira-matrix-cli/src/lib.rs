@@ -526,6 +526,10 @@ pub struct Input {
     #[arg(skip)]
     pub resolved_features: std::sync::OnceLock<Vec<String>>,
     #[arg(skip)]
+    pub import_paths: std::sync::OnceLock<Vec<PathBuf>>,
+    #[arg(skip)]
+    pub precision_losses: std::sync::OnceLock<usize>,
+    #[arg(skip)]
     pub resolved_observations: std::sync::OnceLock<Vec<String>>,
     /// Explicitly accept positional matching of external weights or matrix operands.
     #[arg(long)]

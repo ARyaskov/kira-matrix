@@ -110,6 +110,7 @@ pub(super) fn run(cli: &Cli, stdout: &mut impl Write) -> CliResult {
     let mut record = provenance::capture(cli, path)?;
     record["plan"] = plan.describe();
     dispatch(cli, &plan, stdout)?;
+    provenance::complete(cli, &mut record)?;
     provenance::publish(path, &record)
 }
 fn dispatch(cli: &Cli, plan: &ExecutionPlan, stdout: &mut impl Write) -> CliResult {

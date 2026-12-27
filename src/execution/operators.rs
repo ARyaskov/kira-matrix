@@ -218,9 +218,14 @@ where
                 cli.max_segments,
                 "tfidf",
                 &format!(
-                    "scale={scale}; profile={:?}; observations={}",
+                    "scale={scale}; profile={:?}; observations={}; idf_sha256={}",
                     weighting(*profile),
-                    observation_axis_name(observations)
+                    observation_axis_name(observations),
+                    idf.as_deref()
+                        .map(provenance::source_hash)
+                        .transpose()?
+                        .as_deref()
+                        .unwrap_or("fitted")
                 ),
             )?;
         }

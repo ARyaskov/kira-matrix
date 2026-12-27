@@ -42,6 +42,37 @@ fn shared_mex_labels_require_consent_and_keep_provenance() {
         .read_typed::<u64>()
         .unwrap()
         .metadata;
+    let report = d.path().join("provenance.json");
+    assert!(
+        run(
+            &p,
+            &[
+                "sum",
+                "--input-format",
+                "scio-f32",
+                "--shared-labels",
+                "--provenance",
+                report.to_str().unwrap()
+            ]
+        )
+        .status
+        .success()
+    );
+    let record: serde_json::Value = serde_json::from_slice(&fs::read(report).unwrap()).unwrap();
+    for path in [&f, &b] {
+        assert_eq!(
+            record["sha256"][path.to_str().unwrap()]
+                .as_str()
+                .unwrap()
+                .len(),
+            64
+        );
+    }
+    assert_eq!(
+        record["axes"]["features_sha256"].as_str().unwrap().len(),
+        64
+    );
+    assert_eq!(record["precision_losses"], 0);
     assert_eq!(m.provenance.feature_path, Some(f));
     assert_eq!(m.provenance.barcode_path, Some(b));
 }

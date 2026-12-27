@@ -53,15 +53,30 @@ pub(super) fn capture(cli: &Cli, path: &Path) -> Result<Json, Box<dyn Error>> {
     }
     let mut files = BTreeMap::new();
     digest(&input.input, &mut files)?;
-    #[cfg(feature = "kira")]
-    if input.input.is_file() && mex_bundle(&input.input) {
-        let dataset = kira_matrix::integration::kira_scio::discover(&input.input)?;
-        for file in [dataset.features, dataset.genes, dataset.barcodes]
-            .into_iter()
-            .flatten()
+    if let Some(ids) = &input.feature_ids {
+        digest(ids, &mut files)?;
+    }
+    match &cli.command {
+        Command::Project(p) => digest(&p.model, &mut files)?,
+        Command::FitPca { fit } | Command::FitLsi { fit, .. }
+            if location(&fit.model)? == destination =>
         {
-            digest(&file, &mut files)?;
+            return Err("model and provenance paths must differ".into());
         }
+        Command::Add(b) | Command::Subtract(b) | Command::Multiply(b) => {
+            for path in [&b.right_row_ids, &b.right_column_ids]
+                .into_iter()
+                .flatten()
+            {
+                digest(path, &mut files)?;
+            }
+        }
+        Command::Spgemm(b) => {
+            if let Some(path) = &b.right_row_ids {
+                digest(path, &mut files)?;
+            }
+        }
+        _ => {}
     }
     match &cli.command {
         Command::Pseudobulk {
@@ -86,19 +101,41 @@ pub(super) fn capture(cli: &Cli, path: &Path) -> Result<Json, Box<dyn Error>> {
         _ => {}
     }
     let mut record = json!({"schema":1,"version":env!("CARGO_PKG_VERSION"),"arguments":std::env::args_os().skip(1).map(|s|s.into_string().map_err(|_|"non-UTF-8 argument")).collect::<Result<Vec<_>,_>>()?,"sha256":files,"source_layer":input.layer,"threads":cli.threads.get()});
-    if let Command::Pca(d)
+    record["build"] = build_identity();
+    if let Command::FitPca {
+        fit: FitProjection {
+            decomposition: d, ..
+        },
+    }
+    | Command::FitLsi {
+        fit: FitProjection {
+            decomposition: d, ..
+        },
+        ..
+    }
+    | Command::Pca(d)
     | Command::Svd(d)
     | Command::Lsi {
         decomposition: d, ..
     } = &cli.command
     {
-        record["decomposition"] = json!({"seed":d.seed,"rank":d.rank,"oversampling":d.oversampling,"power_iterations":d.power_iterations,"tolerance":d.tolerance,"projected_iterations":d.projected_iterations});
+        record["decomposition"] = json!({"seed":d.seed,"rank":d.rank,"oversampling":d.oversampling,"power_iterations":d.power_iterations,"tolerance":d.tolerance,"projected_iterations":d.projected_iterations,"max_power_iterations":d.max_power_iterations.unwrap_or(d.power_iterations.max(32)), "allow_unconverged":d.allow_unconverged});
     }
-    if let Command::Lsi { scale, profile, .. } | Command::Tfidf { scale, profile, .. } =
-        &cli.command
+    if let Command::FitLsi { scale, profile, .. }
+    | Command::Lsi { scale, profile, .. }
+    | Command::Tfidf { scale, profile, .. } = &cli.command
     {
         record["weighting"] =
             json!({"scale":scale,"profile":format!("{:?}",operators::weighting(*profile))});
+    }
+    if let Command::Tfidf {
+        idf: Some(path), ..
+    }
+    | Command::Lsi {
+        idf: Some(path), ..
+    } = &cli.command
+    {
+        record["weighting"]["external_idf"] = json!({"path":path,"positional":input.positional});
     }
     Ok(record)
 }
@@ -125,5 +162,96 @@ pub(super) fn publish(path: &Path, record: &Json) -> CliResult {
     }
     file.as_file().sync_all()?;
     file.persist_noclobber(target)?;
+    Ok(())
+}
+
+fn build_identity() -> Json {
+    let lock = include_str!("../../Cargo.lock");
+    let mut dependencies = BTreeMap::<_, Vec<_>>::new();
+    for package in lock.split("[[package]]").skip(1) {
+        let field = |name: &str| {
+            package
+                .lines()
+                .find_map(|l| l.strip_prefix(name))
+                .map(|s| s.trim_matches('"'))
+        };
+        if let (Some(name), Some(version)) = (field("name = "), field("version = ")) {
+            dependencies.entry(name).or_default().push(version);
+        }
+    }
+    json!({"revision":option_env!("KIRA_MATRIX_REVISION"),"dirty":option_env!("KIRA_MATRIX_DIRTY").map(|v|v=="true"),"lock_sha256":hex(lock.as_bytes()),"locked_dependencies":dependencies})
+}
+
+fn hex(data: &[u8]) -> String {
+    Sha256::digest(data)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+fn ordered(ids: &[String]) -> String {
+    let mut sha = Sha256::new();
+    for id in ids {
+        sha.update((id.len() as u64).to_le_bytes());
+        sha.update(id.as_bytes());
+    }
+    sha.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+pub(super) fn source_hash(path: &Path) -> Result<String, Box<dyn Error>> {
+    let mut files = BTreeMap::new();
+    digest(path, &mut files)?;
+    Ok(files
+        .into_values()
+        .next()
+        .ok_or("expected a regular input")?)
+}
+
+pub(super) fn complete(cli: &Cli, record: &mut Json) -> CliResult {
+    let input = cli.command.input();
+    record["precision_losses"] = json!(input.precision_losses.get());
+    record["axes"] = json!({"features_sha256":input.resolved_features.get().map(|ids|ordered(ids)),"observations_sha256":input.resolved_observations.get().map(|ids|ordered(ids))});
+    if let Some(paths) = input.import_paths.get() {
+        let mut labels = BTreeMap::new();
+        for p in paths {
+            if record["sha256"]
+                .get(p.to_str().ok_or("non-UTF-8 label path")?)
+                .is_none()
+            {
+                digest(p, &mut labels)?;
+            }
+        }
+        for (p, sha) in labels {
+            record["sha256"][p] = json!(sha);
+        }
+        record["reader_files"] = json!(paths);
+    }
+    if let Command::FitPca {
+        fit: FitProjection {
+            decomposition: d, ..
+        },
+    }
+    | Command::FitLsi {
+        fit: FitProjection {
+            decomposition: d, ..
+        },
+        ..
+    }
+    | Command::Pca(d)
+    | Command::Svd(d)
+    | Command::Lsi {
+        decomposition: d, ..
+    } = &cli.command
+        && let Some(x) = d.diagnostics.get()
+    {
+        record["decomposition"]["actual"] = json!({"converged":x.converged,"power_iterations":x.power_iterations,"managed_bytes":x.managed_bytes,"max_relative_residual":x.max_relative_residual,"orthogonality_error":x.orthogonality_error,"residual_tolerance_met":x.residual_tolerance_met,"orthogonality_tolerance_met":x.orthogonality_tolerance_met});
+    }
+    let output = match &cli.command {
+        Command::FitPca { fit } | Command::FitLsi { fit, .. } => Some(&fit.model),
+        _ => cli.command.output().map(|o| &o.output),
+    };
+    if let Some(path) = output {
+        let mut files = BTreeMap::new();
+        digest(path, &mut files)?;
+        record["output_sha256"] = json!(files);
+    }
     Ok(())
 }

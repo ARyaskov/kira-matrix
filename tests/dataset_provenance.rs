@@ -106,6 +106,15 @@ fn provenance_captures_axis_order_parameters_and_input_identity() {
     assert!(result.status.success(), "{result:?}");
     let parsed: serde_json::Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
     assert_eq!(parsed["schema"], 1);
+    assert_eq!(parsed["build"]["lock_sha256"].as_str().unwrap().len(), 64);
+    assert!(parsed["build"]["locked_dependencies"]["sha2"].is_array());
+    assert_eq!(
+        parsed["output_sha256"][output.to_str().unwrap()]
+            .as_str()
+            .unwrap()
+            .len(),
+        64
+    );
     let plan = &parsed["plan"];
     assert!(plan["observations"].is_null());
     assert_eq!(plan["precision"], "source");
@@ -128,4 +137,30 @@ fn provenance_captures_axis_order_parameters_and_input_identity() {
             .any(|v| v == "1,0")
     );
     assert!(!run().status.success());
+}
+
+#[cfg(feature = "linalg")]
+#[test]
+fn provenance_records_real_solver_outcome() {
+    let dir = tempfile::tempdir().unwrap();
+    let m = dir.path().join("m.mtx");
+    let r = dir.path().join("r.json");
+    std::fs::write(
+        &m,
+        "%%MatrixMarket matrix coordinate real general\n2 2 2\n1 1 5\n2 2 3\n",
+    )
+    .unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_kira-matrix"))
+        .args(["svd", "--rank", "1", "--observations", "rows", "--input"])
+        .arg(m)
+        .arg("--provenance")
+        .arg(&r)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let record: serde_json::Value = serde_json::from_slice(&std::fs::read(r).unwrap()).unwrap();
+    let actual = &record["decomposition"]["actual"];
+    assert_eq!(actual["converged"], true);
+    assert!(actual["managed_bytes"].as_u64().unwrap() > 0);
+    assert!(actual["max_relative_residual"].as_f64().unwrap() < 1e-8);
 }

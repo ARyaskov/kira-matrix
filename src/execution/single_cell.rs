@@ -31,6 +31,19 @@ where
         return Err("duplicate coordinates in single-cell input".into());
     }
     let report = &data.metadata.report;
+    let provenance = &data.metadata.provenance;
+    let _ = input.precision_losses.set(report.precision_loss_count);
+    let _ = input.import_paths.set(
+        [
+            Some(&provenance.source_path),
+            provenance.feature_path.as_ref(),
+            provenance.barcode_path.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .cloned()
+        .collect(),
+    );
     // Generic counts do not imply either UMI or read units.
     if cli.input_state == Some(Scale::Counts)
         && (report.negative_inputs != 0
