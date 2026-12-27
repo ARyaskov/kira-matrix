@@ -58,6 +58,16 @@ def exercise(directory, suffix):
                                        "--left-state", "counts", "--right-state", "counts"),
                                   [[1, 2], [12, 8]])
 
+    store(right, ["a", "b", "d"], [-2, 0, 1])
+    join("--input-state", "counts", fail=True)
+    join("--left-state", "counts", "--right-state", "counts", fail=True)
+    store(right, ["a", "b", "d"], [2, 0, 1])
+    join("--left-state", "counts", "--right-state", "counts", "--input-state", "binary", fail=True)
+    names = ("--left-reference", "GRCh38", "--right-reference", "GRCh38")
+    join(*names, fail=True)
+    join(*names, "--allow-unverified-metadata")
+    store(right, ["a", "b", "d"], [2, 0, 1], "genome", ["GRCh37"] * 3)
+    join(*names, "--allow-unverified-metadata", fail=True)
     store(left, ["geneX", "geneY"], [3, 11], "ensembl", ["ENSG1", "ENSG2"])
     store(right, ["geneX", "geneY"], [23, 41], "gene_ids", ["ENSG2", "ENSG1"],
           ["ENSG2", "ENSG1"])

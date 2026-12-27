@@ -365,6 +365,15 @@ pub enum Scale {
     Binary,
 }
 
+impl Scale {
+    pub fn label(self) -> String {
+        self.to_possible_value()
+            .expect("all scales have CLI names")
+            .get_name()
+            .to_owned()
+    }
+}
+
 #[derive(Args)]
 pub struct Stack {
     #[command(flatten)]
@@ -412,6 +421,9 @@ pub struct Stack {
     pub left_state: Option<Scale>,
     #[arg(long, value_enum, requires = "left_state")]
     pub right_state: Option<Scale>,
+    /// Trust paired declarations when the files lack matching metadata fields.
+    #[arg(long)]
+    pub allow_unverified_metadata: bool,
 }
 
 #[derive(Args)]

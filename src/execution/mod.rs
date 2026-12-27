@@ -8,7 +8,7 @@ use std::{
 use kira_matrix::{
     Arithmetic, Axis, DuplicatePolicy, ExactCast, Layout, Orientation, SparseView, Value,
     ZeroPolicy,
-    market::{MarketMatrix, MarketOptions, MarketValue, read_matrix_market, write_matrix_market},
+    market::{MarketMatrix, MarketOptions, MarketValue, write_matrix_market},
 };
 use kira_matrix_cli::*;
 
@@ -613,12 +613,18 @@ fn read_rhs<T: ExactCast>(
         max_major_dimension: cli.max_segments,
         zeros: ZeroPolicy::Keep,
     };
-    let right = match read_matrix_market(BufReader::new(File::open(path)?), options)? {
+    let domain = plan::validator(plan::effective_state(cli));
+    let right = match kira_matrix::market::read_matrix_market_checked(
+        BufReader::new(File::open(path)?),
+        options,
+        domain,
+    )? {
         MarketMatrix::Integer(matrix) => matrix.cast_into::<T>()?,
         MarketMatrix::Unsigned(matrix) => matrix.cast_into::<T>()?,
         MarketMatrix::Real(matrix) => matrix.cast_into::<T>()?,
         MarketMatrix::Pattern(matrix) => matrix.cast_into::<T>()?,
     };
+    domain.check_slice(right.view().data())?;
     Ok(right)
 }
 

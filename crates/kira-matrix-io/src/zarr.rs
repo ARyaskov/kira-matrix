@@ -724,16 +724,31 @@ pub fn feature_types(
     slot: MatrixSlot<'_>,
     limit: usize,
 ) -> Result<Option<Vec<String>>, ZarrError> {
+    variable_field(path, slot, limit, &["feature_types", "feature_type"])
+}
+
+/// Read equivalent variable metadata aliases and reject contradictory fields.
+pub fn variable_field(
+    path: &Path,
+    slot: MatrixSlot<'_>,
+    limit: usize,
+    names: &[&str],
+) -> Result<Option<Vec<String>>, ZarrError> {
+    for name in names {
+        crate::alignment::validate_key_name(name)?;
+    }
+
     let var_path = slot.var_path();
     let mut result = None;
     let store = open(path)?;
-    for name in ["feature_types", "feature_type"] {
+    for &name in names {
         if path.join(var_path).join(name).exists() {
             let types = read_text_key(store.clone(), &format!("/{var_path}/{name}"), limit, true)?;
             if result.as_ref().is_some_and(|previous| *previous != types) {
-                return Err(
-                    Error::InvalidStructure("conflicting AnnData feature type columns").into(),
-                );
+                return Err(Error::InvalidStructure(
+                    "conflicting AnnData variable metadata columns",
+                )
+                .into());
             }
             result = Some(types);
         }

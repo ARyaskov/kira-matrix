@@ -123,7 +123,9 @@ impl ExecutionPlan {
             );
         }
         if let Command::Vstack(stack) | Command::Hstack(stack) = &cli.command {
-            if stack.left_state != stack.right_state {
+            if stack.left_state != stack.right_state
+                || matches!((stack.left_state,cli.input_state),(Some(a),Some(b)) if a!=b)
+            {
                 return Err("incompatible measurement states".into());
             }
             let annotated_inputs = matches!(format, InputFormat::H5ad | InputFormat::Zarr);
@@ -148,6 +150,34 @@ impl ExecutionPlan {
                 if left != right || left.as_deref().is_some_and(|value| value.trim().is_empty()) {
                     return Err(format!("incompatible {label}").into());
                 }
+            }
+            if let Some(unit) = stack.left_unit.as_deref() {
+                let expected = match unit {
+                    "umi" => Unit::Umi,
+                    "read" | "reads" => Unit::Read,
+                    "molecule" => Unit::Molecule,
+                    "weighted-count" => Unit::WeightedCount,
+                    "indicator" => Unit::Indicator,
+                    _ => return Err("unsupported measurement unit".into()),
+                };
+                let scale = match expected {
+                    Unit::WeightedCount => Scale::FractionalCounts,
+                    Unit::Indicator => Scale::Binary,
+                    _ => Scale::Counts,
+                };
+                if cli.measurement_unit.is_some_and(|v| v != expected)
+                    || effective_state(cli) != Some(scale)
+                {
+                    return Err("join unit conflicts with measurement declaration".into());
+                }
+            }
+            if !annotated_inputs
+                && !stack.allow_unverified_metadata
+                && (stack.left_unit.is_some()
+                    || stack.left_reference.is_some()
+                    || stack.left_feature_type.is_some())
+            {
+                return Err("bare join metadata requires --allow-unverified-metadata".into());
             }
             if annotated_inputs {
                 if stack
@@ -246,7 +276,7 @@ impl ExecutionPlan {
                 explicit_axis: cli.observations.is_some(),
             },
             measurement: MeasurementSchema {
-                state: cli.input_state,
+                state: effective_state(cli),
                 unit: cli.measurement_unit,
             },
             resources: ResourceBudget {
@@ -341,6 +371,13 @@ fn validate_declaration(cli: &Cli) -> CliResult {
     }
     Ok(())
 }
+pub(super) fn effective_state(cli: &Cli) -> Option<Scale> {
+    match &cli.command {
+        Command::Vstack(s) | Command::Hstack(s) => s.left_state.or(cli.input_state),
+        _ => cli.input_state,
+    }
+}
+
 pub(super) fn validator(state: Option<Scale>) -> kira_matrix::MeasurementValidator {
     use kira_matrix::MeasurementValidator as V;
     match state {
@@ -351,8 +388,8 @@ pub(super) fn validator(state: Option<Scale>) -> kira_matrix::MeasurementValidat
     }
 }
 pub(super) fn validate_values<T: ExactCast>(cli: &Cli, values: &[T]) -> CliResult {
-    if cli.input_state.is_some() {
-        validator(cli.input_state).check_slice(values)?;
+    if let Some(state) = effective_state(cli) {
+        validator(Some(state)).check_slice(values)?;
     }
     Ok(())
 }

@@ -168,6 +168,69 @@ pub(super) fn read(
     if let Some(block) = plan.resources.block {
         if let Command::Vstack(binary) | Command::Hstack(binary) = &cli.command {
             let right_slot = anndata_slot(binary.right_layer.as_deref().or(input.layer.as_deref()));
+            if let Some(state) = plan.measurement.state {
+                validate_slot(
+                    plan,
+                    &binary.right,
+                    binary.right_layer.as_deref().or(input.layer.as_deref()),
+                    state,
+                )?;
+            }
+            for (names, declared) in [
+                (
+                    &["feature_types", "feature_type"][..],
+                    binary.left_feature_type.as_ref(),
+                ),
+                (&["genome", "reference"][..], binary.left_reference.as_ref()),
+                (&["measurement_unit"][..], binary.left_unit.as_ref()),
+                (&["measurement_state"][..], None),
+            ] {
+                let mut observed = Vec::new();
+                for (path, slot) in [(&input.input, slot), (&binary.right, right_slot)] {
+                    let values = access!(variable_field, path, slot, limits.max_segments, names)
+                        .map_err(backed_error)?;
+                    if let Some(values) = values {
+                        let shape =
+                            access!(sparse_shape, path, slot, limits).map_err(backed_error)?;
+                        if values.len() as u64 != shape.cols
+                            || values
+                                .iter()
+                                .any(|v| v.trim().is_empty() || declared.is_some_and(|d| d != v))
+                        {
+                            return Err(format!(
+                                "invalid or incompatible {} metadata in {}",
+                                names[0],
+                                path.display()
+                            )
+                            .into());
+                        }
+                        if names[0] == "measurement_state"
+                            && let Some(state) = plan.measurement.state
+                        {
+                            let label = state.label();
+                            if values.iter().any(|v| v != &label) {
+                                return Err(
+                                    "declared state differs from stored measurement_state".into()
+                                );
+                            }
+                        }
+                        observed.push(
+                            values
+                                .into_iter()
+                                .collect::<std::collections::BTreeSet<_>>(),
+                        );
+                    } else if declared.is_some() && !binary.allow_unverified_metadata {
+                        return Err(format!("missing {} in {} (use --allow-unverified-metadata to trust declarations)",names[0],path.display()).into());
+                    }
+                }
+                if observed.len() == 2 && observed[0] != observed[1] && names[0] != "feature_types"
+                {
+                    return Err(format!("incompatible stored {} metadata", names[0]).into());
+                }
+                if observed.len() == 1 && !binary.allow_unverified_metadata {
+                    return Err(format!("only one input provides {} metadata", names[0]).into());
+                }
+            }
             return concatenate_backed(
                 cli,
                 binary,
