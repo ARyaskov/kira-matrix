@@ -40,6 +40,8 @@ def annotated_fixture(compat):
     )
     data.obsm["tensor"] = np.arange(12, dtype=np.int8).reshape(2, 2, 3)
     data.obsp["directed"] = np.array([[1, 3], [7, 9]], dtype=np.uint16)
+    data.uns["pca"] = {"variance": np.array([2.5, 1.5])}
+    data.uns["dendrogram_sample"] = {"method": "complete"}
     data.uns["sample_colors"] = np.array(["#112233", "#abcd21"])
     data.uns["records"] = np.array(
         [(7, 1.25, "\u03b1", True), (-2, -0.0625, "\u6771\u4eac", False),
@@ -93,7 +95,7 @@ def assert_aligned_value(actual, expected):
         assert_value(actual, expected)
 
 
-def assert_dataset(path, expected):
+def assert_dataset(path, expected, selected=False):
     observed = read(path)
     assert observed.shape == expected.shape
     assert_value(observed.X, expected.X)
@@ -112,7 +114,16 @@ def assert_dataset(path, expected):
         assert_aligned_value(getattr(observed, name), getattr(expected, name))
     for name in ("X", "var", "varm"):
         assert_value(getattr(observed_raw, name), getattr(expected.raw, name))
-    assert_uns(observed.uns, expected.uns)
+    actual_uns = dict(observed.uns)
+    if selected:
+        history, = actual_uns.pop("kira_axis_history").values()
+        assert history["schema"] == "kira.axis-selection/1"
+        assert history["dependent_results_may_be_stale"]
+        assert history["policy"] == "mark"
+        assert list(history["known_stale_entries"]) == ["dendrogram_sample", "pca"]
+        assert history["obs"]["selected_len"] == expected.n_obs
+        assert history["var"]["selected_len"] == expected.n_vars
+    assert_uns(actual_uns, expected.uns)
     assert np.asarray(observed.uns["nested"]["wide_id"]).dtype == np.dtype(np.uint64)
 
 
@@ -211,17 +222,44 @@ def verify_axes(binary, source):
     sliced = directory / f"{source.stem}-sliced{source.suffix}"
     invoke(binary, "slice", "--input", source, "--output", sliced,
            "--rows", "0:1", "--cols", "1:3", "--block-entries", "2")
-    assert_dataset(sliced, expected_slice)
+    assert_dataset(sliced, expected_slice, selected=True)
     assert_attrs(sliced)
     empty = directory / f"{source.stem}-empty{source.suffix}"
     invoke(binary, "slice", "--input", source, "--output", empty,
            "--rows", "0:0", "--cols", "1:3", "--block-entries", "2")
-    assert_dataset(empty, expected_empty)
+    assert_dataset(empty, expected_empty, selected=True)
     selected = directory / f"{source.stem}-selected{out_suffix}"
     invoke(binary, "select", "--input", source, "--output", selected,
            "--rows", "1,1", "--cols", "2,0,2", "--block-entries", "1")
-    assert_dataset(selected, expected_select)
+    assert_dataset(selected, expected_select, selected=True)
     assert_attrs(selected)
+    select_history, = read(selected).uns["kira_axis_history"].values()
+    np.testing.assert_array_equal(select_history["var"]["indices"], [2, 0, 2])
+
+    preserved = directory / f"{source.stem}-preserved{out_suffix}"
+    invoke(binary, "slice", "--input", source, "--output", preserved,
+           "--rows", "0:1", "--uns-policy", "preserve")
+    preserve_uns = dict(read(preserved).uns)
+    preserve_history, = preserve_uns.pop("kira_axis_history").values()
+    assert preserve_history["policy"] == "preserve" and len(preserve_history["known_stale_entries"]) == 0
+    assert_uns(preserve_uns, expected.uns)
+
+    dropped = directory / f"{source.stem}-drop-known{source.suffix}"
+    invoke(binary, "slice", "--input", preserved, "--output", dropped,
+           "--cols", "0:1", "--uns-policy", "drop-known")
+    observed_uns = dict(read(dropped).uns)
+    history = observed_uns.pop("kira_axis_history")
+    events = [event for _, event in sorted(history.items())]
+    assert len(events) == 2 and events[-1]["policy"] == "drop_known", events
+    assert list(events[-1]["known_stale_entries"]) == ["dendrogram_sample", "pca"]
+    assert "pca" not in observed_uns and "dendrogram_sample" not in observed_uns
+    assert_uns(observed_uns, {key: val for key, val in expected.uns.items()
+                             if key not in {"pca", "dendrogram_sample"}})
+
+    identity = directory / f"{source.stem}-identity{out_suffix}"
+    invoke(binary, "slice", "--input", source, "--output", identity,
+           "--rows", f"0:{expected.n_obs}")
+    assert_uns(read(identity).uns, expected.uns)
     assert snapshot(source) == before
 
     invalid = directory / f"{source.stem}-invalid{out_suffix}"

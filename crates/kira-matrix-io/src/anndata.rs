@@ -21,7 +21,7 @@ pub use joined::{
     JoinedMetadata, JoinedWriteOptions, MetadataMergePolicy, MissingExport, write_backed_join,
     write_concatenated,
 };
-pub use select::{AxisSelection, SelectionLimits};
+pub use select::{AxisSelection, SelectionLimits, UnsPolicy};
 
 /// A compact interoperable payload using UTF-8 JSON encoded in a uint8 array.
 pub(crate) fn encode_layer_history(
@@ -248,6 +248,7 @@ pub fn select_axes_with_options(
                         max_entries: limits.max_entries,
                         block: options.block_entries.get(),
                         scratch: parent,
+                        uns_policy: limits.uns_policy,
                     },
                 )?;
                 transfer(root, path, destination_format, options)

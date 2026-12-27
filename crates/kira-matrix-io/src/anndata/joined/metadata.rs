@@ -201,17 +201,17 @@ fn merge(
         }
         let mut cells: Vec<Option<Cell>> = vec![None; maps.length];
         let mut supplied = vec![false; maps.length];
-        let mut data_type = None;
+        let mut column_kind = None;
         for (side, column) in columns.into_iter().enumerate() {
             let Some(column) = column else { continue };
-            let (dtype, values) = decode(column, maps.target[side].len(), block, &path)?;
-            if data_type.as_ref().is_some_and(|old| *old != dtype) {
+            let (kind, values) = decode(column, maps.target[side].len(), block, &path)?;
+            if column_kind.as_ref().is_some_and(|old| *old != kind) {
                 return Err(format!(
-                    "AnnData {path}: incompatible column types {data_type:?} and {dtype:?}"
+                    "AnnData {path}: incompatible metadata dtypes or category order"
                 )
                 .into());
             }
-            data_type = Some(dtype);
+            column_kind = Some(kind);
             for (target, cell) in maps.target[side].iter().zip(values) {
                 let Some(index) = *target else { continue };
                 if supplied[index]
@@ -238,7 +238,7 @@ fn merge(
         }
         fields.insert(
             name.to_owned(),
-            encode(data_type.expect("a column exists"), cells)?,
+            encode(column_kind.expect("a column exists"), cells)?,
         );
     }
     Ok(fields)
@@ -321,18 +321,69 @@ fn read(
     Ok((dtype, out))
 }
 
+#[derive(PartialEq)]
+enum ColumnKind {
+    Plain(Dtype),
+    Ordered(Dtype, Vec<Option<Cell>>),
+}
+
+#[derive(Hash, PartialEq, Eq)]
+enum CellKey<'a> {
+    Boolean(bool),
+    Integer(i128),
+    Float(u64),
+    Text(&'a str),
+}
+
+impl Cell {
+    fn key(&self) -> CellKey<'_> {
+        fn float_key(value: f64) -> CellKey<'static> {
+            CellKey::Float(if value == 0.0 { 0 } else { value.to_bits() })
+        }
+        match self {
+            Self::Bool(value) => CellKey::Boolean(*value),
+            Self::I8(value) => CellKey::Integer(i128::from(*value)),
+            Self::I16(value) => CellKey::Integer(i128::from(*value)),
+            Self::I32(value) => CellKey::Integer(i128::from(*value)),
+            Self::I64(value) => CellKey::Integer(i128::from(*value)),
+            Self::U8(value) => CellKey::Integer(i128::from(*value)),
+            Self::U16(value) => CellKey::Integer(i128::from(*value)),
+            Self::U32(value) => CellKey::Integer(i128::from(*value)),
+            Self::U64(value) => CellKey::Integer(i128::from(*value)),
+            Self::F32(value) => float_key(f64::from(*value)),
+            Self::F64(value) => float_key(*value),
+            Self::Text(value) => CellKey::Text(value),
+        }
+    }
+}
+
 fn decode(
     node: &InputNode,
     len: usize,
     block: usize,
     path: &str,
-) -> Result<(Dtype, Vec<Option<Cell>>), TransferError> {
+) -> Result<(ColumnKind, Vec<Option<Cell>>), TransferError> {
     match select::encoding(node) {
-        ("array" | "string-array", "0.2.0") => read(node, Some(len), block, path),
+        ("array" | "string-array", "0.2.0") => {
+            let (dtype, cells) = read(node, Some(len), block, path)?;
+            Ok((ColumnKind::Plain(dtype), cells))
+        }
         ("categorical", "0.2.0") => {
             let group = select::group(node, path)?;
-            let (dtype, categories) =
-                read(select::child(group, "categories", path)?, None, block, path)?;
+            let categories_node = select::child(group, "categories", path)?;
+            let count = select::vector_len(categories_node, path)?;
+            let (ColumnKind::Plain(dtype), categories) =
+                decode(categories_node, count, block, path)?
+            else {
+                return Err(
+                    format!("AnnData {path}: nested ordered categories are unsupported").into(),
+                );
+            };
+            if categories.iter().any(Option::is_none) {
+                return Err(
+                    format!("AnnData {path}: categorical levels must be nonmissing").into(),
+                );
+            }
             let (_, codes) = read(select::child(group, "codes", path)?, Some(len), block, path)?;
             let cells = codes
                 .into_iter()
@@ -358,7 +409,13 @@ fn decode(
                         .ok_or_else(|| format!("AnnData {path}: categorical code is out of bounds"))
                 })
                 .collect::<Result<_, _>>()?;
-            Ok((dtype, cells))
+            let kind = if node.attrs.get("ordered").and_then(|value| value.as_bool()) == Some(true)
+            {
+                ColumnKind::Ordered(dtype, categories)
+            } else {
+                ColumnKind::Plain(dtype)
+            };
+            Ok((kind, cells))
         }
         ("nullable-boolean" | "nullable-integer" | "nullable-string-array", "0.1.0") => {
             let children = select::group(node, path)?;
@@ -382,7 +439,7 @@ fn decode(
                     *value = None;
                 }
             }
-            Ok((dtype, values))
+            Ok((ColumnKind::Plain(dtype), values))
         }
         _ => Err(format!(
             "AnnData {path}: unsupported column encoding {:?}",
@@ -392,7 +449,27 @@ fn decode(
     }
 }
 
-fn encode(dtype: Dtype, cells: Vec<Option<Cell>>) -> Result<InputNode, TransferError> {
+fn encode(kind: ColumnKind, cells: Vec<Option<Cell>>) -> Result<InputNode, TransferError> {
+    let dtype = match kind {
+        ColumnKind::Plain(dtype) => dtype,
+        ColumnKind::Ordered(dtype, categories) => {
+            let mut lookup = HashMap::with_capacity(categories.len());
+            for (index, category) in categories.iter().enumerate() {
+                let key = category.as_ref().ok_or("missing category level")?.key();
+                if lookup.insert(key, i64::try_from(index)?).is_some() {
+                    return Err("duplicate ordered category level".into());
+                }
+            }
+            let mut codes = crate::capacity(cells.len())?;
+            for cell in &cells {
+                codes.push(match cell {
+                    Some(cell) => *lookup.get(&cell.key()).ok_or("unknown category level")?,
+                    None => -1,
+                });
+            }
+            return Ok(categorical(values(dtype, categories)?, codes, true));
+        }
+    };
     if cells.iter().all(Option::is_some) {
         return Ok(array(values(dtype, cells)?));
     }
@@ -413,15 +490,7 @@ fn encode(dtype: Dtype, cells: Vec<Option<Cell>>) -> Result<InputNode, TransferE
                 _ => return Err("metadata payload differs from its text dtype".into()),
             });
         }
-        let mut attrs = encoding("categorical", "0.2.0");
-        attrs.insert("ordered".into(), false.into());
-        return Ok(group(
-            attrs,
-            [
-                ("categories", array(ArrayData::Text(categories))),
-                ("codes", array(ArrayData::I64(codes))),
-            ],
-        ));
+        return Ok(categorical(ArrayData::Text(categories), codes, false));
     }
     if matches!(dtype, Dtype::F32 | Dtype::F64) {
         let missing = if dtype == Dtype::F32 {
@@ -452,4 +521,16 @@ fn encode(dtype: Dtype, cells: Vec<Option<Cell>>) -> Result<InputNode, TransferE
             ("values", array(values(dtype, cells)?)),
         ],
     ))
+}
+
+fn categorical(categories: ArrayData, codes: Vec<i64>, ordered: bool) -> InputNode {
+    let mut attrs = encoding("categorical", "0.2.0");
+    attrs.insert("ordered".into(), ordered.into());
+    group(
+        attrs,
+        [
+            ("categories", array(categories)),
+            ("codes", array(ArrayData::I64(codes))),
+        ],
+    )
 }

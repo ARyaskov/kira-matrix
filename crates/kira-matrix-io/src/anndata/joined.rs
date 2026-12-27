@@ -401,7 +401,7 @@ impl InputArray for ObservedMask {
     }
 }
 
-fn encoding(name: &str, version: &str) -> Attrs {
+pub(super) fn encoding(name: &str, version: &str) -> Attrs {
     [
         ("encoding-type".into(), json!(name)),
         ("encoding-version".into(), json!(version)),
@@ -410,7 +410,10 @@ fn encoding(name: &str, version: &str) -> Attrs {
     .collect()
 }
 
-fn group<'a>(attrs: Attrs, children: impl IntoIterator<Item = (&'a str, InputNode)>) -> InputNode {
+pub(super) fn group<'a>(
+    attrs: Attrs,
+    children: impl IntoIterator<Item = (&'a str, InputNode)>,
+) -> InputNode {
     InputNode {
         attrs,
         kind: InputKind::Group(
@@ -422,7 +425,7 @@ fn group<'a>(attrs: Attrs, children: impl IntoIterator<Item = (&'a str, InputNod
     }
 }
 
-fn array(values: ArrayData) -> InputNode {
+pub(super) fn array(values: ArrayData) -> InputNode {
     let attrs = if matches!(&values, ArrayData::Text(_)) {
         encoding("string-array", "0.2.0")
     } else {
@@ -434,7 +437,7 @@ fn array(values: ArrayData) -> InputNode {
     }
 }
 
-fn text_scalar(value: &str) -> InputNode {
+pub(super) fn text_scalar(value: &str) -> InputNode {
     InputNode {
         attrs: encoding("string", "0.2.0"),
         kind: InputKind::Array(memory(vec![], ArrayData::Text(vec![value.into()]))),

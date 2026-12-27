@@ -258,6 +258,12 @@ impl ExecutionPlan {
             .and_then(|o| o.output.extension()?.to_str())
             .map(String::from);
         let layer = output.and_then(|o| o.output_layer.clone());
+        if output.is_some_and(|o| o.uns_policy.is_some())
+            && (!matches!(extension.as_deref(), Some("h5ad" | "zarr"))
+                || !matches!(cli.command, Command::Slice { .. } | Command::Select { .. }))
+        {
+            return Err("--uns-policy requires slice or select with AnnData output".into());
+        }
         if !matches!(extension.as_deref(), Some("h5ad" | "zarr")) {
             if layer.is_some() {
                 return Err("--output-layer requires AnnData H5AD or Zarr output".into());

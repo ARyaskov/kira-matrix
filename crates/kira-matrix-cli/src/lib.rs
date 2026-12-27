@@ -594,6 +594,14 @@ pub struct Input {
     pub layer: Option<String>,
 }
 
+#[derive(Clone, Copy, Default, ValueEnum)]
+pub enum UnsPolicy {
+    Preserve,
+    #[default]
+    Mark,
+    DropKnown,
+}
+
 #[derive(Clone, Args)]
 pub struct Output {
     #[command(flatten)]
@@ -612,6 +620,9 @@ pub struct Output {
     /// Write fixed-width UTF-8 compound fields as AnnData-readable HDF5 strings.
     #[arg(long)]
     pub anndata_compatible: bool,
+    /// Treatment of unstructured analysis metadata during AnnData selection.
+    #[arg(long, value_enum)]
+    pub uns_policy: Option<UnsPolicy>,
     #[arg(long)]
     pub reject_duplicates: bool,
 }

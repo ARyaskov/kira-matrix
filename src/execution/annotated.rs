@@ -35,7 +35,9 @@ pub(super) fn check_missing_coverage(cli: &Cli, format: InputFormat) -> CliResul
             | Command::Layers(_)
             | Command::Obs(_)
             | Command::Var(_)
-    ) || (annotated_output && matches!(cli.command, Command::Convert(_)))
+    ) || (annotated_output
+        && (matches!(cli.command, Command::Convert(_))
+            || (selects_axes && matches!(format, InputFormat::H5ad | InputFormat::Zarr))))
     {
         return Ok(());
     }
@@ -57,9 +59,6 @@ pub(super) fn check_missing_coverage(cli: &Cli, format: InputFormat) -> CliResul
     let mut missing = has_missing(format, &input.input).map_err(backed_error)?;
     if let Command::Vstack(stack) | Command::Hstack(stack) = &cli.command {
         missing |= has_missing(format, &stack.right).map_err(backed_error)?;
-    }
-    if missing && selects_axes && annotated_output {
-        return Err("annotated axis selection cannot reindex joined coverage".into());
     }
     if missing && !input.treat_unmeasured_as_zero {
         return Err("joined input contains unavailable measurements; use --treat-unmeasured-as-zero only when zero fill is appropriate".into());
@@ -398,7 +397,10 @@ pub(super) fn transfer_anndata(
     output: &Output,
     h5ad: bool,
 ) -> CliResult {
-    use kira_matrix::anndata::{self, AnnDataFormat, AxisSelection, SelectionLimits, WriteOptions};
+    use kira_matrix::anndata::{
+        self, AnnDataFormat, AxisSelection, SelectionLimits, UnsPolicy as AnnDataUnsPolicy,
+        WriteOptions,
+    };
 
     if input.layer.is_some()
         || output.output_layer.is_some()
@@ -449,6 +451,11 @@ pub(super) fn transfer_anndata(
     let limits = SelectionLimits {
         max_entries: cli.max_entries,
         max_segments: cli.max_segments,
+        uns_policy: match output.uns_policy.unwrap_or_default() {
+            UnsPolicy::Preserve => AnnDataUnsPolicy::Preserve,
+            UnsPolicy::Mark => AnnDataUnsPolicy::Mark,
+            UnsPolicy::DropKnown => AnnDataUnsPolicy::DropKnown,
+        },
     };
     anndata::select_axes_with_options(
         &input.input,

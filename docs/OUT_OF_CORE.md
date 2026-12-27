@@ -33,6 +33,14 @@ The entry window controls application-level range reads. Codec chunks and backen
 
 Whole-dataset AnnData `convert`, `slice` and `select` use rectangular blocks. Annotated sparse selection writes coordinate maps and merge runs to temporary files next to the result. The memory budget for payload reads is independent of matrix extent, subject to metadata, selection vectors, variable-length element sizes and native codec working sets. Spilling large group accumulators, custom sparse compression, prefetching and out-of-core decompositions remain open.
 
+Changed AnnData axes are recorded in `uns/kira_axis_history`. Selections
+preserve unstructured metadata by default and flag known analysis entries
+such as `pca`, `neighbors`, `rank_genes_groups` and `dendrogram_*` as
+potentially stale. Choose `--uns-policy preserve` to omit the known-entry
+list or `--uns-policy drop-known` to remove listed entries. Unknown entries
+stay intact under every policy. Coverage flags in `uns/kira_concat` are
+projected onto the selected shared axis and remain valid under every policy.
+
 ### Annotated concatenation
 
 AnnData `vstack` aligns variable IDs and `hstack` aligns observation IDs.

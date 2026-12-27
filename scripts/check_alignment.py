@@ -137,6 +137,13 @@ def check_annotated_result(directory, suffix, left, right):
     assert with_mask.layers["kira_observed"].dtype == np.bool_
     np.testing.assert_array_equal(with_mask.layers["kira_observed"], expected_mask)
 
+    subset = directory / f"joined-subset{suffix}"
+    subprocess.run([sys.argv[1], "select", "--input", masked, "--output", subset,
+                    "--rows", "1,0", "--cols", "3,2", "--block-entries", "1"], check=True)
+    with_subset = (ad.read_h5ad if suffix == ".h5ad" else ad.read_zarr)(subset)
+    np.testing.assert_array_equal(observed_mask(with_subset), [[True, False], [False, True]])
+    np.testing.assert_array_equal(with_subset.layers["kira_observed"], [[True, False], [False, True]])
+
     hleft, hright, hout = (directory / (name + suffix) for name in ("hleft", "hright", "hjoined"))
     for source, target in ((left, hleft), (right, hright)):
         transposed = (ad.read_h5ad if suffix == ".h5ad" else ad.read_zarr)(source).T
@@ -276,6 +283,8 @@ def check_joined_metadata(directory, suffix):
         value = np.array([[13, 27]], dtype=np.int32)[:, order]
         data = ad.AnnData(sparse.csr_matrix(value))
         data.obs["sample_id"] = [sample]
+        data.obs["batch_order"] = pd.Categorical(
+            [sample], categories=["sample-b", "sample-a"], ordered=True)
         if donor is not None:
             data.obs["donor"] = pd.Categorical([donor])
         data.var_names = np.array(["geneA", "proteinB"])[order]
@@ -302,6 +311,9 @@ def check_joined_metadata(directory, suffix):
     run("--metadata-merge", "allow-missing")
     merged = read(out)
     assert merged.obs["sample_id"].tolist() == ["sample-a", "sample-b"]
+    assert merged.obs["batch_order"].cat.ordered
+    assert merged.obs["batch_order"].cat.categories.tolist() == ["sample-b", "sample-a"]
+    assert merged.obs["batch_order"].tolist() == ["sample-a", "sample-b"]
     assert merged.obs["donor"].iloc[0] == "donor-a" and pd.isna(merged.obs["donor"].iloc[1])
     assert merged.var["gene_ids"].tolist() == ["ENSG0001", "ADT0002"]
     assert merged.var["feature_types"].tolist() == modalities

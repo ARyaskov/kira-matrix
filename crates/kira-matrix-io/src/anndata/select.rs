@@ -15,6 +15,9 @@ use crate::{Error, Layout};
 
 pub(super) mod projection;
 mod sparse;
+mod unstructured;
+
+pub use unstructured::UnsPolicy;
 
 /// Positional selection for one AnnData axis.
 #[derive(Clone, Debug)]
@@ -31,6 +34,8 @@ pub struct SelectionLimits {
     pub max_entries: usize,
     /// Maximum length of each selected axis.
     pub max_segments: usize,
+    /// Policy for known analysis artifacts on changed axes.
+    pub uns_policy: UnsPolicy,
 }
 
 #[derive(Clone)]
@@ -115,6 +120,7 @@ pub(super) struct SelectionContext<'a> {
     pub max_entries: usize,
     pub block: usize,
     pub scratch: &'a Path,
+    pub uns_policy: UnsPolicy,
 }
 
 pub(super) fn select(
@@ -166,6 +172,9 @@ pub(super) fn select(
             ctx,
             "/raw/X",
         )?;
+    }
+    if !rows.is_identity() || !cols.is_identity() {
+        unstructured::select(root, &rows, &cols, ctx)?;
     }
     Ok(())
 }
@@ -280,7 +289,7 @@ pub(super) fn dataframe_shape(node: &Node, path: &str) -> Result<[usize; 2], Tra
     Ok([extent(&shape[0], path)?, extent(&shape[1], path)?])
 }
 
-fn vector_len(node: &Node, path: &str) -> Result<usize, TransferError> {
+pub(super) fn vector_len(node: &Node, path: &str) -> Result<usize, TransferError> {
     match &node.kind {
         Kind::Array(array) if array.shape().len() == 1 => Ok(array.shape()[0]),
         Kind::Group(children) => {
@@ -648,6 +657,7 @@ mod tests {
             max_entries: 8,
             block: 1,
             scratch: directory.path(),
+            uns_policy: UnsPolicy::Mark,
         };
         assert!(sparse::project(&mut children, &major, &minor, &ctx, "/X").is_err());
         ctx.max_entries = 9;
