@@ -102,9 +102,7 @@ impl TfidfModel {
         matrix: SparseView<'_, T, I, P>,
         options: crate::SvdOptions,
     ) -> Result<crate::TruncatedSvd, crate::PcaError> {
-        if axis_bytes(matrix.shape())? > options.memory_bytes {
-            return Err(Error::LimitExceeded("TF-IDF axis buffers").into());
-        }
+        check_axis_budget(matrix.shape(), options.memory_bytes)?;
         crate::truncated_svd(&self.operator(matrix)?, options)
     }
 }
@@ -272,6 +270,14 @@ fn axis_bytes(shape: Shape) -> Result<usize, Error> {
         .ok_or(Error::Overflow("TF-IDF axis buffers"))
 }
 
+#[cfg(feature = "linalg")]
+pub(crate) fn check_axis_budget(shape: Shape, memory_bytes: usize) -> Result<(), Error> {
+    if axis_bytes(shape)? > memory_bytes {
+        return Err(Error::LimitExceeded("TF-IDF axis buffers"));
+    }
+    Ok(())
+}
+
 impl<T: ExactFloat, I: Index, P: Index> MatrixOperator for TfidfOperator<'_, T, I, P> {
     fn shape(&self) -> Shape {
         self.matrix.shape()
@@ -320,9 +326,7 @@ pub fn lsi<T: ExactFloat, I: Index, P: Index>(
     profile: TfidfProfile,
     options: crate::SvdOptions,
 ) -> Result<crate::TruncatedSvd, crate::PcaError> {
-    if axis_bytes(matrix.shape())? > options.memory_bytes {
-        return Err(Error::LimitExceeded("TF-IDF axis buffers").into());
-    }
+    check_axis_budget(matrix.shape(), options.memory_bytes)?;
     let operator = TfidfOperator::new(matrix, scale, profile)?;
     crate::truncated_svd(&operator, options)
 }

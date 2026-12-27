@@ -93,3 +93,19 @@ The Signac reference script compares inferred and supplied IDF for all
 four Signac formulas. It also compares uncentered LSI against NumPy SVD
 of the exact matrix emitted by Signac, with the same selected rank. This
 comparison does not apply optional downstream embedding scaling.
+
+## Reusing a fitted projection
+
+`ProjectionModel::fit_pca` and `ProjectionModel::fit_lsi` retain the ordered
+feature IDs, singular values, feature loadings and preprocessing needed
+to project new observations. PCA retains the split feature centers. LSI
+retains its fitted IDF, profile and scale. Neither method applies other
+preprocessing steps to the query. Apply the same upstream transformations
+used on the reference and pass identical feature IDs in identical order.
+
+Use `ProjectionModel::write` and the byte-bounded `ProjectionModel::read` to
+persist a model and reload it independently. The binary format begins with
+`KIRAPRJ1`, including its format version. `transform` returns row-major
+component scores and accepts a limit on the number of returned values.
+Fitting a model requires a decomposition that satisfies the configured
+residual and orthogonality tolerances.

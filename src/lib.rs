@@ -24,6 +24,8 @@ mod decomposition;
 #[cfg(feature = "kira")]
 pub mod integration;
 mod operator;
+#[cfg(feature = "linalg")]
+mod projection;
 
 pub use kira_matrix_core::{
     Axis, CooMatrix, DType, DuplicatePolicy, Error, ExactCast, ExactFloat, Index, Layout, Moments,
@@ -51,6 +53,8 @@ pub use dataset::{AnnotatedMatrix, AxisMetadata, MatrixLayer, MatrixState, Metad
 #[cfg(feature = "linalg")]
 pub use decomposition::{PcaError, PcaResult, SvdOptions, TruncatedSvd, pca, truncated_svd};
 pub use operator::{Centered, MatrixOperator, Scaled};
+#[cfg(feature = "linalg")]
+pub use projection::{ProjectionModel, ProjectionPreprocessing};
 
 mod tfidf;
 pub use tfidf::{TfidfModel, TfidfProfile, tfidf};
