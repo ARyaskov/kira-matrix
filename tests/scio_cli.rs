@@ -70,3 +70,36 @@ fn preserve_missing_separately_from_measured_zeros() {
     assert!(!mask.get(0, 0).unwrap());
     assert_eq!(data.primary().matrix.view().get(1, 0).unwrap(), 2.0);
 }
+#[test]
+fn exact_counts_do_not_pass_through_float() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("matrix.mtx");
+    fs::write(
+        &file,
+        "%%MatrixMarket matrix coordinate integer general\n1 1 1\n1 1 9007199254740993\n",
+    )
+    .unwrap();
+    assert_eq!(
+        run(&file, &["sum", "--input-format", "scio-u64"]).stdout,
+        b"9007199254740993\n"
+    );
+    assert!(
+        !run(&file, &["sum", "--input-format", "scio-f32"])
+            .status
+            .success()
+    );
+    fs::write(
+        &file,
+        "%%MatrixMarket matrix coordinate real general\n1 1 1\n1 1 2.25\n",
+    )
+    .unwrap();
+    assert_eq!(
+        run(&file, &["sum", "--input-format", "scio-f64"]).stdout,
+        b"2.25\n"
+    );
+    assert!(
+        !run(&file, &["sum", "--input-format", "scio-u64"])
+            .status
+            .success()
+    );
+}

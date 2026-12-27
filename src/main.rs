@@ -116,7 +116,12 @@ fn run(cli: &Cli, stdout: &mut impl Write) -> CliResult {
         requested => requested,
     };
 
-    if (input.shared_labels || input.missing_as_zero) && !matches!(format, InputFormat::ScioF32) {
+    if (input.shared_labels || input.missing_as_zero)
+        && !matches!(
+            format,
+            InputFormat::ScioF32 | InputFormat::ScioU64 | InputFormat::ScioF64
+        )
+    {
         return Err("--shared-labels or --missing-as-zero requires a single-cell reader".into());
     }
     if cli.block_entries.is_some()
@@ -222,7 +227,11 @@ fn run(cli: &Cli, stdout: &mut impl Write) -> CliResult {
     if input.layer.is_some()
         && !matches!(
             format,
-            InputFormat::H5ad | InputFormat::Zarr | InputFormat::ScioF32
+            InputFormat::H5ad
+                | InputFormat::Zarr
+                | InputFormat::ScioF32
+                | InputFormat::ScioU64
+                | InputFormat::ScioF64
         )
     {
         return Err("layer selection requires an AnnData input".into());
@@ -655,7 +664,7 @@ fn run(cli: &Cli, stdout: &mut impl Write) -> CliResult {
             execute(cli, shared_cache(&mapping)?, "genes-by-cells", stdout)
         }
         #[cfg(feature = "kira")]
-        InputFormat::ScioF32 => {
+        InputFormat::ScioF32 | InputFormat::ScioU64 | InputFormat::ScioF64 => {
             use kira_matrix::integration::{
                 kira_scio::{H5adSource, ReadLimits, Reader, ReaderOptions},
                 scio,
@@ -704,7 +713,17 @@ fn run(cli: &Cli, stdout: &mut impl Write) -> CliResult {
             } else {
                 reader
             };
-            execute(cli, scio(&reader.read_matrix()?)?, "genes-by-cells", stdout)
+            macro_rules! read {
+                ($ty:ty) => {{
+                    let data = reader.read_typed::<$ty>()?;
+                    execute(cli, scio(&data.matrix)?, "genes-by-cells", stdout)
+                }};
+            }
+            match format {
+                InputFormat::ScioU64 => read!(u64),
+                InputFormat::ScioF64 => read!(f64),
+                _ => read!(f32),
+            }
         }
         #[cfg(feature = "kira")]
         InputFormat::ExprBin => {
@@ -713,9 +732,11 @@ fn run(cli: &Cli, stdout: &mut impl Write) -> CliResult {
             execute_expression(cli, expression(&mapping), stdout)
         }
         #[cfg(not(feature = "kira"))]
-        InputFormat::KiraCache | InputFormat::ScioF32 | InputFormat::ExprBin => {
-            Err("KIRA input requires the kira build feature".into())
-        }
+        InputFormat::KiraCache
+        | InputFormat::ScioF32
+        | InputFormat::ScioU64
+        | InputFormat::ScioF64
+        | InputFormat::ExprBin => Err("KIRA input requires the kira build feature".into()),
         InputFormat::Auto => unreachable!("format inference is complete"),
     }
 }

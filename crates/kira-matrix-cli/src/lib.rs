@@ -358,6 +358,8 @@ pub enum InputFormat {
     KiraCache,
     ExprBin,
     ScioF32,
+    ScioF64,
+    ScioU64,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
