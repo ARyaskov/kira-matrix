@@ -52,3 +52,5 @@ pub use tfidf::{TfidfProfile, tfidf};
 pub use tfidf::TfidfOperator;
 #[cfg(feature = "linalg")]
 pub use tfidf::lsi;
+mod csr;
+pub use csr::Csr;

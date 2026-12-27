@@ -1368,8 +1368,8 @@ where
             save(&binary.product.output, result.view(), cli.max_segments)?;
         }
         Command::Crossprod(product) | Command::Tcrossprod(product) => {
-            let forward = as_csr(matrix, cli.max_segments)?;
-            let transpose = as_csr(matrix.transpose(), cli.max_segments)?;
+            let forward = kira_matrix::Csr::new(matrix, cli.max_segments)?;
+            let transpose = kira_matrix::Csr::new(matrix.transpose(), cli.max_segments)?;
             let pair = if matches!(cli.command, Command::Crossprod(_)) {
                 (transpose.view(), forward.view())
             } else {
@@ -1384,7 +1384,7 @@ where
             right_columns,
             ..
         } => {
-            let left = as_csr(matrix, cli.max_segments)?;
+            let left = kira_matrix::Csr::new(matrix, cli.max_segments)?;
             let dense = read_dense_panel(right, shape, *right_columns, cli.max_entries)?;
             let product = kira_matrix::spmm(left.view(), &dense, *right_columns, cli.max_entries)?;
             write_dense_panel(stdout, &product, *right_columns)?;
