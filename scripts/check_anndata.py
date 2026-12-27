@@ -223,7 +223,8 @@ def main():
         with h5py.File(input_path, "r+") as h5:
             h5["X/data"].attrs["unit"] = "custom"
         saved = hashlib.sha256(rewritten.read_bytes()).digest()
-        failure = subprocess.run([binary, "scale", "--input", input_path, "--output", rewritten, "--factor", "2"],
+        failure = subprocess.run([binary, "scale", "--input", input_path, "--output", rewritten, "--factor", "2",
+                                  "--overwrite-slot"],
                                  text=True, capture_output=True)
         assert failure.returncode != 0 and "custom attributes" in failure.stderr
         assert hashlib.sha256(rewritten.read_bytes()).digest() == saved
