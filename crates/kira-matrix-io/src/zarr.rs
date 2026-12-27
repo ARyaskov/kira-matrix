@@ -702,10 +702,16 @@ fn missing_coverage(
     if !path.join("uns").exists() {
         return Ok(None);
     }
-    if !path.join("uns/kira_concat").exists() {
+    let uns = Group::open(open(path)?, "/uns")?;
+    let indexed = uns
+        .attributes()
+        .get("encoding-version")
+        .and_then(Json::as_str)
+        == Some("0.2.0");
+    if !indexed && !path.join("uns/kira_concat").exists() {
         return Ok(None);
     }
-    crate::anndata::coverage::read_missing(path, crate::anndata::AnnDataFormat::Zarr, false)
+    crate::anndata::coverage::read_missing(path, crate::anndata::AnnDataFormat::Zarr, indexed)
 }
 
 /// Reads text index arrays on the selected primary or raw axes.

@@ -5,6 +5,7 @@ use std::num::NonZeroUsize;
 pub(super) struct SourceDescriptor {
     pub layer: Option<String>,
     pub format: InputFormat,
+    pub market_bundle: Option<super::market_bundle::MarketBundle>,
     #[cfg(feature = "kira")]
     pub custom_columns: bool,
 }
@@ -187,7 +188,10 @@ impl ExecutionPlan {
     pub fn resolve(cli: &Cli) -> Result<Self, Box<dyn Error>> {
         validate_declaration(cli)?;
         let input = cli.command.input();
+        let market_bundle =
+            super::market_bundle::MarketBundle::discover(&input.input, cli.max_segments)?;
         let format = match input.input_format {
+            InputFormat::Auto if market_bundle.is_some() => InputFormat::MatrixMarket,
             InputFormat::Auto
                 if input.input.join("samples.tsv.gz").is_file()
                     && input.input.join("metadata.json").is_file() =>
@@ -255,7 +259,35 @@ impl ExecutionPlan {
             modalities::validate(cli, format)?;
         }
 
+        if let Some(bundle) = &market_bundle {
+            if !matches!(format, InputFormat::MatrixMarket) {
+                return Err("Matrix Market bundles require the Matrix Market input format".into());
+            }
+            if matches!(cli.observations, Some(Direction::Columns)) {
+                return Err("Matrix Market bundle observations are on rows".into());
+            }
+            if bundle.missing
+                && !input.treat_unmeasured_as_zero
+                && !matches!(
+                    cli.command,
+                    Command::Inspect(_)
+                        | Command::Shape(_)
+                        | Command::Validate(_)
+                        | Command::Obs(_)
+                        | Command::Var(_)
+                )
+            {
+                return Err("bundle contains unavailable measurements; use --treat-unmeasured-as-zero only when zero fill is appropriate".into());
+            }
+            if matches!(cli.command, Command::Vstack(_) | Command::Hstack(_)) {
+                return Err(
+                    "convert Matrix Market bundles to a mask-aware format before joining".into(),
+                );
+            }
+        }
+
         if cli.command.needs_observations()
+            && market_bundle.is_none()
             && cli.observations.is_none()
             && matches!(format, InputFormat::MatrixMarket | InputFormat::ScipyNpz)
         {
@@ -395,6 +427,9 @@ impl ExecutionPlan {
             }
         }
         let orientation = match format {
+            InputFormat::MatrixMarket if market_bundle.is_some() => {
+                Orientation::ObservationsByVariables
+            }
             InputFormat::H5ad | InputFormat::Zarr => Orientation::ObservationsByVariables,
             InputFormat::KiraCount | InputFormat::ExprBin => Orientation::GenesBySamples,
             InputFormat::ScioF32
@@ -467,6 +502,7 @@ impl ExecutionPlan {
         Ok(Self {
             source: SourceDescriptor {
                 format,
+                market_bundle,
                 layer: input.layer.clone(),
                 #[cfg(feature = "kira")]
                 custom_columns,

@@ -712,10 +712,15 @@ fn missing_coverage(
         return Ok(None);
     }
     let uns = file.group("uns")?;
-    if !uns.link_exists("kira_concat") {
+    let indexed = uns
+        .attr_names()?
+        .iter()
+        .any(|name| name == "encoding-version")
+        && string_attribute(&uns, "encoding-version")? == "0.2.0";
+    if !indexed && !uns.link_exists("kira_concat") {
         return Ok(None);
     }
-    crate::anndata::coverage::read_missing(path, crate::anndata::AnnDataFormat::H5ad, false)
+    crate::anndata::coverage::read_missing(path, crate::anndata::AnnDataFormat::H5ad, indexed)
         .map_err(|error| H5adError::Io(io::Error::new(io::ErrorKind::InvalidData, error)))
 }
 

@@ -7,6 +7,8 @@ import tempfile
 from pathlib import Path
 
 import anndata as ad
+import h5py
+import zarr
 import numpy as np
 import pandas as pd
 from scipy import sparse
@@ -217,6 +219,61 @@ def check_annotated_result(directory, suffix, left, right):
                                         ["a", "true", "true"], ["b", "true", "true"],
                                         ["d", "true", "false"], ["c", "false", "true"]]
     assert read_tsv("join.tsv") == [["stacked_axis", "fill_policy"], ["obs", "missing"]]
+
+    for source in (bundle, bundle / "matrix.mtx"):
+        command = [sys.argv[1], "sum", "--input", source]
+        refused = subprocess.run(command, capture_output=True)
+        assert refused.returncode and b"unavailable measurements" in refused.stderr, refused
+        accepted = subprocess.run([*command, "--treat-unmeasured-as-zero"],
+                                  check=True, capture_output=True)
+        assert int(accepted.stdout) == 21
+    rhs_out = directory / f"rhs-{suffix[1:]}.mtx"
+    numeric = directory / f"numeric-{suffix[1:]}.mtx"
+    numeric.write_bytes((bundle / "matrix.mtx").read_bytes())
+    rhs = [sys.argv[1], "add", "--input", numeric, "--right", bundle / "matrix.mtx",
+           "--output", rhs_out, "--positional"]
+    refused = subprocess.run(rhs, capture_output=True)
+    assert refused.returncode and b"right operand bundle contains unavailable" in refused.stderr
+    assert not rhs_out.exists()
+    subprocess.run([*rhs, "--treat-unmeasured-as-zero"], check=True, capture_output=True)
+    np.testing.assert_array_equal(mmread(rhs_out, spmatrix=True).toarray(), np.array(expected) * 2)
+    variables = subprocess.run([sys.argv[1], "var", "--input", bundle],
+                               check=True, capture_output=True, text=True)
+    assert variables.stdout.splitlines() == ['"a"', '"b"', '"d"', '"c"']
+    (bundle / "join.tsv").write_text("stacked_axis\tfill_policy\nobs\tunknown\n")
+    malformed = subprocess.run([sys.argv[1], "sum", "--input", bundle,
+                                "--treat-unmeasured-as-zero"], capture_output=True)
+    assert malformed.returncode and b"fill policy" in malformed.stderr, malformed
+    check_indexed_coverage(out, suffix)
+
+
+def check_indexed_coverage(path, suffix):
+    if suffix == ".h5ad":
+        with h5py.File(path, "r+") as handle:
+            uns = handle["uns"]
+            coverage = uns["kira_concat"]
+            for group in (coverage, uns):
+                names = sorted(group.keys())
+                for index, name in enumerate(names):
+                    group.move(name, f"item_{index}")
+                group.attrs["encoding-version"] = "0.2.0"
+                group.attrs["dict:keys"] = np.array(names, dtype=h5py.string_dtype())
+    else:
+        root = zarr.open_group(str(path), mode="r+")
+        uns = root["uns"]
+        coverage = uns["kira_concat"]
+        for group, directory in ((coverage, path / "uns" / "kira_concat"), (uns, path / "uns")):
+            names = sorted(group.keys())
+            group.attrs.update({"encoding-version": "0.2.0", "dict:keys": names})
+            for index, name in enumerate(names):
+                (directory / name).rename(directory / f"item_{index}")
+    command = [sys.argv[1], "sum", "--input", path]
+    refused = subprocess.run(command, capture_output=True)
+    assert refused.returncode and b"unavailable measurements" in refused.stderr, refused
+    accepted = subprocess.run([*command, "--treat-unmeasured-as-zero"],
+                              check=True, capture_output=True)
+    assert int(accepted.stdout) == 21
+
 
 
 def check_transform_layers(directory, suffix):

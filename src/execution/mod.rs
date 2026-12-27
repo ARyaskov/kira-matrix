@@ -89,6 +89,7 @@ mod annotated;
 use annotated::transfer_anndata;
 mod grouping;
 mod identity;
+mod market_bundle;
 #[cfg(any(feature = "hdf5", feature = "zarr"))]
 mod modalities;
 mod plan;
@@ -237,14 +238,16 @@ fn dispatch(cli: &Cli, plan: &ExecutionPlan, stdout: &mut impl Write) -> CliResu
         cli.command,
         Command::Layers(_) | Command::Obs(_) | Command::Var(_)
     ) && !matches!(format, InputFormat::H5ad | InputFormat::Zarr)
-        && !(matches!(
-            format,
-            InputFormat::ScioF32
-                | InputFormat::ScioF64
-                | InputFormat::ScioU64
-                | InputFormat::KiraCount
-                | InputFormat::KiraCache
-        ) && matches!(cli.command, Command::Obs(_) | Command::Var(_)))
+        && !((plan.source.market_bundle.is_some()
+            || matches!(
+                format,
+                InputFormat::ScioF32
+                    | InputFormat::ScioF64
+                    | InputFormat::ScioU64
+                    | InputFormat::KiraCount
+                    | InputFormat::KiraCache
+            ))
+            && matches!(cli.command, Command::Obs(_) | Command::Var(_)))
     {
         return Err("this metadata command requires AnnData H5AD or Zarr input".into());
     }
@@ -253,8 +256,8 @@ fn dispatch(cli: &Cli, plan: &ExecutionPlan, stdout: &mut impl Write) -> CliResu
         ..
     }) = &cli.command
     {
-        if !matches!(format, InputFormat::MatrixMarket) {
-            return Err("--stream-order requires Matrix Market input".into());
+        if !matches!(format, InputFormat::MatrixMarket) || plan.source.market_bundle.is_some() {
+            return Err("--stream-order requires a bare Matrix Market input".into());
         }
         let input = open_coordinate(&input.input)?;
         let result = kira_matrix::market::stream_matrix_market_sum_checked(
@@ -287,6 +290,7 @@ fn dispatch(cli: &Cli, plan: &ExecutionPlan, stdout: &mut impl Write) -> CliResu
     } = &cli.command
     {
         if !matches!(format, InputFormat::MatrixMarket)
+            || plan.source.market_bundle.is_some()
             || output.output.extension().is_none_or(|ext| ext != "mtx")
         {
             return Err("--external requires Matrix Market input and .mtx output".into());
@@ -404,23 +408,47 @@ fn dispatch(cli: &Cli, plan: &ExecutionPlan, stdout: &mut impl Write) -> CliResu
             }
         }
         InputFormat::MatrixMarket => {
-            let input = open_coordinate(&input.input)?;
+            let bundle = plan.source.market_bundle.as_ref();
+            let path = bundle.map_or(input.input.as_path(), |bundle| bundle.matrix.as_path());
+            let input = open_coordinate(path)?;
+            macro_rules! run_market {
+                ($matrix:ident) => {{
+                    let orientation = if let Some(bundle) = bundle {
+                        bundle.bind(cli, $matrix.view().shape())?;
+                        let axis = match cli.command {
+                            Command::Obs(_) => Some(&bundle.obs),
+                            Command::Var(_) => Some(&bundle.var),
+                            _ => None,
+                        };
+                        if let Some(labels) = axis {
+                            for label in labels {
+                                writeln!(stdout, "{label:?}")?;
+                            }
+                            return Ok(());
+                        }
+                        Orientation::ObservationsByVariables
+                    } else {
+                        Orientation::Unspecified
+                    };
+                    execute(cli, $matrix.view(), orientation, stdout)
+                }};
+            }
             match kira_matrix::market::read_matrix_market_checked(
                 input,
                 options,
                 plan::validator(plan.measurement.state),
             )? {
                 MarketMatrix::Integer(matrix) => {
-                    execute(cli, matrix.view(), Orientation::Unspecified, stdout)
+                    run_market!(matrix)
                 }
                 MarketMatrix::Unsigned(matrix) => {
-                    execute(cli, matrix.view(), Orientation::Unspecified, stdout)
+                    run_market!(matrix)
                 }
                 MarketMatrix::Real(matrix) => {
-                    execute(cli, matrix.view(), Orientation::Unspecified, stdout)
+                    run_market!(matrix)
                 }
                 MarketMatrix::Pattern(matrix) => {
-                    execute(cli, matrix.view(), Orientation::Unspecified, stdout)
+                    run_market!(matrix)
                 }
             }
         }
@@ -660,6 +688,19 @@ fn read_rhs<T: ExactCast>(
     path: &Path,
     layout: Layout,
 ) -> Result<kira_matrix::SparseMatrix<T, u64>, Box<dyn Error>> {
+    let bundle = market_bundle::MarketBundle::discover(path, cli.max_segments)?;
+    if let Some(bundle) = &bundle {
+        let input = cli.command.input();
+        if bundle.missing && !input.treat_unmeasured_as_zero {
+            return Err("right operand bundle contains unavailable measurements".into());
+        }
+        if !input.positional {
+            return Err("a right operand bundle requires explicit positional matching".into());
+        }
+    }
+    let path = bundle
+        .as_ref()
+        .map_or(path, |bundle| bundle.matrix.as_path());
     let options = MarketOptions {
         layout,
         duplicates: if cli.command.reject_duplicates() {
@@ -683,6 +724,12 @@ fn read_rhs<T: ExactCast>(
         MarketMatrix::Pattern(matrix) => matrix.cast_into::<T>()?,
     };
     domain.check_slice(right.view().data())?;
+    if let Some(bundle) = bundle {
+        let shape = right.view().shape();
+        if (shape.rows, shape.cols) != (bundle.obs.len() as u64, bundle.var.len() as u64) {
+            return Err("right operand bundle labels differ from matrix shape".into());
+        }
+    }
     Ok(right)
 }
 
