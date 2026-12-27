@@ -203,3 +203,42 @@ fn observation_axis_follows_source_and_can_be_overridden() {
         assert_eq!(col, expected);
     }
 }
+
+#[test]
+fn mixed_modalities_require_scope_and_have_independent_totals() {
+    let d = tempfile::tempdir().unwrap();
+    fs::write(
+        d.path().join("matrix.mtx"),
+        "%%MatrixMarket matrix coordinate integer general\n3 1 3\n1 1 1\n2 1 90\n3 1 9\n",
+    )
+    .unwrap();
+    fs::write(
+        d.path().join("features.tsv"),
+        "a\tA\tGene Expression\nb\tB\tAntibody Capture\nc\tC\tGene Expression\n",
+    )
+    .unwrap();
+    fs::write(d.path().join("barcodes.tsv"), "c1\n").unwrap();
+    let out = d.path().join("normalized.mtx");
+    let mut args = vec![
+        "normalize",
+        "--input-format",
+        "scio-u64",
+        "--target-sum",
+        "100",
+        "--output",
+        out.to_str().unwrap(),
+    ];
+    assert!(String::from_utf8_lossy(&run(d.path(), &args).stderr).contains("mixed modalities"));
+    args.push("--feature-type");
+    for (scope, expected) in [
+        ("Gene Expression", "100\n"),
+        ("separate", "200\n"),
+        ("all", "100\n"),
+    ] {
+        args.push(scope);
+        let result = run(d.path(), &args);
+        assert!(result.status.success(), "{result:?}");
+        assert_eq!(run(&out, &["sum"]).stdout, expected.as_bytes());
+        args.pop();
+    }
+}

@@ -133,3 +133,61 @@ pub fn masked_table(
         Some(mask),
     )
 }
+
+/// Normalize each modality independently within each cell, preserving feature order.
+pub fn normalize_modalities<T: crate::ExactFloat>(
+    matrix: SparseView<'_, T>,
+    feature_types: &[String],
+    target: f64,
+) -> Result<crate::SparseMatrix<f64>, Error> {
+    if matrix.layout() != Layout::Csc
+        || matrix.shape().rows != feature_types.len() as u64
+        || !target.is_finite()
+        || target <= 0.0
+    {
+        return Err(Error::InvalidValue(
+            "invalid modality normalization request",
+        ));
+    }
+    let mut dictionary = std::collections::HashMap::new();
+    let mut groups = crate::capacity(feature_types.len())?;
+    for name in feature_types {
+        if name.trim().is_empty() {
+            return Err(Error::InvalidValue("empty modality"));
+        }
+        let next = dictionary.len();
+        groups.push(*dictionary.entry(name).or_insert(next));
+    }
+    let mut sums = crate::filled(dictionary.len(), 0.0_f64)?;
+    let mut values = crate::capacity(matrix.nnz())?;
+    for pair in matrix.indptr().windows(2) {
+        let start = pair[0] as usize;
+        let end = pair[1] as usize;
+        let rows = &matrix.indices()[start..end];
+        for (&row, &value) in rows.iter().zip(&matrix.data()[start..end]) {
+            let x = value.exact_f64()?;
+            if x < 0.0 {
+                return Err(Error::InvalidValue("negative counts"));
+            }
+            let group = groups[row as usize];
+            sums[group] = crate::Value::add(sums[group], x)?;
+            values.push(x);
+        }
+        for (&row, x) in rows.iter().zip(&mut values[start..end]) {
+            let sum = sums[groups[row as usize]];
+            if sum > 0.0 {
+                *x = (*x / sum) * target;
+            }
+        }
+        for &row in rows {
+            sums[groups[row as usize]] = 0.0;
+        }
+    }
+    crate::SparseMatrix::new(
+        matrix.shape(),
+        Layout::Csc,
+        matrix.indptr().to_vec(),
+        matrix.indices().to_vec(),
+        values,
+    )
+}

@@ -156,6 +156,7 @@ pub(super) fn run(cli: &Cli, stdout: &mut impl Write) -> CliResult {
     }
     let custom_columns = input.gene_id_column.is_some() || input.gene_symbol_column.is_some();
     if (input.hdf5_buffer_bytes.is_some()
+        || input.feature_type.is_some()
         || input.shared_labels
         || input.missing_as_zero
         || input.symbols
@@ -440,7 +441,19 @@ pub(super) fn run(cli: &Cli, stdout: &mut impl Write) -> CliResult {
             {
                 return Err("layer selection requires an H5AD or Loom path".into());
             }
+            use kira_matrix::integration::kira_scio::FeatureTypeFilter;
+            let selection = input.feature_type.as_deref();
+            if selection == Some("separate")
+                && (!matches!(cli.command, Command::Normalize { .. })
+                    || matches!(cli.observations, Some(Direction::Rows)))
+            {
+                return Err("separate requires normalization of cells on columns".into());
+            }
             let options = ReaderOptions {
+                feature_types: match selection {
+                    None | Some("all" | "separate") => FeatureTypeFilter::All,
+                    Some(name) => FeatureTypeFilter::Only(vec![name.to_owned()]),
+                },
                 h5ad_source,
                 strict: true,
                 strip_ensembl_versions: false,
@@ -486,6 +499,23 @@ pub(super) fn run(cli: &Cli, stdout: &mut impl Write) -> CliResult {
                         && data.metadata.report.merged_duplicates != 0
                     {
                         return Err("duplicate coordinates in single-cell input".into());
+                    }
+                    let types = data.metadata.feature_types.as_deref();
+                    if selection.is_some() && (types.is_none() || data.matrix.n_genes()==0) {
+                        return Err("missing or unmatched feature type".into());
+                    }
+                    if let Some(types) = types {
+                        let unique = types.iter().collect::<std::collections::BTreeSet<_>>();
+                        if matches!(cli.command,Command::Inspect(_)) {
+                            for name in &unique {writeln!(stdout,"feature_type\t{name:?}")?;}
+                        }
+                        if cli.command.needs_observations() && unique.len()>1 && selection.is_none() {
+                            return Err("mixed modalities require --feature-type NAME, all or separate (normalize only)".into());
+                        }
+                        if selection==Some("separate") && let Command::Normalize{output,target_sum}=&cli.command {
+                            let values = kira_matrix::integration::normalize_modalities(scio(&data.matrix)?,types,*target_sum)?;
+                            return save(output,values.view(),cli.max_segments);
+                        }
                     }
                     let labels = match cli.command {
                         Command::Var(_) if input.symbols => Some(&data.metadata.gene_symbols),

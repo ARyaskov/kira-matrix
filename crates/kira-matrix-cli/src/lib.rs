@@ -353,6 +353,9 @@ pub struct Input {
     /// Maximum bytes per HDF5 read buffer for scio inputs (not total resident memory).
     #[arg(long)]
     pub hdf5_buffer_bytes: Option<std::num::NonZeroUsize>,
+    /// Select one scio feature type (for example "Gene Expression"), or explicitly pool all.
+    #[arg(long)]
+    pub feature_type: Option<String>,
     /// Allow a prefixed 10x matrix to use verified shared annotations.
     #[arg(long)]
     pub shared_labels: bool,
@@ -473,6 +476,17 @@ impl From<Direction> for Axis {
 }
 
 impl Command {
+    pub fn needs_observations(&self) -> bool {
+        matches!(
+            self,
+            Self::Normalize { .. }
+                | Self::Pca(_)
+                | Self::Tfidf { .. }
+                | Self::Lsi { .. }
+                | Self::Aggregate { .. }
+        )
+    }
+
     pub fn input(&self) -> &Input {
         match self {
             Self::Inspect(input)
