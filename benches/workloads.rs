@@ -1,5 +1,6 @@
 use std::{hint::black_box, time::Instant};
 
+use kira_matrix::dataset::MaskedMatrixView;
 use kira_matrix::{
     Axis, CooMatrix, DuplicatePolicy, Layout, ProductLimits, Shape, ZeroPolicy, matvec, spgemm,
     spmm,
@@ -59,4 +60,32 @@ fn main() {
         side as usize * (side as usize).min(15)
     );
     assert_eq!(product.view().sum().unwrap(), u64::from(side) * 36 * 36);
+
+    let groups = vec![0_u64; side as usize];
+    let benchmark = |label, missing_count| {
+        let mask = CooMatrix::new(
+            view.shape(),
+            (0..side)
+                .flat_map(|row| (0..width).map(move |k| (row, (row + k) % side, true)))
+                .take(missing_count)
+                .collect(),
+        )
+        .unwrap()
+        .compress(Layout::Csc, DuplicatePolicy::Reject, ZeroPolicy::Drop)
+        .unwrap();
+        let masked = MaskedMatrixView::new(view, Some(mask.view())).unwrap();
+        let result = measure(label, || masked.group_rows(&groups, 1).unwrap());
+        let actual: u64 = (0..u64::from(side))
+            .map(|col| result.get(0, col).unwrap().unwrap_or(0))
+            .sum();
+        let excluded: u64 = (0..missing_count)
+            .map(|i| i as u64 % u64::from(width) + 1)
+            .sum();
+        assert_eq!(actual, u64::from(side) * 36 - excluded);
+    };
+    benchmark("group_no_missing", 0);
+    benchmark("group_one_missing", 1);
+    benchmark("group_missing_0_1_pct", (nnz / 1000) as usize);
+    benchmark("group_missing_1_pct", (nnz / 100) as usize);
+    benchmark("group_missing_10_pct", (nnz / 10) as usize);
 }

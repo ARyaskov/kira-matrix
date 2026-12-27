@@ -187,35 +187,24 @@ impl<'a, T: Value, I: Index, P: Index> MaskedMatrixView<'a, T, I, P> {
             group_sizes[group as usize] += 1;
         }
         let grouped_shape = Shape::new(group_count, source.cols);
-        let values = if self.has_missing() {
-            let mut entries = crate::capacity(self.matrix.nnz())?;
-            self.visit_observed(|row, col, value| {
-                if !value.is_zero() {
-                    entries.push((groups[row as usize], col, value.widen()));
-                }
-                Ok(())
-            })?;
-            CooMatrix::new(grouped_shape, entries)?.compress(
-                Layout::Csr,
-                DuplicatePolicy::Sum,
-                ZeroPolicy::Drop,
-            )?
+        let mask = self.missing.filter(|mask| mask.data().contains(&true));
+        let values = self
+            .matrix
+            .group_rows_map(groups, group_count, mask, |value| Ok(value.widen()))?;
+        let missing = if let Some(mask) = mask {
+            mask.group_rows(groups, group_count)?
         } else {
-            self.matrix.group_rows(groups, group_count)?
+            let offsets = group_len
+                .checked_add(1)
+                .ok_or(Error::Overflow("group offsets"))?;
+            SparseMatrix::new(
+                grouped_shape,
+                Layout::Csr,
+                crate::filled(offsets, 0_u64)?,
+                Vec::new(),
+                Vec::new(),
+            )?
         };
-        let mut missing = crate::capacity(self.missing.map_or(0, |mask| mask.nnz()))?;
-        if let Some(mask) = self.missing {
-            missing.extend(
-                mask.entries()
-                    .filter(|&(_, _, value)| value)
-                    .map(|(row, col, _)| (groups[row as usize], col, 1_u64)),
-            );
-        }
-        let missing = CooMatrix::new(grouped_shape, missing)?.compress(
-            Layout::Csr,
-            DuplicatePolicy::Sum,
-            ZeroPolicy::Drop,
-        )?;
         Ok(GroupedMeasurementSums {
             values,
             missing,

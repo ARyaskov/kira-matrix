@@ -231,3 +231,37 @@ fn all_observed_layer_can_supply_complete_view() {
     .unwrap();
     assert_eq!(complete.complete_view().unwrap().get(0, 1).unwrap(), 3);
 }
+
+#[test]
+fn compressed_grouping_merges_masks_across_layouts() {
+    let shape = Shape::new(3, 4);
+    for value_layout in [Layout::Csr, Layout::Csc] {
+        for mask_layout in [Layout::Csr, Layout::Csc] {
+            let values = matrix(
+                shape,
+                value_layout,
+                vec![(0, 0, 4_u32), (0, 2, 40), (0, 3, 22), (1, 0, 8), (2, 0, 1)],
+            );
+            let mask = matrix(
+                shape,
+                mask_layout,
+                vec![
+                    (0, 0, true),
+                    (0, 1, true),
+                    (0, 2, false),
+                    (1, 3, true),
+                    (2, 3, true),
+                ],
+            );
+            let view = MaskedMatrixView::new(values.view(), Some(mask.view())).unwrap();
+            let grouped = view.group_rows(&[1, 1, 0], 3).unwrap();
+            assert_eq!(grouped.get(1, 0).unwrap(), Some(8));
+            assert_eq!(grouped.observed_count(1, 0).unwrap(), 1);
+            assert_eq!(grouped.get(1, 2).unwrap(), Some(40));
+            assert_eq!(grouped.observed_count(1, 2).unwrap(), 2);
+            assert_eq!(grouped.get(1, 3).unwrap(), Some(22));
+            assert_eq!(grouped.get(0, 3).unwrap(), None);
+            assert_eq!(grouped.get(2, 0).unwrap(), None);
+        }
+    }
+}

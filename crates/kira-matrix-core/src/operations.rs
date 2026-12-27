@@ -219,6 +219,31 @@ impl<T: Value, I: Index, P: Index> SparseView<'_, T, I, P> {
         groups: &[u64],
         group_count: u64,
     ) -> Result<SparseMatrix<T::Sum, u64>, Error> {
+        self.group_rows_map(groups, group_count, None, |value| Ok(value.widen()))
+    }
+
+    /// Sums transformed measured values by group, merging any missing-value
+    /// mask with the corresponding compressed segment of the source.
+    pub fn group_rows_map<U: Value>(
+        self,
+        groups: &[u64],
+        group_count: u64,
+        missing: Option<SparseView<'_, bool, I, P>>,
+        mut convert: impl FnMut(T) -> Result<U, Error>,
+    ) -> Result<SparseMatrix<U, u64>, Error> {
+        if let Some(mask) = missing
+            && mask.shape() != self.shape()
+        {
+            return Err(Error::ShapeMismatch {
+                left: self.shape(),
+                right: mask.shape(),
+            });
+        }
+        let aligned = missing
+            .filter(|mask| mask.layout() != self.layout())
+            .map(|mask| mask.to_layout(self.layout()))
+            .transpose()?;
+        let missing = aligned.as_ref().map(SparseMatrix::view).or(missing);
         if groups.len() as u64 != self.shape().rows
             || groups.iter().any(|&group| group >= group_count)
         {
@@ -227,7 +252,7 @@ impl<T: Value, I: Index, P: Index> SparseView<'_, T, I, P> {
             ));
         }
         if self.layout() == Layout::Csc {
-            return self.group_rows_in_csc(groups, group_count);
+            return self.group_rows_in_csc(groups, group_count, missing, convert);
         }
 
         let group_len = usize::try_from(group_count).map_err(|_| Error::Overflow("group count"))?;
@@ -250,14 +275,13 @@ impl<T: Value, I: Index, P: Index> SparseView<'_, T, I, P> {
             *position += 1;
         }
 
-        let mut output = GroupSegments::<T::Sum>::new(slots)?;
+        let mut output = GroupSegments::<U>::new(slots)?;
         let mut sums = HashMap::new();
         for bounds in group_offsets.windows(2) {
             for &row in &source_rows[bounds[0]..bounds[1]] {
-                let (columns, values) = self.segment(row).expect("validated row segment");
-                for (&column, &value) in columns.iter().zip(values) {
-                    accumulate(&mut sums, column.to_u64(), value.widen())?;
-                }
+                self.visit_group_segment(row, missing, |column, value| {
+                    accumulate(&mut sums, column.to_u64(), convert(value)?)
+                })?;
             }
             output.append(&mut sums)?;
         }
@@ -276,23 +300,58 @@ impl<T: Value, I: Index, P: Index> SparseView<'_, T, I, P> {
         SparseMatrix::new(shape, Layout::Csc, offsets, indices, values)
     }
 
-    fn group_rows_in_csc(
+    fn group_rows_in_csc<U: Value>(
         self,
         groups: &[u64],
         group_count: u64,
-    ) -> Result<SparseMatrix<T::Sum, u64>, Error> {
+        missing: Option<SparseView<'_, bool, I, P>>,
+        mut convert: impl FnMut(T) -> Result<U, Error>,
+    ) -> Result<SparseMatrix<U, u64>, Error> {
         let slots = self.indptr().len();
-        let mut output = GroupSegments::<T::Sum>::new(slots)?;
+        let mut output = GroupSegments::<U>::new(slots)?;
         let mut sums = HashMap::new();
         for column in 0..slots - 1 {
-            let (rows, values) = self.segment(column).expect("validated column segment");
-            for (&row, &value) in rows.iter().zip(values) {
-                accumulate(&mut sums, groups[row.to_u64() as usize], value.widen())?;
-            }
+            self.visit_group_segment(column, missing, |row, value| {
+                accumulate(&mut sums, groups[row.to_u64() as usize], convert(value)?)
+            })?;
             output.append(&mut sums)?;
         }
         let csc = output.finish(Shape::new(group_count, self.shape().cols), Layout::Csc)?;
         csc.view().to_layout(Layout::Csr)
+    }
+
+    fn visit_group_segment(
+        self,
+        major: usize,
+        missing: Option<SparseView<'_, bool, I, P>>,
+        mut visit: impl FnMut(I, T) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let (indices, values) = self.segment(major).expect("validated sparse segment");
+        if let Some((mask_indices, mask_values)) = missing.and_then(|mask| mask.segment(major))
+            && !mask_indices.is_empty()
+        {
+            let mut mask = mask_indices
+                .iter()
+                .copied()
+                .zip(mask_values.iter().copied())
+                .peekable();
+            for (&index, &value) in indices.iter().zip(values) {
+                while mask
+                    .peek()
+                    .is_some_and(|(missing_index, _)| *missing_index < index)
+                {
+                    mask.next();
+                }
+                if mask.peek() != Some(&(index, true)) {
+                    visit(index, value)?;
+                }
+            }
+        } else {
+            for (&index, &value) in indices.iter().zip(values) {
+                visit(index, value)?;
+            }
+        }
+        Ok(())
     }
 }
 
