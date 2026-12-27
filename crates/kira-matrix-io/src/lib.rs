@@ -37,7 +37,11 @@ pub fn anndata_layout(encoding: &str) -> Option<kira_matrix_core::Layout> {
 
 pub use slot::MatrixSlot;
 #[cfg(any(feature = "hdf5", feature = "zarr"))]
+mod alignment;
+#[cfg(any(feature = "hdf5", feature = "zarr"))]
 pub mod anndata;
+#[cfg(any(feature = "hdf5", feature = "zarr"))]
+pub use alignment::{Alignment, Join};
 #[cfg(any(feature = "hdf5", feature = "zarr"))]
 mod backed;
 #[cfg(feature = "hdf5")]

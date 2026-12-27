@@ -337,6 +337,7 @@ impl<T: Value> Backing<'_, T> {
         right: &Self,
         mut writer: impl Write,
         options: ConcatenateOptions,
+        alignment: Option<crate::Alignment>,
     ) -> Result<(), BackedError>
     where
         T: crate::market::MarketValue,
@@ -345,16 +346,32 @@ impl<T: Value> Backing<'_, T> {
             axis,
             block_entries,
             layout,
+            join,
         } = options;
         let (first, across) = axis.order(self.shape.rows, self.shape.cols);
         let (second, other_across) = axis.order(right.shape.rows, right.shape.cols);
-        if across != other_across {
+        let (across, maps) = if let Some(a) = alignment {
+            if a.left.len() as u64 != across || a.right.len() as u64 != other_across {
+                return Err(
+                    Error::InvalidStructure("axis labels do not match matrix dimensions").into(),
+                );
+            }
+            if layout.is_some() && !a.right.iter().flatten().is_sorted() {
+                return Err(Error::InvalidStructure(
+                    "requested order conflicts with aligned right labels",
+                )
+                .into());
+            }
+            (a.labels.len() as u64, [Some(a.left), Some(a.right)])
+        } else if across != other_across {
             return Err(Error::ShapeMismatch {
                 left: self.shape,
                 right: right.shape,
             }
             .into());
-        }
+        } else {
+            (across, [None, None])
+        };
         let major_layout = match axis {
             Axis::Rows => Layout::Csr,
             Axis::Columns => Layout::Csc,
@@ -370,22 +387,42 @@ impl<T: Value> Backing<'_, T> {
             .checked_add(second)
             .ok_or(Error::Overflow("concatenated dimension"))?;
         let (rows, cols) = axis.order(along, across);
-        let count = self
+        let mut count = self
             .stored
             .checked_add(right.stored)
             .ok_or(Error::Overflow("concatenated entry count"))?;
+        let sources = [(self, 0, &maps[0]), (right, first, &maps[1])];
+        let project = |map: &Option<Vec<Option<u64>>>, i: u64| {
+            map.as_ref().map_or(Some(i), |m| m[i as usize])
+        };
+        if join == crate::Join::Inner {
+            count = 0;
+            for (source, _, map) in sources {
+                source.visit(
+                    0..source.layout.major_len(source.shape)?,
+                    block_entries,
+                    |row, col, _| {
+                        count += usize::from(project(map, axis.order(row, col).1).is_some());
+                        Ok(())
+                    },
+                )?;
+            }
+        }
         writeln!(
             writer,
             "%%MatrixMarket matrix coordinate {} general",
             T::FIELD
         )?;
         writeln!(writer, "{rows} {cols} {count}")?;
-        for (source, offset) in [(self, 0), (right, first)] {
+        for (source, offset, map) in sources {
             source.visit(
                 0..source.layout.major_len(source.shape)?,
                 block_entries,
                 |row, col, value| {
                     let (along, across) = axis.order(row, col);
+                    let Some(across) = project(map, across) else {
+                        return Ok(());
+                    };
                     let (row, col) = axis.order(offset + along, across);
                     write_market_entry(&mut writer, row, col, value)
                 },
@@ -678,6 +715,7 @@ pub struct SelectionOptions<'a> {
 /// Traversal requirements for concatenating two backed slots into Matrix Market.
 #[derive(Clone, Copy)]
 pub struct ConcatenateOptions {
+    pub join: crate::Join,
     pub axis: Axis,
     pub block_entries: NonZeroUsize,
     pub layout: Option<Layout>,

@@ -17,7 +17,7 @@ Use `--block-entries` with a canonical sparse AnnData input. The scanner reads o
 - `slice` reads only the compressed segments intersecting the contiguous slice and materializes the selected sparse output.
 - `select` filters or reindexes in the requested order, preserving duplicates and explicit zeros. It scans only the selected compressed ranges and materializes the selected sparse output.
 - `aggregate` scans in source order and keeps a sparse accumulator capped by `--max-entries` and the group labels capped by `--max-segments`. Empty groups are retained.
-- `vstack` and `hstack` stream two same-format inputs with matching dtypes to Matrix Market. The right input uses `X`. Request ordered output only if both inputs are compressed along the axis being joined.
+- `vstack` and `hstack` stream two same-format inputs with matching dtypes to Matrix Market. The right slot inherits the left selection by default. Request ordered output only if both inputs are compressed along the axis being joined.
 - `spmm` scans either sparse layout and retains the dense input and result panels, each capped by `--max-entries`.
 - `matvec` streams the source and retains the dense input and output vectors. Integer matrices accept decimal integer vector entries and use checked i128 products and sums.
 - `convert` and `transpose` stream to Matrix Market in source traversal order. Transposition swaps emitted coordinates.
@@ -32,3 +32,18 @@ kira-matrix transpose --input experiment.zarr --block-entries 65536 --output tra
 The entry window controls application-level range reads. Codec chunks and backend caches have their own working memory. Axis outputs and dense vectors consume memory proportional to the requested axes. Raise `--max-entries` and `--max-segments` to admit larger declared inputs where appropriate. Synthetic tests cover a single segment split across multiple reads and exact output when malformed data arrives late.
 
 Whole-dataset AnnData `convert`, `slice` and `select` use rectangular blocks. Annotated sparse selection writes coordinate maps and merge runs to temporary files next to the result. The memory budget for payload reads is independent of matrix extent, subject to metadata, selection vectors, variable-length element sizes and native codec working sets. Spillable annotated concatenation and reindexing, spilling large group accumulators, custom sparse compression, prefetching and out-of-core decompositions remain open.
+
+### Annotated concatenation
+
+AnnData `vstack` aligns variable IDs and `hstack` aligns observation IDs.
+The default `--join exact` checks uniqueness and ordered equality. Use
+`inner` for the intersection in left order, `outer` for left order followed
+by right-only labels with zero fill, or `positional` to ignore annotations.
+Zero fill assumes structural absence means zero. The Matrix Market result
+carries no annotations. Use `Alignment::new` to obtain the ordered labels.
+The inner join counts retained records in a separate bounded scan.
+
+The right slot inherits `--layer`. To combine differently named slots, set
+`--right-layer` and declare identical `--left-state` and `--right-state`.
+These are caller assertions. AnnData slot names alone cannot certify units.
+Bare numerical matrices are combined by position.

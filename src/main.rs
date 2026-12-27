@@ -116,6 +116,27 @@ fn run(cli: &Cli, stdout: &mut impl Write) -> CliResult {
         requested => requested,
     };
 
+    if let Command::Vstack(stack) | Command::Hstack(stack) = &cli.command {
+        if stack.left_state != stack.right_state {
+            return Err("incompatible measurement states".into());
+        }
+        if matches!(format, InputFormat::H5ad | InputFormat::Zarr) {
+            if stack
+                .right_layer
+                .as_deref()
+                .is_some_and(|name| name != input.layer.as_deref().unwrap_or("X"))
+                && stack.left_state.is_none()
+            {
+                return Err(
+                    "different slots require matching --left-state and --right-state".into(),
+                );
+            }
+        } else if stack.right_layer.is_some()
+            || stack.join.is_some_and(|j| j != JoinMode::Positional)
+        {
+            return Err("label joins and right layer selection require AnnData".into());
+        }
+    }
     if input.symbols && !matches!(cli.command, Command::Var(_)) {
         return Err("--symbols requires var".into());
     }
@@ -387,12 +408,17 @@ fn run(cli: &Cli, stdout: &mut impl Write) -> CliResult {
                 writeln!(stdout, "{}\t{}", shape.rows, shape.cols)?;
                 return Ok(());
             }
-            if let Some(block) = cli.block_entries {
+            if let Some(block) = backed_block(cli) {
                 if let Command::Vstack(binary) | Command::Hstack(binary) = &cli.command {
                     return concatenate_backed(cli, binary, block, |writer, options| {
                         kira_matrix::h5ad::concatenate_backed(
                             (&input.input, slot),
-                            (&binary.right, kira_matrix::MatrixSlot::X),
+                            (
+                                &binary.right,
+                                anndata_slot(
+                                    binary.right_layer.as_deref().or(input.layer.as_deref()),
+                                ),
+                            ),
                             limits,
                             writer,
                             options,
@@ -549,12 +575,17 @@ fn run(cli: &Cli, stdout: &mut impl Write) -> CliResult {
                 writeln!(stdout, "{}\t{}", shape.rows, shape.cols)?;
                 return Ok(());
             }
-            if let Some(block) = cli.block_entries {
+            if let Some(block) = backed_block(cli) {
                 if let Command::Vstack(binary) | Command::Hstack(binary) = &cli.command {
                     return concatenate_backed(cli, binary, block, |writer, options| {
                         kira_matrix::zarr::concatenate_backed(
                             (&input.input, slot),
-                            (&binary.right, kira_matrix::MatrixSlot::X),
+                            (
+                                &binary.right,
+                                anndata_slot(
+                                    binary.right_layer.as_deref().or(input.layer.as_deref()),
+                                ),
+                            ),
                             limits,
                             writer,
                             options,
@@ -996,9 +1027,17 @@ fn save_backed_result(
 }
 
 #[cfg(any(feature = "hdf5", feature = "zarr"))]
+fn backed_block(cli: &Cli) -> Option<std::num::NonZeroUsize> {
+    cli.block_entries.or_else(|| {
+        matches!(cli.command, Command::Vstack(_) | Command::Hstack(_))
+            .then(|| std::num::NonZeroUsize::new(65536).unwrap())
+    })
+}
+
+#[cfg(any(feature = "hdf5", feature = "zarr"))]
 fn concatenate_backed(
     cli: &Cli,
-    binary: &Binary,
+    binary: &Stack,
     block: std::num::NonZeroUsize,
     write: impl FnOnce(
         &mut dyn Write,
@@ -1015,6 +1054,12 @@ fn concatenate_backed(
         Axis::Columns
     };
     let options = kira_matrix::ConcatenateOptions {
+        join: match binary.join.unwrap_or(JoinMode::Exact) {
+            JoinMode::Exact => kira_matrix::Join::Exact,
+            JoinMode::Inner => kira_matrix::Join::Inner,
+            JoinMode::Outer => kira_matrix::Join::Outer,
+            JoinMode::Positional => kira_matrix::Join::Positional,
+        },
         axis,
         block_entries: block,
         layout: output.storage.and_then(Storage::layout),

@@ -35,8 +35,8 @@ pub use kira_matrix_io::npz;
 pub use kira_matrix_io::zarr;
 #[cfg(any(feature = "hdf5", feature = "zarr"))]
 pub use kira_matrix_io::{
-    BackedError, BackedSums, ConcatenateOptions, MarketExport, SelectionOptions, SliceOptions,
-    anndata,
+    Alignment, BackedError, BackedSums, ConcatenateOptions, Join, MarketExport, SelectionOptions,
+    SliceOptions, anndata,
 };
 pub use kira_matrix_io::{MatrixSlot, market};
 

@@ -378,6 +378,20 @@ pub fn concatenate_backed(
     writer: impl std::io::Write,
     options: crate::ConcatenateOptions,
 ) -> Result<(), BackedError> {
+    let alignment = if options.join == crate::Join::Positional {
+        None
+    } else {
+        let axis = match options.axis {
+            Axis::Rows => Axis::Columns,
+            Axis::Columns => Axis::Rows,
+        };
+        crate::Alignment::new(
+            axis_labels(left.0, left.1, axis, limits.max_segments)?,
+            axis_labels(right.0, right.1, axis, limits.max_segments)?,
+            options.join,
+            limits.max_segments,
+        )?
+    };
     let left = open_sparse(&open(left.0)?, left.1, limits)?;
     let right = open_sparse(&open(right.0)?, right.1, limits)?;
     let kind = dtype(&left.data)?;
@@ -388,8 +402,12 @@ pub fn concatenate_backed(
     }
     macro_rules! concatenate {
         ($type:ty, $kind:ident) => {
-            left.backing::<$type>()
-                .concatenate(&right.backing::<$type>(), writer, options)
+            left.backing::<$type>().concatenate(
+                &right.backing::<$type>(),
+                writer,
+                options,
+                alignment,
+            )
         };
     }
     dispatch_dtype!(kind, concatenate)
@@ -523,7 +541,27 @@ pub fn axis_labels(
             !name.is_empty() && !name.contains(['/', '\\', '\0']) && !matches!(*name, "." | "..")
         })
         .ok_or(Error::InvalidStructure("invalid Zarr axis index name"))?;
-    let array = Array::open(store, &format!("{group}/{index}"))?;
+    let path = format!("{group}/{index}");
+    let array = if let Ok(nullable) = Group::open(store.clone(), &path) {
+        if nullable
+            .attributes()
+            .get("encoding-type")
+            .and_then(Json::as_str)
+            != Some("nullable-string-array")
+        {
+            return Err(Error::InvalidStructure("unsupported Zarr index encoding").into());
+        }
+        let values = Array::open(store.clone(), &format!("{path}/values"))?;
+        let mask = Array::open(store, &format!("{path}/mask"))?;
+        if vector_len(&values, limit)? != vector_len(&mask, limit)?
+            || read_all::<bool>(&mask)?.contains(&true)
+        {
+            return Err(Error::InvalidStructure("missing or misaligned Zarr index").into());
+        }
+        values
+    } else {
+        Array::open(store, &path)?
+    };
     vector_len(&array, limit)?;
     read_all::<String>(&array)
 }

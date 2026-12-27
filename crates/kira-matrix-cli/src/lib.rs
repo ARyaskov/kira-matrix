@@ -233,10 +233,10 @@ pub enum Command {
     Tcrossprod(Product),
     /// Concatenate two matrices along rows.
     #[command(visible_alias = "rbind")]
-    Vstack(Binary),
+    Vstack(Stack),
     /// Concatenate two matrices along columns.
     #[command(visible_alias = "cbind")]
-    Hstack(Binary),
+    Hstack(Stack),
     /// Multiply sparse CSR by a dense f64 panel, one value per input line.
     Spmm {
         #[command(flatten)]
@@ -273,6 +273,43 @@ pub struct Decompose {
     /// Fail before emitting any vectors if residuals exceed tolerance.
     #[arg(long)]
     pub require_convergence: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum JoinMode {
+    Exact,
+    Inner,
+    Outer,
+    Positional,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum Scale {
+    Counts,
+    FractionalCounts,
+    Normalized,
+    LogTransformed,
+    Standardized,
+    Binary,
+}
+
+#[derive(Args)]
+pub struct Stack {
+    #[command(flatten)]
+    pub output: Output,
+    #[arg(long)]
+    pub right: PathBuf,
+    /// Compare shared axis labels for AnnData. Bare matrices are positional.
+    #[arg(long, value_enum)]
+    pub join: Option<JoinMode>,
+    /// Inherit the left slot unless the right slot is explicit.
+    #[arg(long)]
+    pub right_layer: Option<String>,
+    /// Declare the numerical meaning when combining differently named slots.
+    #[arg(long, value_enum, requires = "right_state")]
+    pub left_state: Option<Scale>,
+    #[arg(long, value_enum, requires = "left_state")]
+    pub right_state: Option<Scale>,
 }
 
 #[derive(Args)]
@@ -474,8 +511,8 @@ impl Command {
             | Self::Add(Binary { output, .. })
             | Self::Subtract(Binary { output, .. })
             | Self::Multiply(Binary { output, .. })
-            | Self::Vstack(Binary { output, .. })
-            | Self::Hstack(Binary { output, .. })
+            | Self::Vstack(Stack { output, .. })
+            | Self::Hstack(Stack { output, .. })
             | Self::Spgemm(BinaryProduct {
                 product: Product { output, .. },
                 ..
@@ -515,8 +552,8 @@ impl Command {
             | Self::Add(Binary { output, .. })
             | Self::Subtract(Binary { output, .. })
             | Self::Multiply(Binary { output, .. })
-            | Self::Vstack(Binary { output, .. })
-            | Self::Hstack(Binary { output, .. })
+            | Self::Vstack(Stack { output, .. })
+            | Self::Hstack(Stack { output, .. })
             | Self::Spgemm(BinaryProduct {
                 product: Product { output, .. },
                 ..

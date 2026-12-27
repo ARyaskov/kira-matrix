@@ -350,6 +350,20 @@ pub fn concatenate_backed(
     writer: impl std::io::Write,
     options: crate::ConcatenateOptions,
 ) -> Result<(), BackedError> {
+    let alignment = if options.join == crate::Join::Positional {
+        None
+    } else {
+        let axis = match options.axis {
+            Axis::Rows => Axis::Columns,
+            Axis::Columns => Axis::Rows,
+        };
+        crate::Alignment::new(
+            axis_labels(left.0, left.1, axis, limits.max_segments)?,
+            axis_labels(right.0, right.1, axis, limits.max_segments)?,
+            options.join,
+            limits.max_segments,
+        )?
+    };
     let left = open_sparse(left.0, left.1, limits)?;
     let right = open_sparse(right.0, right.1, limits)?;
     let kind = dtype(&left.data)?;
@@ -360,8 +374,12 @@ pub fn concatenate_backed(
     }
     macro_rules! concatenate {
         ($type:ty, $kind:ident) => {
-            left.backing::<$type>()
-                .concatenate(&right.backing::<$type>(), writer, options)
+            left.backing::<$type>().concatenate(
+                &right.backing::<$type>(),
+                writer,
+                options,
+                alignment,
+            )
         };
     }
     dispatch_dtype!(kind, concatenate)
@@ -561,7 +579,23 @@ pub fn axis_labels(
     {
         return Err(H5adError::Unsupported("invalid AnnData index dataset name"));
     }
-    let dataset = group.dataset(&index)?;
+    let dataset = if let Ok(nullable) = group.group(&index) {
+        if string_attribute(&nullable, "encoding-type")? != "nullable-string-array" {
+            return Err(H5adError::Unsupported("unsupported AnnData index encoding"));
+        }
+        let values = nullable.dataset("values")?;
+        let mask = nullable.dataset("mask")?;
+        if vector_len(&values, limit)? != vector_len(&mask, limit)?
+            || mask.read_raw::<bool>()?.contains(&true)
+        {
+            return Err(H5adError::Unsupported(
+                "missing or misaligned AnnData index",
+            ));
+        }
+        values
+    } else {
+        group.dataset(&index)?
+    };
     vector_len(&dataset, limit)?;
     let labels = match dataset.dtype()?.to_descriptor()? {
         TypeDescriptor::VarLenAscii => dataset
