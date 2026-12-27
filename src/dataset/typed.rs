@@ -1,5 +1,5 @@
 use super::{LayerProvenance, MatrixLayer, MatrixState};
-use crate::{DType, Error, Index, Shape};
+use crate::{DType, Error, Index, Shape, SparseMatrix};
 
 macro_rules! typed_layers {
     ($($kind:ident => $scalar:ty),+ $(,)?) => {
@@ -26,6 +26,18 @@ macro_rules! typed_layers {
             pub fn shape(&self) -> Shape {
                 match self {
                     $(Self::$kind(layer) => layer.matrix().view().shape()),+
+                }
+            }
+
+            pub fn missing(&self) -> Option<&SparseMatrix<bool, I, P>> {
+                match self {
+                    $(Self::$kind(layer) => layer.missing()),+
+                }
+            }
+
+            pub fn with_missing(self, mask: SparseMatrix<bool, I, P>) -> Result<Self, Error> {
+                match self {
+                    $(Self::$kind(layer) => layer.with_missing(mask).map(Self::$kind)),+
                 }
             }
 

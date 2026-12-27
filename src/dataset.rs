@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashSet};
 
-use crate::{Error, Index, SparseMatrix, Value};
+use crate::{Error, ExactCast, Index, SparseMatrix, Value};
 
 mod layer;
 mod masked;
@@ -129,7 +129,6 @@ pub struct AnnotatedMatrix<T, I = u64, P = u64> {
     obs: AxisMetadata,
     var: AxisMetadata,
     layers: BTreeMap<String, TypedMatrixLayer<I, P>>,
-    missing: Option<SparseMatrix<bool, I, P>>,
 }
 
 impl<T: Value, I: Index, P: Index> AnnotatedMatrix<T, I, P> {
@@ -147,21 +146,21 @@ impl<T: Value, I: Index, P: Index> AnnotatedMatrix<T, I, P> {
                 right: metadata_shape,
             });
         }
-        if let Some(mask) = &missing {
-            let mask_shape = mask.view().shape();
-            if shape != mask_shape {
-                return Err(Error::ShapeMismatch {
-                    left: shape,
-                    right: mask_shape,
-                });
+        let primary = if let Some(mask) = missing {
+            if primary.missing().is_some() {
+                return Err(Error::InvalidStructure(
+                    "primary layer already has a missing mask",
+                ));
             }
-        }
+            primary.with_missing(mask)?
+        } else {
+            primary
+        };
         Ok(Self {
             primary,
             obs,
             var,
             layers: BTreeMap::new(),
-            missing,
         })
     }
 
@@ -179,14 +178,11 @@ impl<T: Value, I: Index, P: Index> AnnotatedMatrix<T, I, P> {
     }
     /// A numerical view of the primary layer with the dataset mask applied.
     pub fn masked_primary(&self) -> Result<MaskedMatrixView<'_, T, I, P>, Error> {
-        MaskedMatrixView::new(
-            self.primary.matrix().view(),
-            self.missing.as_ref().map(SparseMatrix::view),
-        )
+        self.primary.masked()
     }
 
     pub fn missing(&self) -> Option<&SparseMatrix<bool, I, P>> {
-        self.missing.as_ref()
+        self.primary.missing()
     }
 
     pub fn insert_layer(
@@ -213,7 +209,7 @@ impl<T: Value, I: Index, P: Index> AnnotatedMatrix<T, I, P> {
     }
 
     /// Reindexes the primary matrix, every named layer, labels and the
-    /// missing-value mask together. Axis identifiers must remain unique.
+    /// each layer's missing-value mask together. Axis identifiers must remain unique.
     pub fn select(
         &self,
         obs: &[u64],
@@ -222,20 +218,55 @@ impl<T: Value, I: Index, P: Index> AnnotatedMatrix<T, I, P> {
     ) -> Result<AnnotatedMatrix<T>, Error> {
         let obs_metadata = self.obs.select(obs)?;
         let var_metadata = self.var.select(var)?;
-        let missing = self
-            .missing
-            .as_ref()
-            .map(|mask| mask.view().select(obs, var, max_entries))
-            .transpose()?;
         let mut dataset = AnnotatedMatrix::new(
             self.primary.select(obs, var, max_entries)?,
             obs_metadata,
             var_metadata,
-            missing,
+            None,
         )?;
         for (name, layer) in &self.layers {
             dataset.insert_layer(name.clone(), layer.select(obs, var, max_entries)?)?;
         }
         Ok(dataset)
+    }
+}
+
+impl<T: ExactCast, I: Index, P: Index> AnnotatedMatrix<T, I, P> {
+    /// Normalizes measured values of the primary layer. Retains other layers.
+    pub fn normalize_rows(self, target_sum: f64) -> Result<AnnotatedMatrix<f64, I, P>, Error> {
+        let primary = self.primary.normalize_rows(target_sum)?;
+        Ok(AnnotatedMatrix {
+            primary,
+            obs: self.obs,
+            var: self.var,
+            layers: self.layers,
+        })
+    }
+
+    /// Transforms measured values of the primary layer. Retains other layers.
+    pub fn log1p(self) -> Result<AnnotatedMatrix<f64, I, P>, Error> {
+        let primary = self.primary.log1p()?;
+        Ok(AnnotatedMatrix {
+            primary,
+            obs: self.obs,
+            var: self.var,
+            layers: self.layers,
+        })
+    }
+}
+
+impl<T: Value, I: Index, P: Index> AnnotatedMatrix<T, I, P> {
+    /// Aggregates the primary count layer with caller-provided group identities.
+    /// Observation metadata and named layers have no group aggregation rule.
+    /// Use each layer's masked view directly to retain per-coordinate coverage.
+    pub fn aggregate_primary_rows(
+        &self,
+        groups: &[u64],
+        group_metadata: AxisMetadata,
+    ) -> Result<AnnotatedMatrix<T::Sum>, Error> {
+        let primary = self
+            .primary
+            .aggregate_rows(groups, group_metadata.ids.len() as u64)?;
+        AnnotatedMatrix::new(primary, group_metadata, self.var.clone(), None)
     }
 }

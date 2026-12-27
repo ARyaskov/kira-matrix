@@ -15,6 +15,8 @@ pub struct MaskedMatrixView<'a, T, I = u64, P = u64> {
     missing: Option<SparseView<'a, bool, I, P>>,
 }
 
+pub(super) type MaskedStorage<T> = (SparseMatrix<T, u64>, Option<SparseMatrix<bool, u64>>);
+
 /// Exact grouped sums and sparse per-coordinate missing counts.
 ///
 /// Individual group sizes and missing counts recover observed counts without
@@ -28,6 +30,33 @@ pub struct GroupedMeasurementSums<T> {
 impl<T: Value> GroupedMeasurementSums<T> {
     pub fn shape(&self) -> Shape {
         self.values.view().shape()
+    }
+
+    pub(super) fn into_masked_matrix(self) -> Result<MaskedStorage<T>, Error> {
+        // A group without any original observations lacks every measurement.
+        // Its coverage is representable by GroupedMeasurementSums without a
+        // dense mask. Materializing a layer would expand it to a whole row.
+        if self.group_sizes.contains(&0) {
+            return Err(Error::InvalidStructure(
+                "masked layer aggregation requires nonempty groups; use masked group sums for empty groups",
+            ));
+        }
+        let mut entries = crate::capacity(self.missing.view().nnz())?;
+        for (group, feature, count) in self.missing.view().entries() {
+            if count == self.group_sizes[group as usize] {
+                entries.push((group, feature, true));
+            }
+        }
+        let missing = if entries.is_empty() {
+            None
+        } else {
+            Some(CooMatrix::new(self.shape(), entries)?.compress(
+                Layout::Csr,
+                DuplicatePolicy::Reject,
+                ZeroPolicy::Drop,
+            )?)
+        };
+        Ok((self.values, missing))
     }
 
     pub fn observed_count(&self, group: u64, feature: u64) -> Result<u64, Error> {
@@ -61,6 +90,43 @@ impl<'a, T: Value, I: Index, P: Index> MaskedMatrixView<'a, T, I, P> {
 
     pub fn shape(&self) -> Shape {
         self.matrix.shape()
+    }
+
+    pub fn has_missing(&self) -> bool {
+        self.missing.is_some_and(|mask| mask.data().contains(&true))
+    }
+
+    /// Materializes measured values only, reusing the original sparse layout.
+    /// None means every coordinate is measured and the original view suffices.
+    pub(super) fn measured_matrix(&self) -> Result<Option<SparseMatrix<T, I, P>>, Error> {
+        if !self.has_missing() {
+            return Ok(None);
+        }
+        let view = self.matrix;
+        let mut offsets = crate::capacity(view.indptr().len())?;
+        let mut indices = Vec::new();
+        let mut values = Vec::new();
+        offsets.push(P::from_u64(0)?);
+        for major in 0..view.indptr().len() - 1 {
+            let (segment, data) = view.segment(major).expect("validated sparse segment");
+            for (&index, &value) in segment.iter().zip(data) {
+                let (row, col) = view.layout().order(major as u64, index.to_u64());
+                if !self.is_missing(row, col)? {
+                    indices.try_reserve(1).map_err(|_| Error::Allocation)?;
+                    values.try_reserve(1).map_err(|_| Error::Allocation)?;
+                    indices.push(index);
+                    values.push(value);
+                }
+            }
+            offsets.push(P::from_u64(values.len() as u64)?);
+        }
+        Ok(Some(SparseMatrix::new(
+            view.shape(),
+            view.layout(),
+            offsets,
+            indices,
+            values,
+        )?))
     }
 
     pub fn get(&self, row: u64, col: u64) -> Result<Option<T>, Error> {
@@ -121,10 +187,7 @@ impl<'a, T: Value, I: Index, P: Index> MaskedMatrixView<'a, T, I, P> {
             group_sizes[group as usize] += 1;
         }
         let grouped_shape = Shape::new(group_count, source.cols);
-        let values = if self
-            .missing
-            .is_some_and(|mask| mask.data().iter().any(|&value| value))
-        {
+        let values = if self.has_missing() {
             let mut entries = crate::capacity(self.matrix.nnz())?;
             self.visit_observed(|row, col, value| {
                 if !value.is_zero() {

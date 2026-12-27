@@ -1,5 +1,8 @@
+use std::sync::Arc;
+
 use super::{
-    LayerOperation, LayerProvenance, LayerSource, MatrixState, MeasurementUnit, ScaleEvidence,
+    LayerOperation, LayerProvenance, LayerSource, MaskedMatrixView, MatrixState, MeasurementUnit,
+    ScaleEvidence,
 };
 use crate::{Error, ExactCast, Index, Numeric, SparseMatrix, Value};
 
@@ -8,13 +11,16 @@ pub struct MatrixLayer<T, I = u64, P = u64> {
     matrix: SparseMatrix<T, I, P>,
     state: MatrixState,
     provenance: Option<LayerProvenance>,
+    missing: Option<Arc<SparseMatrix<bool, I, P>>>,
 }
 
 impl<T, I, P> MatrixLayer<T, I, P> {
+    /// Raw storage. Use `masked()` for operations that interpret measurements.
     pub fn matrix(&self) -> &SparseMatrix<T, I, P> {
         &self.matrix
     }
 
+    /// Extracts the numerical storage, discarding the missing-value mask.
     pub fn into_matrix(self) -> SparseMatrix<T, I, P> {
         self.matrix
     }
@@ -23,12 +29,38 @@ impl<T, I, P> MatrixLayer<T, I, P> {
         self.state
     }
 
+    pub fn missing(&self) -> Option<&SparseMatrix<bool, I, P>> {
+        self.missing.as_deref()
+    }
+
     pub fn provenance(&self) -> Option<&LayerProvenance> {
         self.provenance.as_ref()
     }
 }
 
 impl<T: Value, I: Index, P: Index> MatrixLayer<T, I, P> {
+    /// Attaches a mask owned by this layer. A true value means unmeasured.
+    pub fn with_missing(mut self, mask: SparseMatrix<bool, I, P>) -> Result<Self, Error> {
+        MaskedMatrixView::new(self.matrix.view(), Some(mask.view()))?;
+        self.missing = Some(Arc::new(mask));
+        Ok(self)
+    }
+
+    pub fn masked(&self) -> Result<MaskedMatrixView<'_, T, I, P>, Error> {
+        MaskedMatrixView::new(self.matrix.view(), self.missing().map(SparseMatrix::view))
+    }
+
+    /// Borrows the raw values after verifying that all positions are measured.
+    /// Resolve missing values before passing this view to PCA, SVD or TF-IDF.
+    pub fn complete_view(&self) -> Result<crate::SparseView<'_, T, I, P>, Error> {
+        if self.masked()?.has_missing() {
+            return Err(Error::InvalidValue(
+                "operation requires complete measurements",
+            ));
+        }
+        Ok(self.matrix.view())
+    }
+
     pub(super) fn select(
         &self,
         obs: &[u64],
@@ -39,18 +71,28 @@ impl<T: Value, I: Index, P: Index> MatrixLayer<T, I, P> {
             matrix: self.matrix.view().select(obs, var, max_entries)?,
             state: self.state,
             provenance: self.provenance.clone(),
+            missing: self
+                .missing()
+                .map(|mask| mask.view().select(obs, var, max_entries).map(Arc::new))
+                .transpose()?,
         })
     }
 
     /// Records presence using the mathematical nonzero test.
     pub fn binarize_nonzero(&self) -> Result<MatrixLayer<bool, I, P>, Error> {
-        let matrix = self
-            .matrix
-            .view()
+        let measured = self.masked()?.measured_matrix()?;
+        let view = measured
+            .as_ref()
+            .map_or(self.matrix.view(), SparseMatrix::view);
+        let matrix = view
             .map_zero_preserving(|value| Ok(!value.is_zero()))?
             .view()
             .eliminate_zeros()?;
-        self.transformed(matrix, LayerOperation::BinarizeNonzero)
+        self.transformed(
+            matrix,
+            LayerOperation::BinarizeNonzero,
+            self.missing.clone(),
+        )
     }
 
     /// Sums observations in supplied group order for count layers.
@@ -60,7 +102,14 @@ impl<T: Value, I: Index, P: Index> MatrixLayer<T, I, P> {
         group_count: u64,
     ) -> Result<MatrixLayer<T::Sum>, Error> {
         self.require_count_state()?;
-        let matrix = self.matrix.view().group_rows(groups, group_count)?;
+        let masked = self.masked()?;
+        let (matrix, missing) = if masked.has_missing() {
+            masked
+                .group_rows(groups, group_count)?
+                .into_masked_matrix()?
+        } else {
+            (self.matrix.view().group_rows(groups, group_count)?, None)
+        };
         let mut group_ids = crate::capacity(groups.len())?;
         group_ids.extend_from_slice(groups);
         self.transformed(
@@ -69,6 +118,7 @@ impl<T: Value, I: Index, P: Index> MatrixLayer<T, I, P> {
                 groups: group_ids,
                 group_count,
             },
+            missing.map(Arc::new),
         )
     }
 
@@ -76,6 +126,7 @@ impl<T: Value, I: Index, P: Index> MatrixLayer<T, I, P> {
         &self,
         matrix: SparseMatrix<U, J, Q>,
         operation: LayerOperation,
+        missing: Option<Arc<SparseMatrix<bool, J, Q>>>,
     ) -> Result<MatrixLayer<U, J, Q>, Error> {
         let mut provenance = if let Some(source) = &self.provenance {
             source.clone()
@@ -92,6 +143,7 @@ impl<T: Value, I: Index, P: Index> MatrixLayer<T, I, P> {
             matrix,
             state: provenance.current_state(),
             provenance: Some(provenance),
+            missing,
         })
     }
 
@@ -143,6 +195,7 @@ impl<T: ExactCast, I: Index, P: Index> MatrixLayer<T, I, P> {
             matrix,
             state,
             provenance,
+            missing: None,
         })
     }
 
@@ -155,10 +208,18 @@ impl<T: ExactCast, I: Index, P: Index> MatrixLayer<T, I, P> {
     }
 
     /// Normalizes each observation to the target sum for count layers.
-    pub fn normalize_rows(&self, target_sum: f64) -> Result<MatrixLayer<f64>, Error> {
+    pub fn normalize_rows(&self, target_sum: f64) -> Result<MatrixLayer<f64, I, P>, Error> {
         self.require_count_state()?;
-        let matrix = self.matrix.view().normalize_rows(target_sum)?;
-        self.transformed(matrix, LayerOperation::NormalizeRows { target_sum })
+        let measured = self.masked()?.measured_matrix()?;
+        let view = measured
+            .as_ref()
+            .map_or(self.matrix.view(), SparseMatrix::view);
+        let matrix = view.normalize_on_axis(crate::Axis::Rows, target_sum)?;
+        self.transformed(
+            matrix,
+            LayerOperation::NormalizeRows { target_sum },
+            self.missing.clone(),
+        )
     }
 
     /// Applies the natural logarithm of one plus each value.
@@ -171,8 +232,12 @@ impl<T: ExactCast, I: Index, P: Index> MatrixLayer<T, I, P> {
                 "log1p requires counts or normalized values",
             ));
         }
-        let matrix = self.matrix.view().log1p()?;
-        self.transformed(matrix, LayerOperation::Log1p)
+        let measured = self.masked()?.measured_matrix()?;
+        let view = measured
+            .as_ref()
+            .map_or(self.matrix.view(), SparseMatrix::view);
+        let matrix = view.log1p()?;
+        self.transformed(matrix, LayerOperation::Log1p, self.missing.clone())
     }
 }
 

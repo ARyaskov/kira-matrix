@@ -140,3 +140,94 @@ fn concentration_fractions_reject_measured_negative_values() {
     let mask = matrix(Shape::new(2, 3), Layout::Csr, vec![(0, 0, true)]);
     assert!(MaskedMatrixView::new(input.view(), Some(mask.view())).is_err());
 }
+
+#[test]
+fn layer_operations_preserve_mask_and_ignore_hidden_values() {
+    let shape = Shape::new(3, 2);
+    let values = matrix(
+        shape,
+        Layout::Csr,
+        vec![(0, 0, 4_u32), (0, 1, 100), (1, 0, 77), (1, 1, 55)],
+    );
+    let missing = matrix(
+        shape,
+        Layout::Csc,
+        vec![(0, 1, true), (1, 0, true), (1, 1, true), (2, 0, false)],
+    );
+    let ids = |names: &[&str]| {
+        AxisMetadata::new(
+            names.iter().map(|s| s.to_string()).collect(),
+            Default::default(),
+        )
+        .unwrap()
+    };
+    let mut dataset = AnnotatedMatrix::new(
+        MatrixLayer::new(values, MatrixState::Counts, None).unwrap(),
+        ids(&["a", "b", "c"]),
+        ids(&["x", "y"]),
+        Some(missing),
+    )
+    .unwrap();
+    let named = MatrixLayer::new(
+        matrix(shape, Layout::Csc, vec![(0, 0, 7.0_f64), (0, 1, 9.0)]),
+        MatrixState::FractionalCounts,
+        None,
+    )
+    .unwrap()
+    .with_missing(matrix(shape, Layout::Csr, vec![(0, 0, true)]))
+    .unwrap();
+    dataset.insert_layer("weighted".into(), named).unwrap();
+
+    let raw = dataset.primary();
+    assert!(raw.complete_view().is_err());
+    let binary = raw.binarize_nonzero().unwrap();
+    assert_eq!(binary.masked().unwrap().get(0, 0).unwrap(), Some(true));
+    assert_eq!(binary.masked().unwrap().get(0, 1).unwrap(), None);
+    assert_eq!(binary.masked().unwrap().get(2, 0).unwrap(), Some(false));
+
+    let grouped = dataset
+        .aggregate_primary_rows(&[0, 1, 0], ids(&["g0", "g1"]))
+        .unwrap();
+    assert_eq!(grouped.obs().ids(), ["g0", "g1"]);
+    let view = grouped.masked_primary().unwrap();
+    assert_eq!(view.get(0, 0).unwrap(), Some(4));
+    assert_eq!(view.get(0, 1).unwrap(), Some(0));
+    assert_eq!(view.get(1, 0).unwrap(), None);
+    assert_eq!(view.get(1, 1).unwrap(), None);
+
+    let selected = dataset.select(&[2, 1, 0], &[1, 0], 20).unwrap();
+    let normalized = selected.normalize_rows(104.0).unwrap();
+    assert_eq!(normalized.obs().ids(), ["c", "b", "a"]);
+    let view = normalized.masked_primary().unwrap();
+    assert_eq!(
+        view.sums(Axis::Rows).unwrap(),
+        [Some(0.0), None, Some(104.0)]
+    );
+    assert_eq!(view.get(2, 0).unwrap(), None);
+    assert_eq!(view.get(2, 1).unwrap(), Some(104.0));
+    let logged = normalized.log1p().unwrap();
+    let view = logged.masked_primary().unwrap();
+    assert_eq!(view.get(2, 0).unwrap(), None);
+    assert_eq!(view.get(2, 1).unwrap(), Some(104.0_f64.ln_1p()));
+
+    use kira_matrix::dataset::TypedMatrixLayer;
+    let TypedMatrixLayer::F64(weighted) = &logged.layers()["weighted"] else {
+        panic!("weighted layer type changed");
+    };
+    assert_eq!(weighted.masked().unwrap().get(2, 0).unwrap(), Some(9.0));
+    assert_eq!(weighted.masked().unwrap().get(2, 1).unwrap(), None);
+}
+
+#[test]
+fn all_observed_layer_can_supply_complete_view() {
+    let shape = Shape::new(1, 2);
+    let complete = MatrixLayer::new(
+        matrix(shape, Layout::Csc, vec![(0, 1, 3_u32)]),
+        MatrixState::Counts,
+        None,
+    )
+    .unwrap()
+    .with_missing(matrix(shape, Layout::Csc, vec![(0, 1, false)]))
+    .unwrap();
+    assert_eq!(complete.complete_view().unwrap().get(0, 1).unwrap(), 3);
+}
