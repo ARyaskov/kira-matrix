@@ -11,6 +11,105 @@ pub struct JoinKeys<'a> {
     pub right: Option<&'a str>,
 }
 
+/// Measurement assertions for annotated joins. Stored values take precedence.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct JoinMeasurement<'a> {
+    pub unit: Option<&'a str>,
+    pub require_stored_unit: bool,
+    pub reference: Option<&'a str>,
+    pub feature_type: Option<&'a str>,
+    pub state: Option<&'a str>,
+    pub allow_unverified: bool,
+}
+
+impl JoinMeasurement<'_> {
+    pub(crate) fn verify<E>(
+        self,
+        axes: &ConcatenationAxes,
+        column_counts: [u64; 2],
+        read: impl Fn(usize, &[&str]) -> Result<Option<Vec<String>>, E>,
+    ) -> Result<(), crate::BackedError>
+    where
+        E: Into<crate::BackedError>,
+    {
+        for (aliases, assertion, require_stored) in [
+            (
+                &["feature_types", "feature_type"][..],
+                self.feature_type,
+                true,
+            ),
+            (&["genome", "reference"][..], self.reference, true),
+            (
+                &["annotation_release", "annotation_version"][..],
+                None,
+                false,
+            ),
+            (
+                &["measurement_unit"][..],
+                self.unit,
+                self.require_stored_unit,
+            ),
+            (&["measurement_state"][..], self.state, false),
+            (
+                &["gene_ids", "gene_id", "feature_ids", "feature_id"][..],
+                None,
+                false,
+            ),
+        ] {
+            let columns = [
+                read(0, aliases).map_err(Into::into)?,
+                read(1, aliases).map_err(Into::into)?,
+            ];
+            let field = aliases[0];
+            let canonical = |value: String| {
+                if field == "measurement_unit" && value == "reads" {
+                    "read".to_owned()
+                } else {
+                    value
+                }
+            };
+            let columns = columns.map(|column| {
+                column.map(|values| values.into_iter().map(canonical).collect::<Vec<_>>())
+            });
+            let assertion = assertion.map(|value| canonical(value.to_owned()));
+            for (side, values) in columns.iter().enumerate() {
+                if let Some(values) = values {
+                    if values.len() as u64 != column_counts[side]
+                        || values.iter().any(|value| {
+                            value.trim().is_empty()
+                                || assertion.as_ref().is_some_and(|expected| expected != value)
+                        })
+                    {
+                        return Err(format!(
+                            "invalid or incompatible {field} metadata on join input {}",
+                            side + 1
+                        )
+                        .into());
+                    }
+                } else if require_stored && assertion.is_some() && !self.allow_unverified {
+                    return Err(format!("missing {field} on join input {} (use --allow-unverified-metadata to trust declarations)", side + 1).into());
+                }
+            }
+
+            // Horizontal joins stack different variable axes. Per-feature
+            // equality is required only where the two inputs share a feature.
+            if axes.axis != Axis::Rows {
+                continue;
+            }
+            match columns {
+                [Some(left), Some(right)] => axes.check_shared_values(field, &left, &right)?,
+                [Some(_), None] | [None, Some(_)]
+                    if !self.allow_unverified && field != "gene_ids" =>
+                {
+                    return Err(format!("only one input provides {field} metadata").into());
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+
 impl JoinKeys<'_> {
     pub(crate) fn validate(self, join: Join) -> Result<(), Error> {
         if self.left.is_some() != self.right.is_some() {
@@ -178,6 +277,38 @@ impl ConcatenationAxes {
         } else {
             "right"
         }
+    }
+
+    fn check_shared_values(
+        &self,
+        field: &str,
+        left: &[String],
+        right: &[String],
+    ) -> Result<(), crate::BackedError> {
+        let mismatch = if let Some([left_map, right_map]) = &self.shared_positions {
+            let mut expected = vec![None; self.shared.len()];
+            for (source, position) in left.iter().zip(left_map) {
+                if let Some(position) = position {
+                    expected[*position as usize] = Some(source);
+                }
+            }
+            right.iter().zip(right_map).find_map(|(source, position)| {
+                let position = position.as_ref().copied()? as usize;
+                expected[position]
+                    .filter(|prior| *prior != source)
+                    .map(|_| position)
+            })
+        } else {
+            left.iter().zip(right).position(|(lhs, rhs)| lhs != rhs)
+        };
+        if let Some(position) = mismatch {
+            return Err(format!(
+                "conflicting metadata at axis key {:?} ({field})",
+                self.shared[position]
+            )
+            .into());
+        }
+        Ok(())
     }
 
     pub(crate) fn new(

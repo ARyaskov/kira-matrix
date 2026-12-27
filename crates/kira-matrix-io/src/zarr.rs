@@ -552,6 +552,18 @@ pub(crate) fn prepare_concatenation(
         options,
         limits.max_segments,
     )?;
+    options.measurement.verify(
+        &axes,
+        [left.shape.cols, right.shape.cols],
+        |side, aliases| {
+            variable_field(
+                source_paths[side],
+                source_slots[side],
+                limits.max_segments,
+                aliases,
+            )
+        },
+    )?;
     for (side, source) in source_paths.into_iter().enumerate() {
         if let Some(coverage) = missing_coverage(source)? {
             if source_slots[side] != MatrixSlot::X && !options.treat_unmeasured_as_zero {
@@ -777,7 +789,27 @@ pub fn variable_field(
     let store = open(path)?;
     for &name in names {
         if path.join(var_path).join(name).exists() {
-            let types = read_text_key(store.clone(), &format!("/{var_path}/{name}"), limit, true)?;
+            let field_path = format!("/{var_path}/{name}");
+            let releases = if matches!(name, "annotation_release" | "annotation_version")
+                && let Ok(array) = Array::open(store.clone(), &field_path)
+            {
+                vector_len(&array, limit)?;
+                macro_rules! version_numbers {
+                    ($($kind:ident => $ty:ty),*) => {{
+                        $(if array.data_type() == &data_type::$kind() {
+                            Some(read_all::<$ty>(&array)?.into_iter().map(|n| n.to_string()).collect())
+                        } else)* { None }
+                    }};
+                }
+                version_numbers!(int8 => i8, int16 => i16, int32 => i32, int64 => i64,
+                    uint8 => u8, uint16 => u16, uint32 => u32, uint64 => u64)
+            } else {
+                None
+            };
+            let types = match releases {
+                Some(labels) => labels,
+                None => read_text_key(store.clone(), &field_path, limit, true)?,
+            };
             if result.as_ref().is_some_and(|previous| *previous != types) {
                 return Err(Error::InvalidStructure(
                     "conflicting AnnData variable metadata columns",

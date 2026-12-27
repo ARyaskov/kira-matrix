@@ -491,6 +491,18 @@ pub(crate) fn prepare_concatenation(
         options,
         limits.max_segments,
     )?;
+    options.measurement.verify(
+        &axes,
+        [left.info.shape.cols, right.info.shape.cols],
+        |side, aliases| {
+            variable_field(
+                source_paths[side],
+                source_slots[side],
+                limits.max_segments,
+                aliases,
+            )
+        },
+    )?;
     for (side, source) in source_paths.into_iter().enumerate() {
         if let Some(coverage) = missing_coverage(source)? {
             if source_slots[side] != MatrixSlot::X && !options.treat_unmeasured_as_zero {
@@ -787,7 +799,35 @@ pub fn variable_field(
     let mut result = None;
     for &name in names {
         if group.link_exists(name) {
-            let types = read_text_key(&group, name, limit, true)?;
+            let release_numbers = if matches!(name, "annotation_release" | "annotation_version")
+                && group.loc_info_by_name(name)?.loc_type == hdf5_metno::LocationType::Dataset
+            {
+                let dataset = group.dataset(name)?;
+                vector_len(&dataset, limit)?;
+                match dataset.dtype()?.to_descriptor()? {
+                    TypeDescriptor::Integer(_) => Some(
+                        dataset
+                            .read_raw::<i64>()?
+                            .into_iter()
+                            .map(|n| n.to_string())
+                            .collect(),
+                    ),
+                    TypeDescriptor::Unsigned(_) => Some(
+                        dataset
+                            .read_raw::<u64>()?
+                            .into_iter()
+                            .map(|n| n.to_string())
+                            .collect(),
+                    ),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let types = match release_numbers {
+                Some(labels) => labels,
+                None => read_text_key(&group, name, limit, true)?,
+            };
             if result.as_ref().is_some_and(|previous| *previous != types) {
                 return Err(Error::InvalidStructure(
                     "conflicting AnnData variable metadata columns",

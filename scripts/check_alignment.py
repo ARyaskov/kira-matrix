@@ -432,6 +432,38 @@ def check_joined_metadata(directory, suffix):
     run("--metadata-merge", "require-equal", output=directory / ("metadata-equal" + suffix))
 
 
+def check_join_measurement_schema(directory, suffix):
+    left = directory / ("schema-left" + suffix)
+    right = directory / ("schema-right" + suffix)
+    output = directory / ("schema-" + suffix[1:] + ".mtx")
+    left_data = ad.AnnData(sparse.csr_matrix([[1, 2]], dtype=np.int32))
+    left_data.var_names = ["a", "b"]
+    left_data.var["genome"] = ["GRCh38", "GRCm39"]
+    left_data.var["measurement_unit"] = ["read", "read"]
+    left_data.var["feature_types"] = ["RNA", "ADT"]
+    right_data = left_data[:, [1, 0]].copy()
+    right_data.X = sparse.csr_matrix([[5, 8]], dtype=np.int32)
+    write = lambda data, path: (data.write_h5ad if suffix == ".h5ad" else data.write_zarr)(path)
+    write(left_data, left)
+    write(right_data, right)
+    command = [sys.argv[1], "vstack", "--input", left, "--right", right,
+               "--output", output, "--join", "inner"]
+    subprocess.run([*command, "--input-state", "counts", "--measurement-unit", "read"],
+                   check=True, capture_output=True)
+    np.testing.assert_array_equal(mmread(output, spmatrix=True).toarray(), [[1, 2], [8, 5]])
+    refused = subprocess.run([*command, "--input-state", "counts", "--measurement-unit", "umi"],
+                             capture_output=True)
+    assert refused.returncode and b"measurement_unit" in refused.stderr, refused
+    for field in ("genome", "feature_types"):
+        wrong = right_data.copy()
+        wrong.var[field] = wrong.var[field].to_numpy()[::-1]
+        write(wrong, right)
+        before = output.read_bytes()
+        refused = subprocess.run(command, capture_output=True)
+        assert refused.returncode and field.encode() in refused.stderr, refused
+        assert output.read_bytes() == before
+
+
 def check_streamed_join(directory, suffix):
     left, right, out = (directory / (name + suffix) for name in ("stream-left", "stream-right", "stream-out"))
     large = 2**53
@@ -465,5 +497,6 @@ if __name__ == "__main__":
             check_transform_layers(Path(tmp), suffix)
             check_native_modalities(Path(tmp), suffix)
             check_joined_metadata(Path(tmp), suffix)
+            check_join_measurement_schema(Path(tmp), suffix)
             check_streamed_join(Path(tmp), suffix)
             print(suffix, "ordered, intersected, union and positional joins passed")

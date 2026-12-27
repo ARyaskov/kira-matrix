@@ -279,68 +279,6 @@ pub(super) fn read(
                     state,
                 )?;
             }
-            for (names, declared) in [
-                (
-                    &["feature_types", "feature_type"][..],
-                    binary.left_feature_type.as_ref(),
-                ),
-                (&["genome", "reference"][..], binary.left_reference.as_ref()),
-                (&["measurement_unit"][..], binary.left_unit.as_ref()),
-                (&["measurement_state"][..], None),
-            ] {
-                let mut observed = Vec::new();
-                for (path, slot) in [(&input.input, slot), (&binary.right, right_slot)] {
-                    let values = access_backend!(
-                        backend,
-                        variable_field,
-                        path,
-                        slot,
-                        limits.max_segments,
-                        names
-                    )
-                    .map_err(backed_error)?;
-                    if let Some(values) = values {
-                        let shape = access_backend!(backend, sparse_shape, path, slot, limits)
-                            .map_err(backed_error)?;
-                        if values.len() as u64 != shape.cols
-                            || values
-                                .iter()
-                                .any(|v| v.trim().is_empty() || declared.is_some_and(|d| d != v))
-                        {
-                            return Err(format!(
-                                "invalid or incompatible {} metadata in {}",
-                                names[0],
-                                path.display()
-                            )
-                            .into());
-                        }
-                        if names[0] == "measurement_state"
-                            && let Some(state) = plan.measurement.state
-                        {
-                            let label = state.label();
-                            if values.iter().any(|v| v != &label) {
-                                return Err(
-                                    "declared state differs from stored measurement_state".into()
-                                );
-                            }
-                        }
-                        observed.push(
-                            values
-                                .into_iter()
-                                .collect::<std::collections::BTreeSet<_>>(),
-                        );
-                    } else if declared.is_some() && !binary.allow_unverified_metadata {
-                        return Err(format!("missing {} in {} (use --allow-unverified-metadata to trust declarations)",names[0],path.display()).into());
-                    }
-                }
-                if observed.len() == 2 && observed[0] != observed[1] && names[0] != "feature_types"
-                {
-                    return Err(format!("incompatible stored {} metadata", names[0]).into());
-                }
-                if observed.len() == 1 && !binary.allow_unverified_metadata {
-                    return Err(format!("only one input provides {} metadata", names[0]).into());
-                }
-            }
             return concatenate_backed(
                 cli,
                 binary,
@@ -676,7 +614,23 @@ fn concatenate_backed(
     } else {
         Axis::Columns
     };
+    let unit = cli.measurement_unit.map(|unit| match unit {
+        Unit::Umi => "umi",
+        Unit::Read => "read",
+        Unit::Molecule => "molecule",
+        Unit::WeightedCount => "weighted-count",
+        Unit::Indicator => "indicator",
+    });
+    let state = plan::effective_state(cli).map(Scale::label);
     let options = kira_matrix::ConcatenateOptions {
+        measurement: kira_matrix::JoinMeasurement {
+            unit: binary.left_unit.as_deref().or(unit),
+            require_stored_unit: binary.left_unit.is_some(),
+            reference: binary.left_reference.as_deref(),
+            feature_type: binary.left_feature_type.as_deref(),
+            state: state.as_deref(),
+            allow_unverified: binary.allow_unverified_metadata,
+        },
         keys: kira_matrix::JoinKeys {
             left: binary
                 .join_key
