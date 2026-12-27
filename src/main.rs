@@ -116,6 +116,9 @@ fn run(cli: &Cli, stdout: &mut impl Write) -> CliResult {
         requested => requested,
     };
 
+    if input.shared_labels && !matches!(format, InputFormat::ScioF32) {
+        return Err("--shared-labels requires a single-cell reader".into());
+    }
     if cli.block_entries.is_some()
         && (!matches!(format, InputFormat::H5ad | InputFormat::Zarr)
             || !matches!(
@@ -681,7 +684,9 @@ fn run(cli: &Cli, stdout: &mut impl Write) -> CliResult {
                 strip_ensembl_versions: false,
                 ..ReaderOptions::default()
             };
-            let reader = Reader::with_options(&input.input, options).with_limits(limits);
+            let reader = Reader::with_options(&input.input, options)
+                .with_shared_labels(input.shared_labels)
+                .with_limits(limits);
             execute(cli, scio(&reader.read_matrix()?)?, "genes-by-cells", stdout)
         }
         #[cfg(feature = "kira")]

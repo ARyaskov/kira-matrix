@@ -297,6 +297,9 @@ pub struct Input {
     pub input: PathBuf,
     #[arg(long, value_enum, default_value_t = InputFormat::Auto)]
     pub input_format: InputFormat,
+    /// Allow a prefixed 10x matrix to use verified shared annotations.
+    #[arg(long)]
+    pub shared_labels: bool,
     /// AnnData matrix selection. Use X, raw/X or a named layer.
     #[arg(long)]
     pub layer: Option<String>,
