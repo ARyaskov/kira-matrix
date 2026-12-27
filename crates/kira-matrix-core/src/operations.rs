@@ -242,18 +242,7 @@ impl<T: Value, I: Index, P: Index> SparseView<'_, T, I, P> {
         missing: Option<SparseView<'_, bool, I, P>>,
         mut convert: impl FnMut(T) -> Result<U, Error>,
     ) -> Result<SparseMatrix<U, u64>, Error> {
-        if let Some(mask) = missing
-            && mask.shape() != self.shape()
-        {
-            return Err(Error::ShapeMismatch {
-                left: self.shape(),
-                right: mask.shape(),
-            });
-        }
-        let aligned = missing
-            .filter(|mask| mask.layout() != self.layout())
-            .map(|mask| mask.to_layout(self.layout()))
-            .transpose()?;
+        let aligned = self.align_mask(missing)?;
         let missing = aligned.as_ref().map(SparseMatrix::view).or(missing);
         if groups.len() as u64 != self.shape().rows
             || groups.iter().any(|&group| group >= group_count)
@@ -290,7 +279,7 @@ impl<T: Value, I: Index, P: Index> SparseView<'_, T, I, P> {
         let mut sums = HashMap::new();
         for bounds in group_offsets.windows(2) {
             for &row in &source_rows[bounds[0]..bounds[1]] {
-                self.visit_group_segment(row, missing, |column, value| {
+                self.visit_unmasked_segment(row, missing, |column, value| {
                     accumulate(&mut sums, column.to_u64(), convert(value)?)
                 })?;
             }
@@ -322,7 +311,7 @@ impl<T: Value, I: Index, P: Index> SparseView<'_, T, I, P> {
         let mut output = GroupSegments::<U>::new(slots)?;
         let mut sums = HashMap::new();
         for column in 0..slots - 1 {
-            self.visit_group_segment(column, missing, |row, value| {
+            self.visit_unmasked_segment(column, missing, |row, value| {
                 accumulate(&mut sums, groups[row.to_u64() as usize], convert(value)?)
             })?;
             output.append(&mut sums)?;
@@ -331,7 +320,74 @@ impl<T: Value, I: Index, P: Index> SparseView<'_, T, I, P> {
         csc.view().to_layout(Layout::Csr)
     }
 
-    fn visit_group_segment(
+    /// Visits stored values except coordinates where the sparse mask is true.
+    /// A mask in another layout is aligned once before the segment merges.
+    pub fn visit_unmasked_entries(
+        self,
+        missing: Option<SparseView<'_, bool, I, P>>,
+        mut visit: impl FnMut(u64, u64, T) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let aligned = self.align_mask(missing)?;
+        let missing = aligned.as_ref().map(SparseMatrix::view).or(missing);
+        if missing.is_none() {
+            for (row, col, value) in self.entries() {
+                visit(row, col, value)?;
+            }
+            return Ok(());
+        }
+        for major in 0..self.indptr().len() - 1 {
+            self.visit_unmasked_segment(major, missing, |index, value| {
+                let (row, col) = self.layout().order(major as u64, index.to_u64());
+                visit(row, col, value)
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Retains stored values where the mask is absent or false, including
+    /// explicit measured zeros. The result keeps the source layout.
+    pub fn exclude_mask(
+        self,
+        missing: SparseView<'_, bool, I, P>,
+    ) -> Result<SparseMatrix<T, I, P>, Error> {
+        let aligned = self.align_mask(Some(missing))?;
+        let missing = aligned.as_ref().map_or(missing, SparseMatrix::view);
+        let mut offsets = capacity(self.indptr().len())?;
+        let mut indices = Vec::new();
+        let mut values = Vec::new();
+        offsets.push(P::from_u64(0)?);
+        for major in 0..self.indptr().len() - 1 {
+            self.visit_unmasked_segment(major, Some(missing), |index, value| {
+                indices.try_reserve(1).map_err(|_| Error::Allocation)?;
+                values.try_reserve(1).map_err(|_| Error::Allocation)?;
+                indices.push(index);
+                values.push(value);
+                Ok(())
+            })?;
+            offsets.push(P::from_u64(values.len() as u64)?);
+        }
+        SparseMatrix::new(self.shape(), self.layout(), offsets, indices, values)
+    }
+
+    fn align_mask(
+        self,
+        missing: Option<SparseView<'_, bool, I, P>>,
+    ) -> Result<Option<SparseMatrix<bool, I, P>>, Error> {
+        if let Some(mask) = missing
+            && mask.shape() != self.shape()
+        {
+            return Err(Error::ShapeMismatch {
+                left: self.shape(),
+                right: mask.shape(),
+            });
+        }
+        missing
+            .filter(|mask| mask.layout() != self.layout())
+            .map(|mask| mask.to_layout(self.layout()))
+            .transpose()
+    }
+
+    fn visit_unmasked_segment(
         self,
         major: usize,
         missing: Option<SparseView<'_, bool, I, P>>,

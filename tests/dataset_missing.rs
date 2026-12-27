@@ -412,3 +412,48 @@ fn group_coverage_policies_apply_to_empty_and_partial_groups() {
     assert_eq!(dropped.masked().unwrap().get(0, 0).unwrap(), Some(3));
     assert_eq!(dropped.masked().unwrap().get(1, 0).unwrap(), Some(0));
 }
+
+#[test]
+fn mask_filter_merges_long_sparse_segments_in_both_layouts() {
+    let shape = Shape::new(3, 8192);
+    let source: Vec<_> = (0..8192)
+        .step_by(2)
+        .map(|col| (1, col, if col % 5 == 0 { 0_u32 } else { col + 1 }))
+        .collect();
+    let flags: Vec<_> = (0..8192)
+        .step_by(3)
+        .map(|col| (1, col, col % 4 != 0))
+        .collect();
+    let expected: Vec<_> = source
+        .iter()
+        .copied()
+        .filter(|&(_, col, _)| col % 3 != 0 || col % 4 == 0)
+        .collect();
+    let expected_sum: u64 = expected.iter().map(|&(_, _, value)| u64::from(value)).sum();
+    for layout in [Layout::Csr, Layout::Csc] {
+        let values = matrix(shape, layout, source.clone());
+        for mask_layout in [Layout::Csr, Layout::Csc] {
+            let mask = matrix(shape, mask_layout, flags.clone());
+            let filtered = values.view().exclude_mask(mask.view()).unwrap();
+            assert_eq!(filtered.view().layout(), layout);
+            assert_eq!(filtered.view().nnz(), expected.len());
+            assert!(
+                filtered
+                    .view()
+                    .entries()
+                    .eq(expected.iter().map(|&(row, col, value)| (
+                        u64::from(row),
+                        u64::from(col),
+                        value
+                    )))
+            );
+            let measured = MaskedMatrixView::new(values.view(), Some(mask.view())).unwrap();
+            assert_eq!(
+                measured.sums(Axis::Rows).unwrap(),
+                [Some(0), Some(expected_sum), Some(0)]
+            );
+            assert!(measured.get(1, 3).unwrap().is_none());
+            assert_eq!(measured.get(0, 3).unwrap(), Some(0));
+        }
+    }
+}

@@ -227,34 +227,10 @@ impl<'a, T: Value, I: Index, P: Index> MaskedMatrixView<'a, T, I, P> {
     /// Materializes measured values only, reusing the original sparse layout.
     /// None means every coordinate is measured and the original view suffices.
     pub(super) fn measured_matrix(&self) -> Result<Option<SparseMatrix<T, I, P>>, Error> {
-        if !self.missing.is_some_and(|mask| mask.data().contains(&true)) {
-            return Ok(None);
-        }
-        let view = self.matrix;
-        let mut offsets = crate::capacity(view.indptr().len())?;
-        let mut indices = Vec::new();
-        let mut values = Vec::new();
-        offsets.push(P::from_u64(0)?);
-        for major in 0..view.indptr().len() - 1 {
-            let (segment, data) = view.segment(major).expect("validated sparse segment");
-            for (&index, &value) in segment.iter().zip(data) {
-                let (row, col) = view.layout().order(major as u64, index.to_u64());
-                if !self.is_missing(row, col)? {
-                    indices.try_reserve(1).map_err(|_| Error::Allocation)?;
-                    values.try_reserve(1).map_err(|_| Error::Allocation)?;
-                    indices.push(index);
-                    values.push(value);
-                }
-            }
-            offsets.push(P::from_u64(values.len() as u64)?);
-        }
-        Ok(Some(SparseMatrix::new(
-            view.shape(),
-            view.layout(),
-            offsets,
-            indices,
-            values,
-        )?))
+        self.missing
+            .filter(|mask| mask.data().contains(&true))
+            .map(|mask| self.matrix.exclude_mask(mask))
+            .transpose()
     }
 
     pub fn get(&self, row: u64, col: u64) -> Result<Option<T>, Error> {
@@ -398,14 +374,9 @@ impl<'a, T: Value, I: Index, P: Index> MaskedMatrixView<'a, T, I, P> {
 
     fn visit_observed(
         &self,
-        mut visit: impl FnMut(u64, u64, T) -> Result<(), Error>,
+        visit: impl FnMut(u64, u64, T) -> Result<(), Error>,
     ) -> Result<(), Error> {
-        for (row, col, value) in self.matrix.entries() {
-            if !self.is_missing(row, col)? {
-                visit(row, col, value)?;
-            }
-        }
-        Ok(())
+        self.matrix.visit_unmasked_entries(self.missing, visit)
     }
 
     fn is_missing(&self, row: u64, col: u64) -> Result<bool, Error> {
