@@ -150,6 +150,39 @@ pub(super) fn read(
         )
         .map_err(backed_error)?;
         identity::bind(cli, &features, &obs)?;
+        if matches!(
+            cli.command,
+            Command::Pseudobulk {
+                bundle: Some(_),
+                ..
+            }
+        ) {
+            let types = access!(feature_types, &input.input, slot, cli.max_segments)
+                .map_err(backed_error)?;
+            let names = access!(
+                variable_field,
+                &input.input,
+                slot,
+                cli.max_segments,
+                &["gene_symbols", "gene_name"]
+            )
+            .map_err(backed_error)?;
+            if names.as_ref().is_some_and(|n| n.len() != features.len()) {
+                return Err("invalid variable symbol column".into());
+            }
+            let _ = input.feature_annotations.set(
+                features
+                    .iter()
+                    .enumerate()
+                    .map(|(i, id)| {
+                        (
+                            names.as_ref().map_or(id, |n| &n[i]).clone(),
+                            types.as_ref().map(|v| v[i].clone()).unwrap_or_default(),
+                        )
+                    })
+                    .collect(),
+            );
+        }
     }
     if let Command::Pseudobulk { labels, .. } = &cli.command {
         if matches!(cli.observations, Some(Direction::Columns)) {
@@ -310,7 +343,7 @@ pub(super) fn read(
                 grouped!(group_backed)
             }
             .map_err(backed_error)?;
-            save_backed_result(output, result, cli.max_segments)?;
+            with_matrix!(result,m=>grouping::save_result(cli,&design,output,m.view(),observations))?;
             return design.write(stdout);
         }
         if let Command::Spmm {

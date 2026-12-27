@@ -5,7 +5,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 pub(super) struct Design {
     pub groups: Vec<u64>,
     pub count: u64,
-    table: String,
+    pub table: String,
+    #[cfg(feature = "kira")]
+    pub annotations: BTreeMap<String, BTreeMap<String, std::collections::BTreeSet<String>>>,
 }
 impl Design {
     pub fn write(&self, writer: &mut impl Write) -> CliResult {
@@ -37,6 +39,8 @@ pub(super) fn resolve(cli: &Cli, n: u64) -> Result<Design, Box<dyn Error>> {
             groups: read_lines(groups, n)?,
             count: *group_count,
             table: String::new(),
+            #[cfg(feature = "kira")]
+            annotations: BTreeMap::new(),
         });
     };
     let ordered;
@@ -90,6 +94,11 @@ pub(super) fn resolve(cli: &Cli, n: u64) -> Result<Design, Box<dyn Error>> {
         .iter()
         .map(|name| index(name))
         .collect::<Result<Vec<_>, _>>()?;
+    #[cfg(feature = "kira")]
+    let mut annotations =
+        BTreeMap::<String, BTreeMap<String, std::collections::BTreeSet<String>>>::new();
+    #[cfg(feature = "kira")]
+    let mut identities = HashMap::new();
     let mut by_id = HashMap::new();
     let mut counts = BTreeMap::new();
     for line in lines {
@@ -111,6 +120,45 @@ pub(super) fn resolve(cli: &Cli, n: u64) -> Result<Design, Box<dyn Error>> {
             .map(|&i| row[i])
             .collect::<Vec<_>>()
             .join("\t");
+        #[cfg(feature = "kira")]
+        if matches!(
+            cli.command,
+            Command::Pseudobulk {
+                bundle: Some(_),
+                ..
+            }
+        ) {
+            let value = |name: &str| {
+                names
+                    .iter()
+                    .position(|s| *s == name)
+                    .map(|i| row[i].to_owned())
+            };
+            if let Some(sample) = value("sample_id") {
+                let identity = (
+                    value("donor_id").or_else(|| value("donor")),
+                    value("condition"),
+                );
+                if identities
+                    .insert(sample, identity.clone())
+                    .is_some_and(|old| old != identity)
+                {
+                    return Err("inconsistent donor or condition for a biological sample".into());
+                }
+            }
+            let attrs = annotations.entry(key.clone()).or_default();
+            for (name, v) in names.iter().zip(&row) {
+                if matches!(
+                    *name,
+                    "sample_id" | "donor_id" | "donor" | "condition" | "batch"
+                ) {
+                    attrs
+                        .entry(name.to_string())
+                        .or_default()
+                        .insert(v.to_string());
+                }
+            }
+        }
         *counts.entry(key.clone()).or_insert(0usize) += 1;
         if by_id.insert(id, key).is_some() || by_id.len() as u64 > n {
             return Err("duplicate or extra metadata key".into());
@@ -135,5 +183,29 @@ pub(super) fn resolve(cli: &Cli, n: u64) -> Result<Design, Box<dyn Error>> {
         groups,
         count: lookup.len() as u64,
         table,
+        #[cfg(feature = "kira")]
+        annotations,
     })
+}
+
+pub(super) fn save_result<T: CliValue + ExactCast + Sync, I: kira_matrix::Index + Sync>(
+    cli: &Cli,
+    _design: &Design,
+    output: &Output,
+    matrix: SparseView<'_, T, I>,
+    _axis: Direction,
+) -> CliResult {
+    if matrix.nnz() > cli.max_entries {
+        return Err("grouped output exceeds --max-entries".into());
+    }
+    #[cfg(feature = "kira")]
+    if let Command::Pseudobulk {
+        bundle: Some(bundle),
+        ..
+    } = &cli.command
+    {
+        let matrix = kira_matrix::observations_as_rows(matrix, _axis.into()).transpose();
+        return pseudobulk::publish(cli, _design, *bundle, matrix, &output.output);
+    }
+    save(output, matrix, cli.max_segments)
 }

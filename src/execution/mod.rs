@@ -93,6 +93,8 @@ mod identity;
 mod modalities;
 mod plan;
 #[cfg(feature = "kira")]
+mod pseudobulk;
+#[cfg(feature = "kira")]
 mod single_cell;
 use plan::{ExecutionPlan, validate_values};
 mod operators;

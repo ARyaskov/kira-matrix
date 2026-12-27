@@ -363,6 +363,34 @@ impl ExecutionPlan {
                 && matches!(cli.command, Command::Vstack(_) | Command::Hstack(_)))
             .then(|| window(cli, NonZeroUsize::new(65536).unwrap()))
         });
+        if let Command::Pseudobulk {
+            bundle: Some(bundle),
+            output,
+            ..
+        } = &cli.command
+        {
+            if !cfg!(feature = "kira") {
+                return Err("pseudobulk bundles require the kira build feature".into());
+            }
+            if input.missing_as_zero || input.treat_unmeasured_as_zero {
+                return Err("pseudobulk bundles require complete measurement coverage".into());
+            }
+            if *bundle == PseudobulkBundle::KiraScg && cli.input_state != Some(Scale::Counts) {
+                return Err("kira-scg requires integer counts".into());
+            }
+            if output.output.exists()
+                || output.storage.is_some()
+                || output.output_layer.is_some()
+                || output
+                    .output
+                    .extension()
+                    .is_some_and(|ext| ext == "h5ad" || ext == "zarr")
+            {
+                return Err(
+                    "choose a new bundle directory without storage or layer overrides".into(),
+                );
+            }
+        }
         let output = cli.command.output();
         let extension = output
             .and_then(|o| o.output.extension()?.to_str())

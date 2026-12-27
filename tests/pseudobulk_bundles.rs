@@ -1,0 +1,133 @@
+#![cfg(feature = "kira")]
+use kira_matrix::{
+    integration::{AssignmentUnit, CountBundle},
+    market::MarketMatrix,
+};
+use std::{fs, io::Read, process::Command};
+
+#[test]
+fn labelled_bundles_preserve_group_identity_coverage_units_and_exact_values() {
+    let d = tempfile::tempdir().unwrap();
+    let path = |name: &str| d.path().join(name);
+    fs::write(
+        path("features.tsv"),
+        "g2\tS\tGene Expression\ng1\tS\tGene Expression\ng3\tZ\tGene Expression\n",
+    )
+    .unwrap();
+    fs::write(path("barcodes.tsv"), "b\na\nc\n").unwrap();
+    fs::write(path("meta.tsv"),"barcode\tsample_id\tdonor_id\tcondition\na\ts1\td1\tcase\nc\ts2\td2\tcontrol\nb\ts1\td1\tcase\n").unwrap();
+    let run = |format: &str, state: &str, target: &str| {
+        Command::new(env!("CARGO_BIN_EXE_kira-matrix"))
+            .args(["pseudobulk", "--input"])
+            .arg(path("matrix.mtx"))
+            .args(["--bundle", format, "--input-state", state, "--metadata"])
+            .arg(path("meta.tsv"))
+            .arg("--output")
+            .arg(path(target))
+            .output()
+            .unwrap()
+    };
+    fs::write(path("matrix.mtx"),"%%MatrixMarket matrix coordinate integer general\n3 3 4\n1 1 9007199254740993\n1 2 2\n2 1 1\n3 3 7\n").unwrap();
+    for format in ["kira-scg", "kira-count"] {
+        let result = run(format, "counts", format);
+        assert!(result.status.success(), "{result:?}");
+        let root = path(format);
+        let design = fs::read_to_string(root.join("design.tsv")).unwrap();
+        assert!(design.contains("pseudobulk_1\ts1\td1\tcase\t\tfalse\t2\t9007199254740996"));
+        let mut coverage = String::new();
+        flate2::read::GzDecoder::new(fs::File::open(root.join("coverage.tsv.gz")).unwrap())
+            .read_to_string(&mut coverage)
+            .unwrap();
+        assert!(coverage.contains("pseudobulk_1\t2\t2\npseudobulk_2\t1\t1"));
+        assert!(root.join("provenance.json").is_file());
+        assert!(!run(format, "counts", format).status.success());
+        assert_eq!(fs::read_to_string(root.join("design.tsv")).unwrap(), design);
+    }
+    assert!(
+        fs::read_to_string(path("kira-scg/genes.tsv"))
+            .unwrap()
+            .contains("g2\tS\tGene Expression")
+    );
+    let bundle = CountBundle::read(&path("kira-count"), 8, 8).unwrap();
+    assert_eq!(bundle.features.ids(), ["g2", "g1", "g3"]);
+    assert_eq!(bundle.samples.ids(), ["pseudobulk_1", "pseudobulk_2"]);
+    let MarketMatrix::Unsigned(m) = bundle.matrix else {
+        panic!()
+    };
+    assert_eq!(m.view().get(0, 0).unwrap(), 9007199254740995);
+    assert_eq!(m.view().get(2, 1).unwrap(), 7);
+    assert_eq!(m.view().get(2, 0).unwrap(), 0);
+    fs::write(
+        path("matrix.mtx"),
+        "%%MatrixMarket matrix coordinate real general\n3 3 2\n1 1 2.5\n2 3 0.25\n",
+    )
+    .unwrap();
+    assert!(
+        !run("kira-scg", "fractional-counts", "invalid")
+            .status
+            .success()
+    );
+    assert!(!path("invalid").exists());
+    let result = run("kira-count", "fractional-counts", "weighted");
+    assert!(result.status.success(), "{result:?}");
+    let weighted = CountBundle::read(&path("weighted"), 8, 8).unwrap();
+    assert_eq!(weighted.unit, AssignmentUnit::Weighted);
+    let MarketMatrix::Real(m) = weighted.matrix else {
+        panic!()
+    };
+    assert_eq!(m.view().get(1, 1).unwrap(), 0.25);
+}
+
+#[test]
+fn pooling_is_explicit_and_failed_exports_leave_no_partial_files() {
+    let root = tempfile::tempdir().unwrap();
+    let file = |s: &str| root.path().join(s);
+    fs::write(
+        file("matrix.mtx"),
+        "%%MatrixMarket matrix coordinate integer general\n1 2 2\n1 1 3\n1 2 7\n",
+    )
+    .unwrap();
+    fs::write(file("features.tsv"), "g\tg\n").unwrap();
+    fs::write(file("barcodes.tsv"), "a\nb\n").unwrap();
+    let run = |flags: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_kira-matrix"))
+            .args(["pseudobulk", "--input"])
+            .arg(root.path())
+            .args([
+                "--input-state",
+                "counts",
+                "--bundle",
+                "kira-scg",
+                "--group-by",
+                "condition",
+                "--metadata",
+            ])
+            .arg(file("meta"))
+            .arg("--output")
+            .arg(file("bundle"))
+            .args(flags)
+            .output()
+            .unwrap()
+    };
+    fs::write(
+        file("meta"),
+        "barcode\tsample_id\tcondition\tdonor\na\tS1\tc\tA\nb\tS1\tc\tB\n",
+    )
+    .unwrap();
+    assert!(!run(&[]).status.success());
+    fs::write(
+        file("meta"),
+        "barcode\tsample_id\tcondition\na\tS1\tc\nb\tS2\tc\n",
+    )
+    .unwrap();
+    assert!(!run(&[]).status.success());
+    assert!(!file("bundle").exists());
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 4);
+    let result = run(&["--allow-mixed-samples"]);
+    assert!(result.status.success(), "{result:?}");
+    assert!(
+        fs::read_to_string(file("bundle/design.tsv"))
+            .unwrap()
+            .contains("\t2\t10\ttrue\tc\n")
+    );
+}

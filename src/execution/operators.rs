@@ -10,7 +10,7 @@ where
     T: ExactCast + CliValue + Sync,
     T::Sum: Arithmetic + ExactCast + CliValue + Value<Sum = T::Sum> + std::str::FromStr,
     I: kira_matrix::Index + Sync,
-    T::Sum: Send,
+    T::Sum: Send + Sync,
 {
     if matrix.nnz() > cli.max_entries {
         return Err("eager input exceeds --max-entries".into());
@@ -369,10 +369,12 @@ where
                 let exact = rows.group_rows_map(groups, group_count, None, |v| {
                     u64::from_numeric(v.numeric())
                 })?;
-                save(
+                grouping::save_result(
+                    cli,
+                    &design,
                     output,
                     kira_matrix::observations_as_rows(exact.view(), observations.into()),
-                    cli.max_segments,
+                    observations,
                 )?;
                 return design.write(stdout);
             }
@@ -380,7 +382,7 @@ where
                 Direction::Rows => matrix.group_rows(groups, group_count)?,
                 Direction::Columns => matrix.group_columns(groups, group_count)?,
             };
-            save(output, grouped.view(), cli.max_segments)?;
+            grouping::save_result(cli, &design, output, grouped.view(), observations)?;
             design.write(stdout)?;
         }
         Command::Add(binary) | Command::Subtract(binary) | Command::Multiply(binary) => {

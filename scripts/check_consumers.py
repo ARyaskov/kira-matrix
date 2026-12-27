@@ -122,6 +122,21 @@ def check_count(matrix_bin, peer, root):
             (1, 1): 2, (3, 2): 1
         }
         check_mtx(converted, (3, 2), field, expected)
+        design = root / f"groups-{field}.tsv"
+        design.write_text("barcode\tsample_id\n" + "".join(
+            f"{sample}\ts{i}\n" for i, sample in reversed(list(enumerate(columns)))))
+        result = root / f"regrouped-{field}"
+        invoke(matrix_bin, "pseudobulk", "--input", export, "--bundle", "kira-count",
+               "--input-state", "fractional-counts" if weighted else "counts",
+               "--metadata", design, "--output", result)
+        observed = json.loads((result / "metadata.json").read_text())
+        for key in ("schema_version", "shape", "rows", "columns", "value_units", "matrix_field"):
+            require(observed[key] == metadata[key], f"Count schema changed at {key}")
+        require(read_gzip(result / "features.tsv.gz") == read_gzip(export / "features.tsv.gz"),
+                "Count feature labels changed")
+        restored = root / f"restored-{field}.mtx"
+        invoke(matrix_bin, "convert", "--input", result, "--output", restored)
+        check_mtx(restored, (3, 2), field, expected)
 
 
 def check_scg(matrix_bin, peer, root):
@@ -149,7 +164,12 @@ def check_scg(matrix_bin, peer, root):
     require(design.stdout.splitlines()[1] == "0\tsample-1\t2", "KIRA group membership differs")
     # Both tools preserve genes on rows and replace the cell axis with groups.
     expected = {(1, 1): large + 2, (2, 1): 3, (3, 1): 11}
-    for result in (matrix, out / "counts.mtx"):
+    bundle = root / "matrix-scg"
+    invoke(matrix_bin, "pseudobulk", "--input", mex, "--input-state", "counts",
+           "--metadata", metadata, "--output", bundle, "--bundle", "kira-scg")
+    for table in ["genes.tsv", "samples.tsv", "design.tsv"]:
+        require(rows(bundle / table) == rows(out / table), f"SCG contract differs in {table}")
+    for result in (matrix, out / "counts.mtx", bundle / "counts.mtx"):
         check_mtx(result, (3, 1), "integer", expected)
 
 

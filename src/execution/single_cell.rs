@@ -11,10 +11,36 @@ pub(super) fn execute_import<T>(
 ) -> CliResult
 where
     T: Scalar + ExactCast + CliValue + Sync,
-    T::Sum: Arithmetic + ExactCast + CliValue + Value<Sum = T::Sum> + std::str::FromStr + Send,
+    T::Sum:
+        Arithmetic + ExactCast + CliValue + Value<Sum = T::Sum> + std::str::FromStr + Send + Sync,
 {
     let input = cli.command.input();
     let selection = input.feature_type.as_deref();
+    if matches!(
+        cli.command,
+        Command::Pseudobulk {
+            bundle: Some(_),
+            ..
+        }
+    ) {
+        let _ = input.feature_annotations.set(
+            data.metadata
+                .gene_symbols
+                .iter()
+                .enumerate()
+                .map(|(i, name)| {
+                    (
+                        name.clone(),
+                        data.metadata
+                            .feature_types
+                            .as_ref()
+                            .map(|k| k[i].clone())
+                            .unwrap_or_default(),
+                    )
+                })
+                .collect(),
+        );
+    }
     if identity::needed(cli) {
         if data.metadata.report.synthesized_gene_ids > 0
             && !input.positional

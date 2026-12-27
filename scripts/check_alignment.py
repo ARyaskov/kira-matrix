@@ -52,6 +52,15 @@ def exercise(directory, suffix):
     np.testing.assert_array_equal(join("--join", "outer", "--fill-policy", "zero"),
                                   [[1, 2, 3, 0], [6, 4, 0, 5]])
     check_annotated_result(directory, suffix, left, right)
+    meta = directory / "cells.tsv"
+    meta.write_text("barcode\tsample_id\n0\tS1\n")
+    for profile in ["kira-count", "kira-scg"]:
+        dest = directory / f"{profile}-{suffix[1:]}"
+        subprocess.run([sys.argv[1], "pseudobulk", "--input", left, "--input-state", "counts",
+                        "--block-entries", "1", "--bundle", profile, "--metadata", meta,
+                        "--output", dest], check=True, capture_output=True)
+        file = dest / ("counts.mtx" if profile == "kira-scg" else "matrix.mtx.gz")
+        np.testing.assert_array_equal(mmread(file, spmatrix=True).toarray(), [[1], [2], [3]])
     np.testing.assert_array_equal(join("--join", "positional"), [[1, 2, 3], [4, 5, 6]])
     join("--join", "outer", "--fill-policy", "zero", "--right-layer", "counts", fail=True)
     join("--join", "inner", "--left-state", "counts", "--right-state", "normalized", fail=True)

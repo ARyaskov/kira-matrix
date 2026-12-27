@@ -255,3 +255,53 @@ pub(super) fn complete(cli: &Cli, record: &mut Json) -> CliResult {
     }
     Ok(())
 }
+
+#[cfg(feature = "kira")]
+pub(super) fn bundle_record(cli: &Cli, stage: &Path, record: &mut Json) -> CliResult {
+    let input = cli.command.input();
+    record["build"] = build_identity();
+    record["features_sha256"] = json!(input.resolved_features.get().map(|ids| ordered(ids)));
+    record["observations_sha256"] =
+        json!(input.resolved_observations.get().map(|ids| ordered(ids)));
+    let mut inputs = BTreeMap::new();
+    if let Some(paths) = input.import_paths.get() {
+        for path in paths {
+            digest(path, &mut inputs)?;
+        }
+    } else {
+        if input.input.is_dir()
+            && stage
+                .canonicalize()?
+                .starts_with(input.input.canonicalize()?)
+        {
+            return Err("place the bundle outside the source dataset".into());
+        }
+        digest(&input.input, &mut inputs)?;
+    }
+    if let Command::Pseudobulk {
+        cell_ids, metadata, ..
+    } = &cli.command
+    {
+        for path in [
+            cell_ids.as_ref(),
+            input.feature_ids.as_ref(),
+            Some(metadata),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            digest(path, &mut inputs)?;
+        }
+    }
+    let mut files = BTreeMap::new();
+    for item in fs::read_dir(stage)? {
+        let path = item?.path();
+        files.insert(
+            path.file_name().unwrap().to_string_lossy().to_string(),
+            source_hash(&path)?,
+        );
+    }
+    record["sha256"] = json!(inputs);
+    record["output_sha256"] = json!(files);
+    Ok(())
+}

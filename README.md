@@ -119,3 +119,21 @@ does not roll back an already written matrix.
 Until a release includes `kira-scio` commit `f05ff66`, build with that checkout
 at `../kira-scio`. The published 0.4.0 reader omits zero-valued repeats from
 its duplicate report. Switch to the registry only when that test passes.
+
+### Labelled pseudobulk output
+
+With the `kira` feature, choose `pseudobulk --bundle kira-count` or
+`pseudobulk --bundle kira-scg` and pass a new directory to `--output`.
+Both profiles require a metadata TSV with `barcode` and `sample_id`. An
+unlabelled source also needs ordered `--cell-ids` and `--feature-ids`.
+The staged output always has features on rows and groups on columns. Read
+`design.tsv` to map each `pseudobulk_N` to its group, membership and donor.
+Pooling several biological samples requires `--allow-mixed-samples`. Such groups are marked as pooled. Only complete
+coverage is supported, with observed cell counts in `coverage.tsv.gz`.
+
+The kira-count schema uses gzip Matrix Market, single-column feature and
+sample lists and a schema 1 manifest. Weighted assignments remain real.
+The integer-only kira-scg profile emits `counts.mtx`, `samples.tsv`,
+`genes.tsv`, `design.tsv`, `summary.json` and `pipeline_step.json`.
+Both include source units and provenance. These profiles reproduce the
+tools’ exported matrix tables for downstream use.

@@ -256,6 +256,12 @@ pub enum Command {
     },
     /// Sum declared molecular or fractional counts by sample.
     Pseudobulk {
+        /// Publish an atomic labelled pseudobulk directory for a named KIRA schema.
+        #[arg(long, value_enum)]
+        bundle: Option<PseudobulkBundle>,
+        /// Permit a pseudobulk bundle group to pool several biological samples.
+        #[arg(long, requires = "bundle")]
+        allow_mixed_samples: bool,
         #[command(flatten)]
         output: Output,
         #[arg(long)]
@@ -307,6 +313,12 @@ pub enum Command {
         #[arg(long)]
         right_columns: usize,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum PseudobulkBundle {
+    KiraScg,
+    KiraCount,
 }
 
 #[derive(Args)]
@@ -555,6 +567,8 @@ pub struct Input {
     pub feature_ids: Option<PathBuf>,
     #[arg(skip)]
     pub resolved_features: std::sync::OnceLock<Vec<String>>,
+    #[arg(skip)]
+    pub feature_annotations: std::sync::OnceLock<Vec<(String, String)>>,
     #[arg(skip)]
     pub import_paths: std::sync::OnceLock<Vec<PathBuf>>,
     #[arg(skip)]
