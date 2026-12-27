@@ -57,22 +57,43 @@ pub struct Running {
     origin: f64,
     mean_offset: f64,
     m2: f64,
+    scale: f64,
     min: f64,
     max: f64,
 }
 
 impl Running {
     pub fn observe(&mut self, value: f64) {
+        if self.stored == 0 {
+            self.scale = 1.0;
+        }
         self.stored += 1;
         self.nonzero += u64::from(value != 0.0);
+
+        // Keep ordinary arithmetic unchanged. Larger magnitudes use a power
+        // of two so the rescaling preserves representable differences.
+        // Below 1e140, even squaring a worst-case difference and summing
+        // u64::MAX terms cannot overflow.
+        if value.abs() > 1e140 && value.abs() > self.scale {
+            const EXPONENT_MASK: u64 = 0x7ff0_0000_0000_0000;
+            let scale = f64::from_bits(value.abs().to_bits() & EXPONENT_MASK);
+            if scale > self.scale {
+                let ratio = self.scale / scale;
+                self.origin *= ratio;
+                self.mean_offset *= ratio;
+                self.m2 = (self.m2 * ratio) * ratio;
+                self.scale = scale;
+            }
+        }
+        let scaled = value / self.scale;
         if self.stored == 1 {
-            self.origin = value;
+            self.origin = scaled;
             self.min = value;
             self.max = value;
         } else {
             // Keep the fractional part of the mean when large values differ
             // by only a few units in the last place.
-            let shifted = value - self.origin;
+            let shifted = scaled - self.origin;
             let delta = shifted - self.mean_offset;
             self.mean_offset += delta / self.stored as f64;
             self.m2 += delta * (shifted - self.mean_offset);
@@ -102,7 +123,7 @@ impl Running {
             ))?;
         let weight = self.stored as f64 / count as f64;
         let stored_mean = self.origin + self.mean_offset;
-        let mean = stored_mean * weight;
+        let mean = (stored_mean * weight) * self.scale;
         let m2 = if zeros == 0 {
             self.m2
         } else {
@@ -116,7 +137,13 @@ impl Running {
         result.variance = count
             .checked_sub(ddof)
             .filter(|&n| n != 0)
-            .map(|n| m2.max(0.0) / n as f64);
+            .map(|n| ((m2.max(0.0) / n as f64) * self.scale) * self.scale);
+        if result
+            .variance
+            .is_some_and(|variance| !variance.is_finite())
+        {
+            return Err(Error::Overflow("statistical variance"));
+        }
         result.min = Some(if zeros == 0 {
             self.min
         } else {

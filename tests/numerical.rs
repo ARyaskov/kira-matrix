@@ -289,3 +289,60 @@ fn generated_sparse_products_match_an_independent_dense_oracle() {
         }
     }
 }
+
+#[test]
+fn moments_scale_accumulation_when_variance_fits_but_sum_of_squares_overflows() {
+    for keep_zeros in [false, true] {
+        let records = (0..100_u32)
+            .filter_map(|col| {
+                if col % 2 == 1 {
+                    Some((0_u32, col, 1e154_f64))
+                } else if keep_zeros {
+                    Some((0, col, 0.0))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let matrix = kira_matrix::CooMatrix::new(kira_matrix::Shape::new(1, 100), records)
+            .unwrap()
+            .compress(
+                kira_matrix::Layout::Csr,
+                kira_matrix::DuplicatePolicy::Reject,
+                kira_matrix::ZeroPolicy::Keep,
+            )
+            .unwrap();
+        for ddof in [0, 1] {
+            let per_row = matrix
+                .view()
+                .moments(kira_matrix::Axis::Rows, ddof)
+                .unwrap();
+            let result = per_row[0];
+            let expected = 2.5e307 * (100.0 / (100 - ddof) as f64);
+            assert_eq!(result.count, 100);
+            assert_eq!(result.nonzero, 50);
+            assert_eq!(result.stored, if keep_zeros { 100 } else { 50 });
+            assert!((result.mean.unwrap() / 5e153 - 1.0).abs() < 1e-14);
+            assert!((result.variance.unwrap() / expected - 1.0).abs() < 1e-14);
+        }
+    }
+}
+
+#[test]
+fn moments_distinguish_undefined_from_unrepresentable_variance() {
+    let matrix = kira_matrix::CooMatrix::new(
+        kira_matrix::Shape::new(1, 2),
+        vec![(0_u32, 0, f64::MAX), (0, 1, -f64::MAX)],
+    )
+    .unwrap()
+    .compress(
+        kira_matrix::Layout::Csc,
+        kira_matrix::DuplicatePolicy::Reject,
+        kira_matrix::ZeroPolicy::Keep,
+    )
+    .unwrap();
+    let without_variance = matrix.view().moments(kira_matrix::Axis::Rows, 2).unwrap();
+    assert_eq!(without_variance[0].mean, Some(0.0));
+    assert_eq!(without_variance[0].variance, None);
+    assert!(matrix.view().moments(kira_matrix::Axis::Rows, 0).is_err());
+}
