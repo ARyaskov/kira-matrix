@@ -13,7 +13,8 @@ from scipy.io import mmread, mmwrite
 
 
 def decomposition(binary, source, command, observations, rank=None, oversampling=None,
-                  iterations=None, seed=None, tolerance=None):
+                  iterations=None, seed=None, tolerance=None, fixed_iterations=False,
+                  allow_unconverged=False):
     flags = [
         binary, command, "--input", source, "--observations", observations, "--vectors",
     ]
@@ -26,6 +27,10 @@ def decomposition(binary, source, command, observations, rank=None, oversampling
     ]:
         if value is not None:
             flags.extend([f"--{name}", str(value)])
+    if fixed_iterations:
+        flags.extend(["--max-power-iterations", str(iterations)])
+    if allow_unconverged:
+        flags.append("--allow-unconverged")
     if command == "lsi":
         flags.extend(["--input-state", "counts"])
     completed = subprocess.run(flags, check=True, capture_output=True, text=True)
@@ -51,7 +56,7 @@ def compare(binary, directory, command, matrix, ranks, oversampling, iterations,
         mmwrite(source, stored, field="real", precision=17)
         for rank in ranks:
             assert rank + oversampling < min(matrix.shape)
-            for seed in [0, 137]:
+            for seed in [0, 137, 2**64 - 1]:
                 records = decomposition(
                     binary, source, command, observations, rank, oversampling, iterations, seed, 1e-7
                 )
@@ -107,7 +112,11 @@ def compare_defaults(binary, directory, command, matrix, label, strict, iteratio
     for observations, stored in [("rows", matrix), ("columns", matrix.T)]:
         mmwrite(source, stored, field="integer" if command == "lsi" else "real", precision=17)
         for iterations in [None, 0, 1, 2, 4, 8, 16] if iteration_sweep else [None]:
-            records = decomposition(binary, source, command, observations, iterations=iterations)
+            records = decomposition(
+                binary, source, command, observations, iterations=iterations,
+                fixed_iterations=iterations is not None,
+                allow_unconverged=iterations is not None or not strict,
+            )
             actual = np.asarray(records["singular_value"]).ravel()
             left = np.asarray(records["left"])
             right = np.asarray(records["right"])
@@ -137,9 +146,11 @@ def compare_defaults(binary, directory, command, matrix, label, strict, iteratio
                 assert error < 1e-8, (label, command, error)
                 assert max(angles) < 1e-7, (label, command, angles)
                 assert abs(excess) < 1e-8, (label, command, excess)
-            label_iterations = "default" if iterations is None else str(iterations)
+            label_iterations = "adaptive" if iterations is None else str(iterations)
+            used_iterations = records["power_iterations"][0]
             print(
-                f"{label} {command} shape={matrix.shape} {observations=} iterations={label_iterations} "
+                f"{label} {command} shape={matrix.shape} {observations=} "
+                f"iteration_setting={label_iterations} {used_iterations=} "
                 f"converged={records['converged'][0]} relative_singular_error={error:.3g} "
                 f"maximum_principal_angle_sine={max(angles):.3g} "
                 f"relative_residual={relative_residual:.3g} relative_excess_reconstruction_error={excess:.3g}"
@@ -183,6 +194,100 @@ def synthetic_matrix():
     return (left @ sparse.diags(spectrum) @ right.T).tocsr()
 
 
+def compare_rank_deficient(binary, directory):
+    # Both nonzero directions sum to zero so centering preserves the rank.
+    left = np.array([[1., 0.], [-1., 0.], [0., 1.], [0., -1.], [0., 0.], [0., 0.]])
+    right = np.array([[3., 0.], [4., 0.], [0., -2.], [0., 1.], [0., 0.]])
+    matrix = left @ right.T
+    source = directory / "rank-deficient.mtx"
+    exact_left, exact_singular, exact_right = np.linalg.svd(matrix, full_matrices=False)
+    rank = 4
+    for observations, data in [("rows", matrix), ("columns", matrix.T)]:
+        mmwrite(source, sparse.csr_matrix(data), field="real", precision=17)
+        for command in ["pca", "svd"]:
+            for seed in [0, 137, 2**64 - 1]:
+                report = decomposition(
+                    binary, source, command, observations, rank=rank, oversampling=0, seed=seed,
+                )
+                assert report["converged"] == ["true"]
+                singular = np.asarray(report["singular_value"]).ravel()
+                u = np.asarray(report["left"])
+                v = np.asarray(report["right"])
+                assert singular.shape == (rank,)
+                np.testing.assert_allclose(singular, exact_singular[:rank], atol=1e-12)
+                np.testing.assert_allclose((u * singular) @ v.T, matrix, atol=1e-12)
+                np.testing.assert_allclose(matrix @ v[:, 2:], 0, atol=1e-12)
+                np.testing.assert_allclose(matrix.T @ u[:, 2:], 0, atol=1e-12)
+                for found, expected in [(u, exact_left), (v, exact_right.T)]:
+                    np.testing.assert_allclose(found.T @ found, np.eye(rank), atol=1e-12)
+                    top = found[:, :2]
+                    reference = expected[:, :2]
+                    np.testing.assert_allclose(top @ top.T, reference @ reference.T, atol=1e-12)
+    print("rank-deficient PCA and SVD matched the nonzero projector and the null-space equations")
+
+
+def compare_projection_batches(binary, directory):
+    reference = np.array([[17, 0, 2], [3, 10, 0], [0, 9, 5], [13, 0, 0], [2, 2, 8]])
+    query = np.array([[3, 0, 2], [0, 0, 0], [0, 1, 1], [0, 3, 0], [2, 1, 0]])
+    features = directory / "feature-ids.txt"
+    features.write_text("feature-a\nfeature-b\nfeature-c\n", encoding="utf-8")
+    reference_path = directory / "reference.mtx"
+    query_path = directory / "query.mtx"
+    mmwrite(reference_path, sparse.csr_matrix(reference), field="integer")
+
+    def args(state, path, orientation, model):
+        return [
+            "--input", path, "--observations", orientation, "--input-state", state,
+            "--feature-ids", features, "--model", model, "--annotation-release", "test-reference",
+            "--model-feature-type", "test-feature",
+        ]
+
+    def project(state, values, orientation, model):
+        stored = values if orientation == "rows" else values.T
+        mmwrite(query_path, sparse.csr_matrix(stored), field="integer")
+        result = subprocess.run(
+            [binary, "project", *args(state, query_path, orientation, model)],
+            check=True, capture_output=True, text=True,
+        )
+        records = np.loadtxt(result.stdout.splitlines(), delimiter="\t", ndmin=2)
+        np.testing.assert_array_equal(records[:, 0], np.arange(len(values)))
+        return records[:, 1:]
+
+    for command, state in [("pca", "normalized"), ("lsi", "counts")]:
+        model = directory / f"{command}.kmp"
+        subprocess.run(
+            [binary, f"fit-{command}", *args(state, reference_path, "rows", model), "--rank", "2"],
+            check=True, capture_output=True, text=True,
+        )
+        if command == "pca":
+            centers = reference.mean(axis=0)
+            fitted = reference - centers
+            transformed = query - centers
+        else:
+            fitted = independently_weight_counts(reference)
+            weights = 10_000 * (
+                1 + np.log((1 + len(reference)) / (1 + np.count_nonzero(reference, axis=0)))
+            )
+            totals = query.sum(axis=1, keepdims=True)
+            transformed = np.divide(
+                query, totals, out=np.zeros_like(query, dtype=np.float64), where=totals > 0,
+            ) * weights
+        _, _, basis = np.linalg.svd(fitted, full_matrices=False)
+        target = transformed @ basis[:2].T
+        observed = project(state, query, "rows", model)
+        # Compare rotation- and sign-invariant scores against independent decomposition.
+        np.testing.assert_allclose(
+            observed @ observed.T, target @ target.T,
+            rtol=2e-12, atol=2e-12 * np.max(np.abs(target))**2,
+        )
+        np.testing.assert_allclose(
+            project(state, query, "columns", model), observed, rtol=1e-12, atol=1e-12,
+        )
+        separate = np.concatenate([project(state, row[None, :], "rows", model) for row in query])
+        np.testing.assert_allclose(separate, observed, rtol=1e-12, atol=1e-12)
+        print(f"{command.upper()} projection matched NumPy scores and single-observation batches")
+
+
 def pbmc_subset(path):
     with path.open("rb") as raw:
         print(f"PBMC input={path} sha256={file_digest(raw, 'sha256').hexdigest()}")
@@ -215,6 +320,8 @@ def main():
         directory = Path(scratch)
         binary = args.binary.resolve()
         matrix = synthetic_matrix()
+        compare_rank_deficient(binary, directory)
+        compare_projection_batches(binary, directory)
         for command in ["svd", "pca"]:
             compare_defaults(binary, directory, command, controlled_defaults(), "well-separated", True)
             compare_defaults(binary, directory, command, matrix, "near-degenerate", False,

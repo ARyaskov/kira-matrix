@@ -17,7 +17,11 @@ repeated leading singular value and compares against NumPy's dense SVD.
 The sketch width is smaller than either matrix dimension. The check compares
 singular values, explained variance, forward and adjoint residuals, and the
 largest sine of the principal angles for both singular subspaces. It uses
-two seeds and exercises both observation orientations.
+three seeds and exercises both observation orientations. Rank-deficient
+controls compare the nonzero projector and verify that the remaining
+vectors are in the appropriate null spaces. PCA and LSI projection scores
+are compared against NumPy for both observation orientations and for
+individual observations within a batch.
 
 ```sh
 python scripts/check_decomposition.py target/release/kira-matrix
@@ -36,16 +40,19 @@ returned singular value. The reported per-component relative residual
 uses the same roundoff allowance as a denominator floor. The flag also
 checks the left and right Gram errors against the requested tolerance with
 a rank-dependent roundoff floor. These checks characterize the returned
-triplets. The reference comparisons additionally test accuracy of the
-leading spectrum and subspace.
+triplets. An exact triplet from outside the leading subspace can also
+satisfy both checks. Estimating the leading subspace depends on the
+spectral gap, sketch width and seed. The reference comparisons separately
+test the leading singular values and projectors.
 
 The same script exercises the CLI without decomposition tuning flags for
 PCA, SVD and LSI. The separated-spectrum controls require accurate leading
 singular values and vectors. Weak-gap and optional PBMC cases report singular
 value error, principal angle sines, residuals, reconstruction error and
-convergence so a weak default approximation remains visible. Pass
-`--iteration-sweep` to compare the latter cases with 0, 1, 2, 4, 8 and 16
-power iterations. The LSI example is a synthetic count control.
+convergence. These cases let the CLI emit the final approximation for
+comparison if adaptive iteration reaches its bound. Pass
+`--iteration-sweep` to add fixed runs at 0, 1, 2, 4, 8 and 16 power
+iterations. The LSI example is a synthetic count control.
 
 ## TF-IDF profiles
 

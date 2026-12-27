@@ -341,3 +341,61 @@ fn pca_preserves_subunit_centered_values_at_large_offsets() {
         }
     }
 }
+
+#[test]
+fn rank_deficient_sketch_recovers_the_nonzero_projector_and_null_vectors() {
+    let matrix = matrix(
+        Shape::new(6, 5),
+        vec![
+            (0, 0, 3.0),
+            (0, 1, 4.0),
+            (1, 0, -3.0),
+            (1, 1, -4.0),
+            (2, 2, -2.0),
+            (2, 3, 1.0),
+            (3, 2, 2.0),
+            (3, 3, -1.0),
+        ],
+    );
+    let leading_projector = [
+        [0.36, 0.48, 0.0, 0.0, 0.0],
+        [0.48, 0.64, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.8, -0.4, 0.0],
+        [0.0, 0.0, -0.4, 0.2, 0.0],
+        [0.0, 0.0, 0.0, 0.0, 0.0],
+    ];
+    let rank = 4;
+    for seed in [0, 137, u64::MAX] {
+        let factor = truncated_svd(
+            &matrix.view(),
+            SvdOptions {
+                rank,
+                oversampling: 0,
+                seed,
+                ..SvdOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(factor.converged);
+        for (&singular, expected) in
+            factor
+                .singular_values
+                .iter()
+                .zip([50.0_f64.sqrt(), 10.0_f64.sqrt(), 0.0, 0.0])
+        {
+            assert!((singular - expected).abs() < 1e-12);
+        }
+        for (i, row) in leading_projector.iter().enumerate() {
+            for (j, expected) in row.iter().enumerate() {
+                let actual: f64 = (0..2)
+                    .map(|k| factor.right[i * rank + k] * factor.right[j * rank + k])
+                    .sum();
+                assert!((actual - expected).abs() < 1e-12, "seed {seed}, ({i}, {j})");
+            }
+        }
+        for k in 2..rank {
+            assert!((3.0 * factor.right[k] + 4.0 * factor.right[rank + k]).abs() < 1e-12);
+            assert!((-2.0 * factor.right[2 * rank + k] + factor.right[3 * rank + k]).abs() < 1e-12);
+        }
+    }
+}
