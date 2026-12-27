@@ -494,3 +494,48 @@ fn fused_operations_share_logarithm_state_checks() {
         assert!(result.status.success(), "{result:?}");
     }
 }
+
+#[test]
+fn shared_cache_uses_embedded_keys_for_metadata_and_pseudobulk() {
+    use kira_matrix::integration::kira_shared_sc_cache::{
+        SharedCacheWriteInput, write_shared_cache,
+    };
+    let d = tempfile::tempdir().unwrap();
+    let cache = d.path().join("kira-organelle.bin");
+    write_shared_cache(
+        &cache,
+        &SharedCacheWriteInput {
+            genes: &["g2".into(), "g1".into()],
+            barcodes: &["B".into(), "A".into()],
+            col_ptr: &[0, 1, 2],
+            row_idx: &[1, 0],
+            values_u32: &[7, 3],
+        },
+    )
+    .unwrap();
+    assert_eq!(run(&cache, &["obs"]).stdout, b"\"B\"\n\"A\"\n");
+    assert_eq!(run(&cache, &["var"]).stdout, b"\"g2\"\n\"g1\"\n");
+    let meta = d.path().join("design.tsv");
+    fs::write(&meta, "sample_id\tbarcode\nx\tA\ny\tB\n").unwrap();
+    let out = d.path().join("out.mtx");
+    let pairs = d.path().join("keys");
+    let mut args = vec![
+        "pseudobulk",
+        "--input-state",
+        "counts",
+        "--metadata",
+        meta.to_str().unwrap(),
+        "--output",
+        out.to_str().unwrap(),
+    ];
+    let result = run(&cache, &args);
+    assert!(result.status.success(), "{:?}", result.stderr);
+    let expected = fs::read_to_string(&out).unwrap();
+    assert!(expected.contains("1 1 3\n") && expected.contains("2 2 7\n"));
+    args.extend(["--cell-ids", pairs.to_str().unwrap(), "--sample-key"]);
+    fs::write(&pairs, "x\tA\ny\tB\n").unwrap();
+    assert!(!run(&cache, &args).status.success());
+    fs::write(&pairs, "y\tB\nx\tA\n").unwrap();
+    assert!(run(&cache, &args).status.success());
+    assert_eq!(fs::read_to_string(out).unwrap(), expected);
+}

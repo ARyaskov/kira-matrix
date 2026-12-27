@@ -225,6 +225,7 @@ fn dispatch(cli: &Cli, plan: &ExecutionPlan, stdout: &mut impl Write) -> CliResu
                 | InputFormat::ScioF64
                 | InputFormat::ScioU64
                 | InputFormat::KiraCount
+                | InputFormat::KiraCache
         ) && matches!(cli.command, Command::Obs(_) | Command::Var(_)))
     {
         return Err("this metadata command requires AnnData H5AD or Zarr input".into());
@@ -392,6 +393,25 @@ fn dispatch(cli: &Cli, plan: &ExecutionPlan, stdout: &mut impl Write) -> CliResu
         InputFormat::KiraCache => {
             use kira_matrix::integration::{kira_shared_sc_cache::mmap_shared_cache, shared_cache};
             let mapping = mmap_shared_cache(&input.input)?;
+            if matches!(cli.command, Command::Obs(_) | Command::Var(_)) {
+                let axis = if matches!(cli.command, Command::Obs(_)) {
+                    &mapping.barcodes
+                } else {
+                    &mapping.genes
+                };
+                for id in axis {
+                    writeln!(stdout, "{id:?}")?;
+                }
+                return Ok(());
+            }
+            if let Command::Pseudobulk { labels, .. } = &cli.command {
+                if matches!(cli.observations, Some(Direction::Rows)) {
+                    return Err("cache barcodes are on columns".into());
+                }
+                labels
+                    .set(mapping.barcodes.clone())
+                    .map_err(|_| "duplicate barcode assignment")?;
+            }
             execute(
                 cli,
                 shared_cache(&mapping)?,
