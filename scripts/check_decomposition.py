@@ -90,7 +90,7 @@ def compare(binary, directory, command, matrix, ranks, oversampling, iterations,
 def independently_weight_counts(matrix):
     row_sums = matrix.sum(axis=1, keepdims=True)
     frequencies = np.count_nonzero(matrix, axis=0)
-    tf = np.divide(matrix, row_sums, out=np.zeros_like(matrix), where=row_sums > 0)
+    tf = np.divide(matrix, row_sums, out=np.zeros_like(matrix, dtype=np.float64), where=row_sums > 0)
     idf = 1 + np.log((1 + matrix.shape[0]) / (1 + frequencies))
     return tf * idf * 10_000
 
