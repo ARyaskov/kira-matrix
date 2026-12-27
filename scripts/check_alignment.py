@@ -86,6 +86,16 @@ def check_annotated_result(directory, suffix, left, right):
     assert list(data.var_names) == ["a", "b", "d", "c"]
     assert list(data.obs["kira_original_id"]) == ["0", "0"]
     assert list(data.obs["kira_source"]) == ["left", "right"]
+    if suffix == ".h5ad":
+        for reader in ("scio-u64", "scio-f32", "scio-f64"):
+            target = directory / f"{reader}.mtx"
+            command = [sys.argv[1], "normalize", "--input", out, "--input-format", reader,
+                       "--input-state", "counts", "--target-sum", "10000", "--output", target]
+            refused = subprocess.run(command, capture_output=True)
+            assert refused.returncode and b"unavailable measurements" in refused.stderr
+            assert not target.exists()
+            subprocess.run([*command, "--treat-unmeasured-as-zero"], check=True)
+            np.testing.assert_allclose(mmread(target, spmatrix=True).toarray().sum(axis=0), [10000, 10000])
     metadata = data.uns["kira_concat"]
     assert metadata["fill_policy"] == "missing" and metadata["stacked_axis"] == "obs"
     np.testing.assert_array_equal(metadata["left"], [True, True, True, False])

@@ -40,6 +40,20 @@ pub(super) fn check_missing_coverage(cli: &Cli, format: InputFormat) -> CliResul
         return Ok(());
     }
 
+    // The chosen numeric reader does not change what the container records.
+    #[cfg(feature = "hdf5")]
+    let format = if matches!(
+        format,
+        InputFormat::ScioU64 | InputFormat::ScioF32 | InputFormat::ScioF64
+    ) {
+        use kira_matrix::integration::kira_scio::{DetectedFormat, Reader};
+        match Reader::new(&input.input).detected_format()? {
+            DetectedFormat::H5ad => InputFormat::H5ad,
+            _ => format,
+        }
+    } else {
+        format
+    };
     let mut missing = has_missing(format, &input.input).map_err(backed_error)?;
     if let Command::Vstack(stack) | Command::Hstack(stack) = &cli.command {
         missing |= has_missing(format, &stack.right).map_err(backed_error)?;
