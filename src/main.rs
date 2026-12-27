@@ -716,6 +716,11 @@ fn run(cli: &Cli, stdout: &mut impl Write) -> CliResult {
             macro_rules! read {
                 ($ty:ty) => {{
                     let data = reader.read_typed::<$ty>()?;
+                    if cli.command.reject_duplicates()
+                        && data.metadata.report.merged_duplicates != 0
+                    {
+                        return Err("duplicate coordinates in single-cell input".into());
+                    }
                     execute(cli, scio(&data.matrix)?, "genes-by-cells", stdout)
                 }};
             }

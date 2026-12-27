@@ -103,3 +103,38 @@ fn exact_counts_do_not_pass_through_float() {
             .success()
     );
 }
+#[test]
+fn strict_duplicate_policy_precedes_output() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("matrix.mtx");
+    let out = d.path().join("output.mtx");
+    fs::write(
+        &p,
+        "%%MatrixMarket matrix coordinate integer general\n1 1 2\n1 1 3\n1 1 7\n",
+    )
+    .unwrap();
+    for format in ["scio-f32", "scio-u64", "scio-f64", "matrix-market"] {
+        assert_eq!(run(&p, &["sum", "--input-format", format]).stdout, b"10\n");
+        for result in [
+            run(&p, &["validate", "--input-format", format]),
+            run(
+                &p,
+                &[
+                    "convert",
+                    "--input-format",
+                    format,
+                    "--reject-duplicates",
+                    "--output",
+                    out.to_str().unwrap(),
+                ],
+            ),
+        ] {
+            assert!(!result.status.success());
+            assert!(
+                String::from_utf8_lossy(&result.stderr).contains("duplicate"),
+                "{result:?}"
+            );
+            assert!(!out.exists());
+        }
+    }
+}
