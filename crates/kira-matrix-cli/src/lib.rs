@@ -16,6 +16,9 @@ pub fn parse(version: &'static str) -> Cli {
     about = "Typed sparse numerical matrix operations for the KIRA ecosystem"
 )]
 pub struct Cli {
+    /// Observation axis. Defaults to columns for KIRA and scio, rows otherwise.
+    #[arg(long, global = true, value_enum)]
+    pub observations: Option<Direction>,
     #[arg(long, global = true, default_value_t = 10_000_000)]
     pub max_entries: usize,
     #[arg(long, global = true, default_value_t = 10_000_000)]
@@ -159,7 +162,7 @@ pub enum Command {
     },
     /// Compute the median for each axis label.
     Median(MomentQuery),
-    /// Scale each nonnegative row to the requested total.
+    /// Scale each nonnegative observation to the requested total.
     Normalize {
         #[command(flatten)]
         output: Output,
@@ -168,7 +171,7 @@ pub enum Command {
     },
     /// Apply log(1 + x) to stored values.
     Log1p(Output),
-    /// Apply native KIRA TF-IDF with observations on rows.
+    /// Apply native KIRA TF-IDF along the observation axis.
     Tfidf {
         #[command(flatten)]
         output: Output,
@@ -191,7 +194,7 @@ pub enum Command {
     },
     /// Apply square root to stored values.
     Sqrt(Output),
-    /// Sum rows by zero-based group ID.
+    /// Sum observations by zero-based group ID.
     #[command(visible_aliases = ["groupby", "pseudobulk"])]
     Aggregate {
         #[command(flatten)]
@@ -256,8 +259,7 @@ pub struct Decompose {
     pub tolerance: f64,
     #[arg(long, default_value_t = 1 << 30)]
     pub memory_bytes: usize,
-    #[arg(long, value_enum, default_value_t = Direction::Rows)]
-    pub observations: Direction,
+
     /// Include the left and right vector panels in the report.
     #[arg(long)]
     pub vectors: bool,

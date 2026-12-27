@@ -236,7 +236,7 @@ impl<T: Value> Backing<'_, T> {
     pub fn normalize_rows(
         &self,
         mut output: impl Write,
-        target: f64,
+        (axis, target): (Axis, f64),
         block: NonZeroUsize,
         max_axis: usize,
         layout: Option<Layout>,
@@ -256,21 +256,21 @@ impl<T: Value> Backing<'_, T> {
             )
             .into());
         }
-        let rows =
-            usize::try_from(self.shape.rows).map_err(|_| Error::Overflow("backed row count"))?;
+        let rows = usize::try_from(axis.order(self.shape.rows, self.shape.cols).0)
+            .map_err(|_| Error::Overflow("backed row count"))?;
         if rows > max_axis {
-            return Err(Error::LimitExceeded("backed normalization rows").into());
+            return Err(Error::LimitExceeded("backed normalization axis").into());
         }
         let mut totals = filled(rows, 0.0)?;
         let major = self.layout.major_len(self.shape)?;
-        self.visit(0..major, block, |row, _, value| {
+        self.visit(0..major, block, |row, col, value| {
             let value = value.exact_f64()?;
             if value < 0.0 {
                 return Err(
                     Error::InvalidValue("normalization requires nonnegative values").into(),
                 );
             }
-            let total = &mut totals[row as usize];
+            let total = &mut totals[axis.order(row, col).0 as usize];
             *total = Value::add(*total, value)?;
             Ok(())
         })?;
@@ -281,7 +281,7 @@ impl<T: Value> Backing<'_, T> {
             self.shape.rows, self.shape.cols, self.stored
         )?;
         self.visit(0..major, block, |row, col, value| {
-            let total = totals[row as usize];
+            let total = totals[axis.order(row, col).0 as usize];
             let normalized = if total == 0.0 {
                 0.0
             } else {
@@ -454,14 +454,16 @@ impl<T: Value> Backing<'_, T> {
         )
     }
 
-    pub fn group_rows(
+    pub fn group(
         &self,
+        axis: Axis,
         groups: &[u64],
         group_count: u64,
         block: NonZeroUsize,
         max_entries: usize,
     ) -> Result<SparseMatrix<T::Sum, u64>, BackedError> {
-        if groups.len() as u64 != self.shape.rows || groups.iter().any(|&id| id >= group_count) {
+        let (size, other) = axis.order(self.shape.rows, self.shape.cols);
+        if groups.len() as u64 != size || groups.iter().any(|&id| id >= group_count) {
             return Err(Error::InvalidStructure("expected one valid group ID per row").into());
         }
         let mut sums = HashMap::<(u64, u64), T::Sum>::new();
@@ -469,7 +471,8 @@ impl<T: Value> Backing<'_, T> {
             0..self.layout.major_len(self.shape)?,
             block,
             |row, col, value| {
-                let key = (groups[row as usize], col);
+                let (major, minor) = axis.order(row, col);
+                let key = axis.order(groups[major as usize], minor);
                 if let Some(sum) = sums.get_mut(&key) {
                     *sum = sum.add(value.widen())?;
                 } else if !value.is_zero() {
@@ -487,13 +490,16 @@ impl<T: Value> Backing<'_, T> {
             sums.into_iter()
                 .filter_map(|((row, col), value)| (!value.is_zero()).then_some((row, col, value))),
         );
-        Ok(
-            CooMatrix::new(Shape::new(group_count, self.shape.cols), entries)?.compress(
-                Layout::Csr,
-                DuplicatePolicy::Reject,
-                ZeroPolicy::Keep,
-            )?,
-        )
+        let (rows, cols) = axis.order(group_count, other);
+        Ok(CooMatrix::new(Shape::new(rows, cols), entries)?.compress(
+            if axis == Axis::Rows {
+                Layout::Csr
+            } else {
+                Layout::Csc
+            },
+            DuplicatePolicy::Reject,
+            ZeroPolicy::Keep,
+        )?)
     }
 
     pub fn spmm(

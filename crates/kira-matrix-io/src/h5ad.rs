@@ -216,7 +216,7 @@ pub fn normalize_backed(
     slot: MatrixSlot<'_>,
     limits: H5adLimits,
     writer: impl std::io::Write,
-    target: f64,
+    target: (Axis, f64),
     block: NonZeroUsize,
     layout: Option<Layout>,
 ) -> Result<(), BackedError> {
@@ -298,10 +298,11 @@ pub fn select_backed(
 }
 
 /// Groups source rows by ID, retaining a capped sparse accumulator.
-pub fn group_rows_backed(
+pub fn group_backed(
     path: &Path,
     slot: MatrixSlot<'_>,
     limits: H5adLimits,
+    axis: Axis,
     groups: &[u64],
     group_count: u64,
     block: NonZeroUsize,
@@ -314,7 +315,7 @@ pub fn group_rows_backed(
         ($type:ty, $kind:ident) => {
             sparse
                 .backing::<$type>()
-                .group_rows(groups, group_count, block, limits.max_entries)
+                .group(axis, groups, group_count, block, limits.max_entries)
                 .map(TypedSparseMatrix::$kind)
         };
     }

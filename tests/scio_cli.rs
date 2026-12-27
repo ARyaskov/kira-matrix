@@ -164,3 +164,42 @@ fn repeated_symbols_do_not_replace_versioned_ids() {
         b"\"A\"\n\"A\"\n"
     );
 }
+#[test]
+fn observation_axis_follows_source_and_can_be_overridden() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("matrix.mtx");
+    let out = d.path().join("out.mtx");
+    fs::write(
+        &p,
+        "%%MatrixMarket matrix coordinate integer general\n2 2 4\n1 1 1\n1 2 9\n2 1 3\n2 2 1\n",
+    )
+    .unwrap();
+    for (format, axis, expected) in [
+        ("scio-u64", None, "25\n75\n"),
+        ("matrix-market", Some("columns"), "25\n75\n"),
+        ("scio-u64", Some("rows"), "10\n75\n"),
+    ] {
+        let mut args = vec![
+            "normalize",
+            "--input-format",
+            format,
+            "--target-sum",
+            "100",
+            "--output",
+            out.to_str().unwrap(),
+        ];
+        if let Some(dir) = axis {
+            args.extend(["--observations", dir]);
+        }
+        let result = run(&p, &args);
+        assert!(result.status.success(), "{result:?}");
+        let input = fs::read_to_string(&out).unwrap();
+        let col: String = input
+            .lines()
+            .skip(2)
+            .filter(|l| l.split_whitespace().nth(1) == Some("1"))
+            .map(|l| format!("{}\n", l.split_whitespace().last().unwrap()))
+            .collect();
+        assert_eq!(col, expected);
+    }
+}

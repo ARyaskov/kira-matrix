@@ -409,15 +409,20 @@ fn run(cli: &Cli, stdout: &mut impl Write) -> CliResult {
                 } = &cli.command
                 {
                     let shape = inspect_sparse(&input.input, slot, limits)?.shape;
-                    check_axis_length(shape, Direction::Rows, cli.max_segments)?;
+                    let observations = cli.observations.unwrap_or(Direction::Rows);
+                    check_axis_length(shape, observations, cli.max_segments)?;
                     if *group_count > cli.max_segments as u64 {
                         return Err("group count exceeds --max-segments".into());
                     }
-                    let groups = read_lines::<u64>(groups, shape.rows)?;
-                    let result = kira_matrix::h5ad::group_rows_backed(
+                    let groups = read_lines::<u64>(
+                        groups,
+                        Axis::from(observations).order(shape.rows, shape.cols).0,
+                    )?;
+                    let result = kira_matrix::h5ad::group_backed(
                         &input.input,
                         slot,
                         limits,
+                        observations.into(),
                         &groups,
                         *group_count,
                         block,
@@ -467,7 +472,10 @@ fn run(cli: &Cli, stdout: &mut impl Write) -> CliResult {
                             slot,
                             limits,
                             writer,
-                            *target_sum,
+                            (
+                                cli.observations.unwrap_or(Direction::Rows).into(),
+                                *target_sum,
+                            ),
                             block,
                             layout,
                         )
@@ -563,15 +571,20 @@ fn run(cli: &Cli, stdout: &mut impl Write) -> CliResult {
                 } = &cli.command
                 {
                     let shape = sparse_shape(&input.input, slot, limits).map_err(zarr_error)?;
-                    check_axis_length(shape, Direction::Rows, cli.max_segments)?;
+                    let observations = cli.observations.unwrap_or(Direction::Rows);
+                    check_axis_length(shape, observations, cli.max_segments)?;
                     if *group_count > cli.max_segments as u64 {
                         return Err("group count exceeds --max-segments".into());
                     }
-                    let groups = read_lines::<u64>(groups, shape.rows)?;
-                    let result = kira_matrix::zarr::group_rows_backed(
+                    let groups = read_lines::<u64>(
+                        groups,
+                        Axis::from(observations).order(shape.rows, shape.cols).0,
+                    )?;
+                    let result = kira_matrix::zarr::group_backed(
                         &input.input,
                         slot,
                         limits,
+                        observations.into(),
                         &groups,
                         *group_count,
                         block,
@@ -621,7 +634,10 @@ fn run(cli: &Cli, stdout: &mut impl Write) -> CliResult {
                             slot,
                             limits,
                             writer,
-                            *target_sum,
+                            (
+                                cli.observations.unwrap_or(Direction::Rows).into(),
+                                *target_sum,
+                            ),
                             block,
                             layout,
                         )
@@ -1090,6 +1106,13 @@ where
     I: kira_matrix::Index,
 {
     let shape = matrix.shape();
+    let observations = cli
+        .observations
+        .unwrap_or(if orientation == "genes-by-cells" {
+            Direction::Columns
+        } else {
+            Direction::Rows
+        });
     match &cli.command {
         Command::Inspect(_) => {
             let mathematical = matrix.count_nonzero();
@@ -1229,17 +1252,24 @@ where
             }
         }
         Command::Normalize { output, target_sum } => {
-            check_axis_length(shape, Direction::Rows, cli.max_segments)?;
+            check_axis_length(shape, observations, cli.max_segments)?;
             save(
                 output,
-                matrix.normalize_rows(*target_sum)?.view(),
+                matrix
+                    .normalize_on_axis(observations.into(), *target_sum)?
+                    .view(),
                 cli.max_segments,
             )?;
         }
         Command::Tfidf { output, scale } => {
             check_axis_length(shape, Direction::Rows, cli.max_segments)?;
             check_axis_length(shape, Direction::Columns, cli.max_segments)?;
-            save(output, matrix.tfidf(*scale)?.view(), cli.max_segments)?;
+            let result = oriented(matrix, observations).tfidf(*scale)?;
+            save(
+                output,
+                oriented(result.view(), observations),
+                cli.max_segments,
+            )?;
         }
         #[cfg(not(feature = "linalg"))]
         Command::Pca(_) | Command::Svd(_) | Command::Lsi { .. } => {
@@ -1247,7 +1277,7 @@ where
         }
         #[cfg(feature = "linalg")]
         Command::Pca(decomposition) => {
-            let matrix = oriented(matrix, decomposition.observations);
+            let matrix = oriented(matrix, observations);
             let result = kira_matrix::pca(matrix, svd_options(decomposition))?;
             write_decomposition(
                 stdout,
@@ -1258,7 +1288,7 @@ where
         }
         #[cfg(feature = "linalg")]
         Command::Svd(decomposition) => {
-            let matrix = oriented(matrix, decomposition.observations);
+            let matrix = oriented(matrix, observations);
             let result = kira_matrix::truncated_svd(&matrix, svd_options(decomposition))?;
             write_decomposition(stdout, &result, None, decomposition.vectors)?;
         }
@@ -1269,7 +1299,7 @@ where
         } => {
             check_axis_length(shape, Direction::Rows, cli.max_segments)?;
             check_axis_length(shape, Direction::Columns, cli.max_segments)?;
-            let matrix = oriented(matrix, decomposition.observations);
+            let matrix = oriented(matrix, observations);
             let mut options = svd_options(decomposition);
             // Entries and a second triplet or output population can coexist
             // during construction. Charge a conservative sparse payload.
@@ -1307,16 +1337,19 @@ where
             groups,
             group_count,
         } => {
-            check_axis_length(shape, Direction::Rows, cli.max_segments)?;
+            check_axis_length(shape, observations, cli.max_segments)?;
             if *group_count > cli.max_segments as u64 {
                 return Err("group count exceeds --max-segments".into());
             }
-            let groups = read_lines::<u64>(groups, shape.rows)?;
-            save(
-                output,
-                matrix.group_rows(&groups, *group_count)?.view(),
-                cli.max_segments,
+            let groups = read_lines::<u64>(
+                groups,
+                Axis::from(observations).order(shape.rows, shape.cols).0,
             )?;
+            let grouped = match observations {
+                Direction::Rows => matrix.group_rows(&groups, *group_count)?,
+                Direction::Columns => matrix.group_columns(&groups, *group_count)?,
+            };
+            save(output, grouped.view(), cli.max_segments)?;
         }
         Command::Add(binary) | Command::Subtract(binary) | Command::Multiply(binary) => {
             let op = match cli.command {
@@ -1671,7 +1704,6 @@ fn atomic_output(
     Ok(())
 }
 
-#[cfg(feature = "linalg")]
 fn oriented<T: ExactCast, I: kira_matrix::Index>(
     matrix: SparseView<'_, T, I>,
     observations: Direction,
