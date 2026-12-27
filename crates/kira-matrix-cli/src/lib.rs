@@ -292,8 +292,15 @@ pub struct Decompose {
     pub rank: usize,
     #[arg(long, default_value_t = 8)]
     pub oversampling: usize,
+    /// Initial power iterations before checking convergence.
     #[arg(long, default_value_t = 2)]
     pub power_iterations: usize,
+    /// Adaptive iteration limit (default: 32 or the initial iteration count if higher).
+    #[arg(long)]
+    pub max_power_iterations: Option<usize>,
+    /// Emit an approximation even when the iteration limit is reached without convergence.
+    #[arg(long, conflicts_with = "require_convergence")]
+    pub allow_unconverged: bool,
     #[arg(long, default_value_t = 4096)]
     pub projected_iterations: usize,
     #[arg(long, default_value_t = 0)]
@@ -306,9 +313,22 @@ pub struct Decompose {
     /// Include the left and right vector panels in the report.
     #[arg(long)]
     pub vectors: bool,
-    /// Fail before emitting any vectors if residuals exceed tolerance.
+    /// Require convergence before writing results (the default).
     #[arg(long)]
     pub require_convergence: bool,
+    #[arg(skip)]
+    pub diagnostics: std::sync::OnceLock<DecompositionDiagnostics>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct DecompositionDiagnostics {
+    pub converged: bool,
+    pub power_iterations: usize,
+    pub managed_bytes: usize,
+    pub residual_tolerance_met: bool,
+    pub orthogonality_tolerance_met: bool,
+    pub max_relative_residual: f64,
+    pub orthogonality_error: f64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]

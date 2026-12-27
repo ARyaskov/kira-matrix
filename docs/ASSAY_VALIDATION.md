@@ -22,7 +22,11 @@ and a fixed seed. Use `check_decomposition.py --iteration-sweep` for default
 and convergence comparisons. The two-iteration default on the 256 by 256
 PBMC3k fixture returned a relative singular error of 0.00103 and did not
 meet its convergence threshold. Sixteen iterations passed on that fixture.
-Use `--require-convergence` for results that must satisfy the residual check.
+Decomposition checks residuals and orthogonality from `--power-iterations` onward.
+It increases the iteration count until convergence or `--max-power-iterations`
+(default 32, or the requested initial count if higher). The report gives the
+iterations actually used. Use `--allow-unconverged` to inspect an approximation
+that reached the limit.
 
 Use the RNA profile for PBMC68k and large brain matrices, multimodal for
 Multiome and CITE-seq, spatial for Visium, panel for targeted matrices,

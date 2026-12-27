@@ -447,11 +447,7 @@ fn write_decomposition(
         (true, false) => "orthogonality_tolerance_exceeded",
         (false, false) => "residual_and_orthogonality_tolerances_exceeded",
     };
-    if options.require_convergence && !result.converged {
-        return Err(format!(
-            "decomposition did not meet the requested residual tolerance or orthogonality tolerance ({status})"
-        ).into());
-    }
+    record_decomposition_diagnostics(options, result);
     let vectors = options.vectors;
     writeln!(output, "converged\t{}", result.converged)?;
     writeln!(output, "convergence_status\t{status}")?;
@@ -504,6 +500,23 @@ fn write_decomposition(
         }
     }
     Ok(())
+}
+
+#[cfg(feature = "linalg")]
+fn record_decomposition_diagnostics(options: &Decompose, result: &kira_matrix::TruncatedSvd) {
+    let _ = options.diagnostics.set(DecompositionDiagnostics {
+        converged: result.converged,
+        power_iterations: result.power_iterations,
+        managed_bytes: result.managed_bytes,
+        residual_tolerance_met: result.residual_tolerance_met,
+        orthogonality_tolerance_met: result.orthogonality_tolerance_met,
+        max_relative_residual: result
+            .relative_residuals
+            .iter()
+            .copied()
+            .fold(0.0, f64::max),
+        orthogonality_error: result.orthogonality_error,
+    });
 }
 
 pub(super) fn weighting(profile: Profile) -> kira_matrix::TfidfProfile {

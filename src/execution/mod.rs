@@ -49,6 +49,8 @@ fn svd_options(args: &Decompose) -> kira_matrix::SvdOptions {
         rank: args.rank,
         oversampling: args.oversampling,
         power_iterations: args.power_iterations,
+        max_power_iterations: args.max_power_iterations,
+        allow_unconverged: args.allow_unconverged,
         projected_iterations: args.projected_iterations,
         seed: args.seed,
         tolerance: args.tolerance,

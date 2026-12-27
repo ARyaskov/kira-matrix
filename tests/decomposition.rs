@@ -176,6 +176,8 @@ fn narrow_sketch_recovers_a_repeated_leading_subspace_across_seeds() {
         SvdOptions {
             oversampling: 0,
             power_iterations: 0,
+            max_power_iterations: Some(0),
+            allow_unconverged: true,
             ..sketch
         },
     )
@@ -184,7 +186,7 @@ fn narrow_sketch_recovers_a_repeated_leading_subspace_across_seeds() {
 }
 
 #[test]
-fn require_convergence_rejects_cli_output_for_an_inadequate_sketch() {
+fn adaptive_cli_retries_and_requires_convergence_by_default() {
     use std::process::Command;
 
     let scratch = tempfile::tempdir().unwrap();
@@ -194,7 +196,7 @@ fn require_convergence_rejects_cli_output_for_an_inadequate_sketch() {
         "%%MatrixMarket matrix coordinate real general\n5 4 4\n1 1 8\n2 2 6\n3 3 4\n4 4 2\n",
     )
     .unwrap();
-    let invoke = |power_iterations: &str, require: bool| {
+    let invoke = |max_iterations: &str, allow: bool| {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_kira-matrix"));
         cmd.arg("svd").arg("--input").arg(&source).args([
             "--observations",
@@ -204,21 +206,23 @@ fn require_convergence_rejects_cli_output_for_an_inadequate_sketch() {
             "--oversampling",
             "0",
             "--power-iterations",
-            power_iterations,
+            "0",
+            "--max-power-iterations",
+            max_iterations,
         ]);
-        if require {
-            cmd.arg("--require-convergence");
+        if allow {
+            cmd.arg("--allow-unconverged");
         }
         cmd.output().unwrap()
     };
-    let report = invoke("0", false);
+    let report = invoke("0", true);
     assert!(report.status.success());
     assert!(
         String::from_utf8(report.stdout)
             .unwrap()
             .contains("converged\tfalse")
     );
-    let rejected = invoke("0", true);
+    let rejected = invoke("0", false);
     assert!(!rejected.status.success());
     assert!(rejected.stdout.is_empty());
     assert!(
@@ -226,13 +230,17 @@ fn require_convergence_rejects_cli_output_for_an_inadequate_sketch() {
             .unwrap()
             .contains("residual tolerance")
     );
-    let accepted = invoke("48", true);
+    let accepted = invoke("48", false);
     assert!(accepted.status.success());
-    assert!(
-        String::from_utf8(accepted.stdout)
-            .unwrap()
-            .contains("converged\ttrue")
-    );
+    let report = String::from_utf8(accepted.stdout).unwrap();
+    assert!(report.contains("converged\ttrue"));
+    let iterations: usize = report
+        .lines()
+        .find_map(|line| line.strip_prefix("power_iterations\t"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((1..=48).contains(&iterations));
 }
 
 #[test]
@@ -289,6 +297,8 @@ fn small_singular_component_must_meet_its_own_residual_tolerance() {
         rank: 2,
         oversampling: 0,
         power_iterations: 0,
+        max_power_iterations: Some(0),
+        allow_unconverged: true,
         tolerance: 1e-6,
         ..SvdOptions::default()
     };

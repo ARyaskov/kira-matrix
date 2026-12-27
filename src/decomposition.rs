@@ -8,6 +8,7 @@ use crate::{
 pub enum PcaError {
     Matrix(Error),
     Decomposition,
+    Unconverged { power_iterations: usize },
 }
 
 impl From<Error> for PcaError {
@@ -21,6 +22,10 @@ impl std::fmt::Display for PcaError {
         match self {
             Self::Matrix(error) => write!(f, "{error}"),
             Self::Decomposition => write!(f, "projected SVD failed to converge"),
+            Self::Unconverged { power_iterations } => write!(
+                f,
+                "decomposition did not meet the requested residual tolerance or orthogonality tolerance after {power_iterations} power iterations"
+            ),
         }
     }
 }
@@ -32,7 +37,13 @@ impl std::error::Error for PcaError {}
 pub struct SvdOptions {
     pub rank: usize,
     pub oversampling: usize,
+    /// Power iterations to perform before the first convergence check.
     pub power_iterations: usize,
+    /// Upper bound for adaptive iteration. Defaults to 32 or the initial
+    /// iteration count when it is higher.
+    pub max_power_iterations: Option<usize>,
+    /// Return the final approximation if it misses the tolerance.
+    pub allow_unconverged: bool,
     pub projected_iterations: usize,
     pub seed: u64,
     pub tolerance: f64,
@@ -45,6 +56,8 @@ impl Default for SvdOptions {
             rank: 2,
             oversampling: 8,
             power_iterations: 2,
+            max_power_iterations: None,
+            allow_unconverged: false,
             projected_iterations: 4096,
             seed: 0,
             tolerance: 1e-8,
@@ -133,6 +146,8 @@ pub fn pca<T: ExactFloat, I: Index, P: Index>(
 
 /// Computes a truncated SVD using a deterministic random subspace sketch,
 /// reorthogonalized power iterations, and a thin projected SVD from nalgebra.
+/// The solver checks residuals and orthogonality after the initial iterations
+/// and at increasing intervals until convergence or the configured limit.
 pub fn truncated_svd(
     operator: &impl MatrixOperator,
     options: SvdOptions,
@@ -149,6 +164,15 @@ pub fn truncated_svd(
     if !options.tolerance.is_finite() || options.tolerance <= 0.0 {
         return Err(Error::InvalidValue("SVD tolerance must be finite and positive").into());
     }
+    let maximum = options
+        .max_power_iterations
+        .unwrap_or(options.power_iterations.max(32));
+    if maximum < options.power_iterations {
+        return Err(Error::InvalidValue(
+            "maximum power iterations must be at least the initial iteration count",
+        )
+        .into());
+    }
     let width = rank.saturating_add(options.oversampling).min(max_rank);
     let row_panel = size(rows, width)?;
     let col_panel = size(cols, width)?;
@@ -164,7 +188,7 @@ pub fn truncated_svd(
     // nalgebra's projected input, bidiagonal factors and ordering scratch.
     let panel_elements = [
         row_panel, col_panel, col_panel, col_panel, col_panel, square, square, cols, cols, width,
-        width, width, width, rank, rank, rank, left_size, right_size,
+        width, width, width, rank, rank, rank, left_size, right_size, left_size, right_size,
     ]
     .into_iter()
     .try_fold(0_usize, |total, count| total.checked_add(count))
@@ -190,14 +214,47 @@ pub fn truncated_svd(
     }
     operator.apply(false, width, &probe, &mut q)?;
     orthogonalize(&mut q, width)?;
-    for _ in 0..options.power_iterations {
+    let mut iterations = 0;
+    let mut checkpoint = options.power_iterations;
+    loop {
         operator.apply(true, width, &q, &mut probe)?;
-        orthogonalize(&mut probe, width)?;
-        operator.apply(false, width, &probe, &mut q)?;
-        orthogonalize(&mut q, width)?;
+        for _ in iterations..checkpoint {
+            orthogonalize(&mut probe, width)?;
+            operator.apply(false, width, &probe, &mut q)?;
+            orthogonalize(&mut q, width)?;
+            operator.apply(true, width, &q, &mut probe)?;
+        }
+        iterations = checkpoint;
+        let mut factor = projected_factor(operator, &q, &probe, width, options)?;
+        factor.power_iterations = iterations;
+        factor.managed_bytes = managed_bytes;
+        if factor.converged {
+            return Ok(factor);
+        }
+        if iterations == maximum {
+            return if options.allow_unconverged {
+                Ok(factor)
+            } else {
+                Err(PcaError::Unconverged {
+                    power_iterations: iterations,
+                })
+            };
+        }
+        checkpoint = iterations.saturating_mul(2).max(1).min(maximum);
     }
-    operator.apply(true, width, &q, &mut probe)?;
+}
 
+fn projected_factor(
+    operator: &impl MatrixOperator,
+    q: &[f64],
+    probe: &[f64],
+    width: usize,
+    options: SvdOptions,
+) -> Result<TruncatedSvd, PcaError> {
+    let cols = probe.len() / width;
+    let rank = options.rank;
+    let left_size = q.len() / width * rank;
+    let right_size = cols * rank;
     // Decompose A^T Q. Its left vectors are right vectors of A.
     let projected = DMatrix::from_fn(cols, width, |row, col| probe[row * width + col]);
     let result = SVD::try_new(
@@ -238,14 +295,13 @@ pub fn truncated_svd(
     let mut singular_values = crate::capacity(rank)?;
     singular_values.extend_from_slice(&values.as_slice()[..rank]);
     let mut residual_norms = filled(rank, 0.0_f64)?;
-    operator.apply(false, rank, &right, &mut q[..left_size])?;
-    operator.apply(true, rank, &left, &mut probe[..right_size])?;
+    let mut forward = filled(left_size, 0.0)?;
+    let mut adjoint = filled(right_size, 0.0)?;
+    operator.apply(false, rank, &right, &mut forward)?;
+    operator.apply(true, rank, &left, &mut adjoint)?;
     for (predicted, measured) in [
-        (q[..left_size].chunks_exact(rank), left.chunks_exact(rank)),
-        (
-            probe[..right_size].chunks_exact(rank),
-            right.chunks_exact(rank),
-        ),
+        (forward.chunks_exact(rank), left.chunks_exact(rank)),
+        (adjoint.chunks_exact(rank), right.chunks_exact(rank)),
     ] {
         for (product, vector) in predicted.zip(measured) {
             for component in 0..rank {
@@ -292,8 +348,8 @@ pub fn truncated_svd(
         residual_tolerance_met,
         orthogonality_tolerance_met,
         converged: residual_tolerance_met && orthogonality_tolerance_met,
-        power_iterations: options.power_iterations,
-        managed_bytes,
+        power_iterations: 0,
+        managed_bytes: 0,
     })
 }
 
