@@ -209,3 +209,18 @@ pub fn normalize_modalities<T: crate::ExactFloat>(
         values,
     )
 }
+
+mod bundle;
+pub use bundle::{AssignmentUnit, CountBundle};
+
+/// Keep stable IDs as keys even when multiple features share the same symbol.
+pub fn scio_features(metadata: &kira_scio::InputMetadata) -> Result<crate::AxisMetadata, Error> {
+    let text =
+        |items: &[String]| crate::MetadataColumn::Text(items.iter().cloned().map(Some).collect());
+    let mut fields = std::collections::BTreeMap::new();
+    fields.insert("symbol".into(), text(&metadata.gene_symbols));
+    if let Some(types) = &metadata.feature_types {
+        fields.insert("feature_types".into(), text(types));
+    }
+    crate::AxisMetadata::new(metadata.gene_ids.clone(), fields)
+}

@@ -34,6 +34,20 @@ fn mex_and_shared_cache_agree_by_original_feature_and_barcode() {
         .read_typed::<u64>()
         .unwrap();
 
+    let axis = kira_matrix::integration::scio_features(&dataset.metadata).unwrap();
+    assert_eq!(axis.ids(), features);
+    assert_eq!(
+        axis.fields()["feature_types"],
+        kira_matrix::MetadataColumn::Text(vec![Some("Gene Expression".into()); 3])
+    );
+    assert_eq!(
+        axis.fields()["symbol"],
+        kira_matrix::MetadataColumn::Text(vec![
+            Some("Shared symbol".into()),
+            Some("Shared symbol".into()),
+            Some("Other".into())
+        ])
+    );
     let cache = path.join("kira-organelle.bin");
     write_shared_cache(
         &cache,
@@ -132,4 +146,52 @@ fn psi_style_table_keeps_missing_values_distinct_from_zero_by_event_and_cell() {
         (moments[1].count, moments[1].mean, moments[1].variance),
         (2, Some(0.5), Some(0.125))
     );
+}
+
+#[test]
+fn count_bundle_uses_sample_labels_and_validates_producer_units() {
+    use kira_matrix::integration::CountBundle;
+    use std::io::Write;
+    let d = tempfile::tempdir().unwrap();
+    let gzip = |name: &str, text: &str| {
+        let mut file = flate2::write::GzEncoder::new(
+            fs::File::create(d.path().join(name)).unwrap(),
+            flate2::Compression::fast(),
+        );
+        file.write_all(text.as_bytes()).unwrap();
+        file.finish().unwrap();
+    };
+    gzip("samples.tsv.gz", "s02\ns01\n");
+    gzip("features.tsv.gz", "A\nB\nC\n");
+    let manifest = d.path().join("metadata.json");
+    for (field, unit, value) in [
+        ("integer", "integer_assignments", "9007199254740993"),
+        ("real", "weighted_assignments", "1.25"),
+    ] {
+        gzip(
+            "matrix.mtx.gz",
+            &format!(
+                "%%MatrixMarket matrix coordinate {field} general\n3 2 2\n1 1 {value}\n3 2 7\n"
+            ),
+        );
+        let mut metadata = serde_json::json!({"schema_version":1,"tool_version":"0.1.0","shape":[3,2],"rows":"features","columns":"samples","matrix_field":field,"value_units":unit});
+        fs::write(&manifest, metadata.to_string()).unwrap();
+        let data = CountBundle::read(d.path(), 3, 2).unwrap();
+        assert_eq!(data.samples.ids(), ["s02", "s01"]);
+        let run = |args: &[&str]| {
+            std::process::Command::new(env!("CARGO_BIN_EXE_kira-matrix"))
+                .args(args)
+                .arg("--input")
+                .arg(d.path())
+                .output()
+                .unwrap()
+        };
+        assert_eq!(run(&["obs"]).stdout, b"\"s02\"\n\"s01\"\n");
+        let sums = run(&["sum", "--axis", "columns"]);
+        assert!(sums.status.success(), "{sums:?}");
+        assert_eq!(sums.stdout, format!("{value}\n7\n").as_bytes());
+        metadata["value_units"] = serde_json::json!("umi");
+        fs::write(&manifest, metadata.to_string()).unwrap();
+        assert!(CountBundle::read(d.path(), 3, 2).is_err());
+    }
 }

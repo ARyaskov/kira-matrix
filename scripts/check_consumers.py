@@ -109,10 +109,8 @@ def check_count(matrix_bin, peer, root):
         metadata = json.loads((export / "metadata.json").read_text(encoding="utf-8"))
         require(metadata["matrix_field"] == field and metadata["value_units"] == units,
                 "Count bundle scale differs")
-        # Adapt just the column filename. The serialized feature matrix is unchanged.
-        (export / "barcodes.tsv").write_text("".join(f"{col}\n" for col in columns), encoding="utf-8")
         converted = root / f"matrix-{field}.mtx"
-        mode = "scio-f64" if weighted else "scio-u64"
+        mode = "kira-count"
         invoke(matrix_bin, "convert", "--input-format", mode, "--input", export, "--output", converted)
         observed = invoke(matrix_bin, "obs", "--input-format", mode, "--input", export)
         require([json.loads(line) for line in observed.stdout.splitlines()] == columns,
@@ -143,13 +141,12 @@ def check_scg(matrix_bin, peer, root):
     require(len(design) == 1 and design[0]["sample_id"] == "sample-1", "SCG sample axis differs")
     require(int(design[0]["library_size"]) == large + 16, "SCG exact library size differs")
     require(int(design[0]["n_cells"]) == 2, "SCG group membership differs")
-    groups = root / "groups.txt"
-    groups.write_text("0\n0\n", encoding="utf-8")
     matrix = root / "kira-grouped.mtx"
-    invoke(
-        matrix_bin, "aggregate", "--input", mex, "--input-format", "scio-u64",
-        "--groups", groups, "--group-count", 1, "--output", matrix,
+    design = invoke(
+        matrix_bin, "pseudobulk", "--input", mex, "--input-state", "counts",
+        "--metadata", metadata, "--output", matrix,
     )
+    require(design.stdout.splitlines()[1] == "0\tsample-1\t2", "KIRA group membership differs")
     # Both tools preserve genes on rows and replace the cell axis with groups.
     expected = {(1, 1): large + 2, (2, 1): 3, (3, 1): 11}
     for result in (matrix, out / "counts.mtx"):

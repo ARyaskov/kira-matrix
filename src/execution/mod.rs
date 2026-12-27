@@ -105,6 +105,12 @@ pub(super) fn run(cli: &Cli, stdout: &mut impl Write) -> CliResult {
 fn dispatch(cli: &Cli, stdout: &mut impl Write) -> CliResult {
     let input = cli.command.input();
     let format = match input.input_format {
+        InputFormat::Auto
+            if input.input.join("samples.tsv.gz").is_file()
+                && input.input.join("metadata.json").is_file() =>
+        {
+            InputFormat::KiraCount
+        }
         #[cfg(feature = "kira")]
         InputFormat::Auto if mex_bundle(&input.input) => {
             if matches!(
@@ -352,7 +358,10 @@ fn dispatch(cli: &Cli, stdout: &mut impl Write) -> CliResult {
     ) && !matches!(format, InputFormat::H5ad | InputFormat::Zarr)
         && !(matches!(
             format,
-            InputFormat::ScioF32 | InputFormat::ScioF64 | InputFormat::ScioU64
+            InputFormat::ScioF32
+                | InputFormat::ScioF64
+                | InputFormat::ScioU64
+                | InputFormat::KiraCount
         ) && matches!(cli.command, Command::Obs(_) | Command::Var(_)))
     {
         return Err("this metadata command requires AnnData H5AD or Zarr input".into());
@@ -423,6 +432,56 @@ fn dispatch(cli: &Cli, stdout: &mut impl Write) -> CliResult {
         });
     }
     match format {
+        #[cfg(not(feature = "kira"))]
+        InputFormat::KiraCount => Err("count bundle support requires the kira feature".into()),
+        #[cfg(feature = "kira")]
+        InputFormat::KiraCount => {
+            use kira_matrix::integration::{AssignmentUnit, CountBundle};
+            let data = CountBundle::read(&input.input, cli.max_segments, cli.max_entries)?;
+            let state = match data.unit {
+                AssignmentUnit::Integer => Scale::Counts,
+                AssignmentUnit::Weighted => Scale::FractionalCounts,
+            };
+            if cli.input_state.is_some_and(|s| s != state)
+                || cli.measurement_unit.is_some_and(|unit| {
+                    unit != Unit::WeightedCount || state != Scale::FractionalCounts
+                })
+            {
+                return Err("input declaration conflicts with count bundle assignments".into());
+            }
+            if matches!(cli.command, Command::Inspect(_)) {
+                writeln!(
+                    stdout,
+                    "assignment_unit\t{:?}\nproducer_version\t{}",
+                    data.unit, data.producer_version
+                )?;
+            }
+            if matches!(cli.command, Command::Obs(_) | Command::Var(_)) {
+                let labels = if matches!(cli.command, Command::Obs(_)) {
+                    &data.samples
+                } else {
+                    &data.features
+                };
+                for id in labels.ids() {
+                    writeln!(stdout, "{id:?}")?;
+                }
+                return Ok(());
+            }
+            if let Command::Pseudobulk { labels, .. } = &cli.command {
+                if matches!(cli.observations, Some(Direction::Rows)) {
+                    return Err("samples are columns in count bundles".into());
+                }
+                labels
+                    .set(data.samples.ids().to_vec())
+                    .map_err(|_| "duplicate sample assignment")?;
+            }
+            let axis = data.orientation();
+            match data.matrix {
+                MarketMatrix::Unsigned(m) => execute(cli, m.view(), axis, stdout),
+                MarketMatrix::Real(m) => execute(cli, m.view(), axis, stdout),
+                _ => Err("unsupported assignment representation".into()),
+            }
+        }
         InputFormat::MatrixMarket => {
             let input = open_coordinate(&input.input)?;
             match read_matrix_market(input, options)? {

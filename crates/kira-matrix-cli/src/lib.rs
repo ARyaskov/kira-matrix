@@ -508,6 +508,7 @@ pub enum InputFormat {
     H5ad,
     Zarr,
     KiraCache,
+    KiraCount,
     ExprBin,
     ScioF32,
     ScioF64,
