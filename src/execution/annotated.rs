@@ -113,6 +113,29 @@ macro_rules! access_backend {
             }
         }};
     }
+type OutputAxes = (Vec<String>, Vec<String>);
+pub(super) fn output_axes(path: &Path, limit: usize) -> Result<Option<OutputAxes>, Box<dyn Error>> {
+    let backend = match path.extension().and_then(|v| v.to_str()) {
+        #[cfg(feature = "hdf5")]
+        Some("h5ad") => Backend::H5ad,
+        #[cfg(feature = "zarr")]
+        Some("zarr") => Backend::Zarr,
+        _ => return Ok(None),
+    };
+    let labels = |axis| {
+        access_backend!(
+            backend,
+            axis_labels,
+            path,
+            kira_matrix::MatrixSlot::X,
+            axis,
+            limit
+        )
+        .map_err(backed_error)
+    };
+    Ok(Some((labels(Axis::Columns)?, labels(Axis::Rows)?)))
+}
+
 pub(super) fn resolve_axes(cli: &Cli, backend: Backend, plan: &ExecutionPlan) -> CliResult {
     let input = cli.command.input();
     let limits = kira_matrix::SparseLimits {
@@ -142,6 +165,10 @@ pub(super) fn resolve_axes(cli: &Cli, backend: Backend, plan: &ExecutionPlan) ->
         )
         .map_err(backed_error)?;
         identity::bind(cli, &features, &obs)?;
+        if !identity::requires_labels(cli) {
+            // Dense container transfers expose axis tables without a sparse shape.
+            return Ok(());
+        }
         let shape = access_backend!(backend, sparse_shape, &input.input, slot, limits)
             .map_err(backed_error)?;
         identity::resolve(cli, shape, plan.axes.observations)?;

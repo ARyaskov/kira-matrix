@@ -78,6 +78,7 @@ pub(super) fn resolve(cli: &Cli, n: u64) -> Result<Design, Box<dyn Error>> {
     if ids.len() as u64 != n || ids.iter().any(|id| id.trim().is_empty()) {
         return Err("invalid observation axis".into());
     }
+    let _ = input.group_axis_hash.set(provenance::ordered(ids));
     let mut lines = BufReader::new(File::open(metadata)?).lines();
     let header = lines.next().ok_or("empty metadata")??;
     let names: Vec<_> = header.split('\t').collect();

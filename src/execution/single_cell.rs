@@ -101,6 +101,9 @@ where
         .cloned()
         .collect(),
     );
+    if cli.provenance.is_some() {
+        provenance::capture_import(input)?;
+    }
     // Generic counts do not imply either UMI or read units.
     if cli.input_state == Some(Scale::Counts)
         && (report.negative_inputs != 0

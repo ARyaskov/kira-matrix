@@ -108,11 +108,15 @@ See [consumer verification](docs/CONSUMERS.md), [bounded HDF5 input](docs/SCIO_H
 
 Add `--provenance run.json` to record the argument vector, version, thread count,
 selected layer, decomposition settings and SHA-256 digests of source files and
-auxiliary inputs. Use a new path outside the source dataset. Directory inputs
-are hashed recursively, including metadata. Keep inputs immutable during a run.
+auxiliary inputs. Use a new path outside the source dataset. MEX records hash the exact matrix
+and sidecars selected by the reader. Container directories include metadata.
+The build block records the target, compiler, root features, workspace revision
+and locked registry sources. Axis hashes use the ordered sequence of UTF-8
+identifiers, each preceded by its byte length as a little-endian u64. Keep inputs immutable during a run.
 Records contain local paths and arguments and should be treated as private.
-The sidecar is published after successful execution. A sidecar write failure
-does not roll back an already written matrix.
+Use the atomically published sidecar as a completion manifest. Accept results
+only when its status is `complete` and file or stdout digests match. A sidecar
+write failure leaves an uncommitted result which consumers must ignore.
 
 ### Reproducible MEX builds
 

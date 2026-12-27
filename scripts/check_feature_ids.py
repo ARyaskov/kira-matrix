@@ -1,6 +1,8 @@
 """Check feature and observation identity through native AnnData and pseudobulk."""
 
 import gzip
+import hashlib
+import json
 from pathlib import Path
 import subprocess
 import sys
@@ -22,6 +24,28 @@ def check(binary, root, suffix):
     )
     path = root / ("input." + suffix)
     (data.write_h5ad if suffix == "h5ad" else data.write_zarr)(path)
+    def ordered(ids):
+        return hashlib.sha256(b"".join(len(s).to_bytes(8, "little") + s for s in ids)).hexdigest()
+
+    selected = root / ("selected." + suffix)
+    manifest = root / ("selection-" + suffix + ".json")
+    subprocess.run([binary, "select", "--input", path, "--output", selected, "--rows", "1,0",
+                    "--cols", "2,1", "--provenance", manifest], check=True)
+    record = json.loads(manifest.read_text())
+    assert record["axes"]["observations_sha256"] == ordered([b"b", b"a"])
+    assert record["output_axes"]["observations_sha256"] == ordered([b"a", b"b"])
+    assert record["output_axes"]["features_sha256"] == ordered([b"Z", b"X.1"])
+    dense = root / ("dense." + suffix)
+    copied = root / ("copy." + suffix)
+    manifest = root / ("copy-" + suffix + ".json")
+    dense_data = data.copy()
+    dense_data.X = data.X.toarray()
+    (dense_data.write_h5ad if suffix == "h5ad" else dense_data.write_zarr)(dense)
+    subprocess.run([binary, "convert", "--input", dense, "--output", copied,
+                    "--provenance", manifest], check=True)
+    copy = json.loads(manifest.read_text())
+    assert copy["output_axes"]["features_sha256"] == ordered([b"X", b"X.1", b"Z"])
+    assert copy["output_axes"]["features_sha256"] == copy["axes"]["features_sha256"]
     meta = root / "meta.tsv"
     meta.write_text("barcode\tsample_id\na\tA\nb\tB\n")
     labels = root / "expected.txt"

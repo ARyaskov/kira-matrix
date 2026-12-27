@@ -112,10 +112,13 @@ pub(super) fn run(mut args: Cli, stdout: &mut impl Write) -> CliResult {
     let Some(path) = &cli.provenance else {
         return dispatch(cli, &plan, stdout);
     };
-    let mut record = provenance::capture(cli, path)?;
+    let mut record = provenance::capture(cli, &plan, path)?;
     record["plan"] = plan.describe();
-    dispatch(cli, &plan, stdout)?;
-    provenance::complete(cli, &mut record)?;
+    let mut result = provenance::OutputDigest::new(stdout);
+    dispatch(cli, &plan, &mut result)?;
+    result.flush()?;
+    record["stdout_sha256"] = serde_json::json!(result.finish());
+    provenance::complete(cli, &plan, &mut record)?;
     provenance::publish(path, &record)
 }
 fn dispatch(cli: &Cli, plan: &ExecutionPlan, stdout: &mut impl Write) -> CliResult {

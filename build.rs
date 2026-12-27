@@ -1,5 +1,27 @@
 use std::process::Command;
 fn main() {
+    let mut features: Vec<_> = std::env::vars_os()
+        .filter_map(|(name, _)| {
+            name.to_str()?
+                .strip_prefix("CARGO_FEATURE_")
+                .map(str::to_ascii_lowercase)
+        })
+        .collect();
+    features.sort();
+    println!("cargo:rustc-env=KIRA_BUILD_FEATURES={}", features.join(","));
+    println!(
+        "cargo:rustc-env=KIRA_BUILD_TARGET={}",
+        std::env::var("TARGET").unwrap()
+    );
+    let version = Command::new(std::env::var_os("RUSTC").unwrap())
+        .arg("--version")
+        .output()
+        .expect("read compiler identity");
+    assert!(version.status.success());
+    println!(
+        "cargo:rustc-env=KIRA_BUILD_RUSTC={}",
+        String::from_utf8(version.stdout).unwrap().trim()
+    );
     println!("cargo:rerun-if-changed=Cargo.lock");
     println!("cargo:rerun-if-changed=.git/HEAD");
     for dir in ["src", "crates", "Cargo.toml"] {

@@ -235,6 +235,7 @@ pub(super) fn publish<T: ExactCast + CliValue + Sync, I: kira_matrix::Index + Sy
     });
     fs::write(path("metadata.json"), serde_json::to_vec_pretty(&meta)?)?;
     let mut record = json!({"stage":"pseudobulk","tool_version":env!("CARGO_PKG_VERSION"),"group_by":group_by,"input":input.input,"source_layer":input.layer,"input_state":cli.input_state.map(Scale::label),"metadata_sha256":provenance::source_hash(metadata)?,"input_observations":design.groups.len(),"observation_unit":if samples_as_input {"sample"}else{"cell"},"schema":meta});
+    let _ = input.sample_axis_hash.set(provenance::ordered(&sample_ids));
     provenance::bundle_record(cli, stage.path(), &mut record)?;
     fs::write(path("provenance.json"), serde_json::to_vec_pretty(&record)?)?;
     if scg {

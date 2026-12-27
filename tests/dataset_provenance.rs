@@ -164,3 +164,68 @@ fn provenance_records_real_solver_outcome() {
     assert!(actual["managed_bytes"].as_u64().unwrap() > 0);
     assert!(actual["max_relative_residual"].as_f64().unwrap() < 1e-8);
 }
+
+#[cfg(feature = "kira")]
+#[test]
+fn manifest_tracks_only_selected_mex_files_and_committed_stdout() {
+    use sha2::{Digest, Sha256};
+    use std::{fs, process::Command};
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("mex");
+    fs::create_dir(&source).unwrap();
+    fs::write(
+        source.join("matrix.mtx"),
+        "%%MatrixMarket matrix coordinate integer general\n1 1 1\n1 1 7\n",
+    )
+    .unwrap();
+    fs::write(source.join("features.tsv"), "g\tG\tGene Expression\n").unwrap();
+    fs::write(source.join("barcodes.tsv"), "c\n").unwrap();
+    fs::write(source.join("unrelated.txt"), "ignored").unwrap();
+    let manifest = root.path().join("run.json");
+    let run = || {
+        Command::new(env!("CARGO_BIN_EXE_kira-matrix"))
+            .args(["sum", "--input"])
+            .arg(&source)
+            .arg("--provenance")
+            .arg(&manifest)
+            .output()
+            .unwrap()
+    };
+    let result = run();
+    assert!(result.status.success(), "{result:?}");
+    let data: serde_json::Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    assert_eq!(data["status"], "complete");
+    assert_eq!(data["sha256"].as_object().unwrap().len(), 3);
+    assert_eq!(
+        data["stdout_sha256"],
+        Sha256::digest(b"7\n")
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    );
+    assert!(
+        data["build"]["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "kira")
+    );
+    assert!(
+        data["build"]["compiler"]
+            .as_str()
+            .unwrap()
+            .starts_with("rustc ")
+    );
+    assert!(data["build"]["target"].as_str().unwrap().contains('-'));
+    assert_eq!(
+        data["build"]["locked_sources"]["kira-scio"][0]["checksum"]
+            .as_str()
+            .unwrap()
+            .len(),
+        64
+    );
+    fs::remove_file(&manifest).unwrap();
+    fs::write(source.join("matrix.mtx"), "invalid").unwrap();
+    assert!(!run().status.success());
+    assert!(!manifest.exists());
+}

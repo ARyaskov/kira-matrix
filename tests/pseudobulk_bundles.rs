@@ -39,7 +39,18 @@ fn labelled_bundles_preserve_group_identity_coverage_units_and_exact_values() {
             .read_to_string(&mut coverage)
             .unwrap();
         assert!(coverage.contains("pseudobulk_1\t2\t2\npseudobulk_2\t1\t1"));
-        assert!(root.join("provenance.json").is_file());
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(root.join("provenance.json")).unwrap()).unwrap();
+        assert_eq!(manifest["status"], "complete");
+        assert_eq!(
+            manifest["features_sha256"],
+            manifest["output_axes"]["features_sha256"]
+        );
+        assert_ne!(
+            manifest["observations_sha256"],
+            manifest["output_axes"]["observations_sha256"]
+        );
+        assert!(manifest["output_axes"]["observations_sha256"].is_string());
         assert!(!run(format, "counts", format).status.success());
         assert_eq!(fs::read_to_string(root.join("design.tsv")).unwrap(), design);
     }

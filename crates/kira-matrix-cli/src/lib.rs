@@ -590,6 +590,12 @@ pub struct Input {
     #[arg(skip)]
     pub feature_annotations: std::sync::OnceLock<Vec<(String, String)>>,
     #[arg(skip)]
+    pub group_axis_hash: std::sync::OnceLock<String>,
+    #[arg(skip)]
+    pub sample_axis_hash: std::sync::OnceLock<String>,
+    #[arg(skip)]
+    pub import_digests: std::sync::OnceLock<std::collections::BTreeMap<String, String>>,
+    #[arg(skip)]
     pub import_paths: std::sync::OnceLock<Vec<PathBuf>>,
     #[arg(skip)]
     pub precision_losses: std::sync::OnceLock<usize>,

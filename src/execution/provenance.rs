@@ -39,7 +39,72 @@ fn digest(path: &Path, files: &mut BTreeMap<String, String>) -> CliResult {
     Ok(())
 }
 
-pub(super) fn capture(cli: &Cli, path: &Path) -> Result<Json, Box<dyn Error>> {
+pub(super) struct OutputDigest<W>(W, Sha256);
+impl<W: Write> OutputDigest<W> {
+    pub fn new(writer: W) -> Self {
+        Self(writer, Sha256::new())
+    }
+    pub fn finish(self) -> String {
+        self.1
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+}
+impl<W: Write> Write for OutputDigest<W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let n = self.0.write(bytes)?;
+        self.1.update(&bytes[..n]);
+        Ok(n)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
+#[cfg(feature = "kira")]
+pub(super) fn capture_import(input: &Input) -> CliResult {
+    let mut files = BTreeMap::new();
+    for path in input.import_paths.get().ok_or("missing reader paths")? {
+        digest(path, &mut files)?;
+    }
+    input
+        .import_digests
+        .set(files)
+        .map_err(|_| "reader paths already hashed")?;
+    Ok(())
+}
+
+fn digest_matrix(path: &Path, files: &mut BTreeMap<String, String>) -> CliResult {
+    if path.extension().is_some_and(|ext| ext == "mtxbundle")
+        || (path.file_name().is_some_and(|name| name == "matrix.mtx")
+            && path.parent().is_some_and(|p| p.join("join.tsv").exists()))
+    {
+        let root = if path.is_dir() {
+            path
+        } else {
+            path.parent().ok_or("missing bundle root")?
+        };
+        for file in [
+            "matrix.mtx",
+            "obs.tsv",
+            "var.tsv",
+            "join.tsv",
+            "coverage.tsv",
+        ] {
+            digest(&root.join(file), files)?;
+        }
+        return Ok(());
+    }
+    digest(path, files)
+}
+
+pub(super) fn capture(
+    cli: &Cli,
+    plan: &ExecutionPlan,
+    path: &Path,
+) -> Result<Json, Box<dyn Error>> {
     let input = cli.command.input();
     let destination = location(path)?;
     if path.try_exists()?
@@ -52,7 +117,13 @@ pub(super) fn capture(cli: &Cli, path: &Path) -> Result<Json, Box<dyn Error>> {
         return Err("choose a new provenance path separate from the output".into());
     }
     let mut files = BTreeMap::new();
-    digest(&input.input, &mut files)?;
+    // The typed reader resolves prefixes, compression, and shared sidecars.
+    if !matches!(
+        plan.source.format,
+        InputFormat::ScioF32 | InputFormat::ScioF64 | InputFormat::ScioU64
+    ) {
+        digest_matrix(&input.input, &mut files)?;
+    }
     for ids in [&input.feature_ids, &input.observation_ids]
         .into_iter()
         .flatten()
@@ -96,11 +167,13 @@ pub(super) fn capture(cli: &Cli, path: &Path) -> Result<Json, Box<dyn Error>> {
         Command::Aggregate { groups, .. } => digest(groups, &mut files)?,
         Command::Vstack(s) | Command::Hstack(s) => digest(&s.right, &mut files)?,
         Command::Add(s) | Command::Subtract(s) | Command::Multiply(s) => {
-            digest(&s.right, &mut files)?
+            digest_matrix(&s.right, &mut files)?
         }
         Command::Matvec { vector, .. }
         | Command::Spmm { right: vector, .. }
-        | Command::Spgemm(BinaryProduct { right: vector, .. }) => digest(vector, &mut files)?,
+        | Command::Spgemm(BinaryProduct { right: vector, .. }) => {
+            digest_matrix(vector, &mut files)?
+        }
         _ => {}
     }
     let mut record = json!({"schema":1,"version":env!("CARGO_PKG_VERSION"),"arguments":std::env::args_os().skip(1).map(|s|s.into_string().map_err(|_|"non-UTF-8 argument")).collect::<Result<Vec<_>,_>>()?,"sha256":files,"source_layer":input.layer,"threads":cli.threads.get()});
@@ -170,6 +243,7 @@ pub(super) fn publish(path: &Path, record: &Json) -> CliResult {
 
 fn build_identity() -> Json {
     let lock = include_str!("../../Cargo.lock");
+    let mut sources = BTreeMap::<_, Vec<_>>::new();
     let mut dependencies = BTreeMap::<_, Vec<_>>::new();
     for package in lock.split("[[package]]").skip(1) {
         let field = |name: &str| {
@@ -180,9 +254,24 @@ fn build_identity() -> Json {
         };
         if let (Some(name), Some(version)) = (field("name = "), field("version = ")) {
             dependencies.entry(name).or_default().push(version);
+            let source = field("source = ");
+            let revision = if source.is_none()
+                && (name == "kira-matrix" || name.starts_with("kira-matrix-"))
+            {
+                option_env!("KIRA_MATRIX_REVISION")
+            } else {
+                None
+            };
+            sources
+                .entry(name)
+                .or_default()
+                .push(json!({"version":version,"source":source,
+                "checksum":field("checksum = "),"workspace_revision":revision}));
         }
     }
-    json!({"revision":option_env!("KIRA_MATRIX_REVISION"),"dirty":option_env!("KIRA_MATRIX_DIRTY").map(|v|v=="true"),"lock_sha256":hex(lock.as_bytes()),"locked_dependencies":dependencies})
+    json!({"revision":option_env!("KIRA_MATRIX_REVISION"),"dirty":option_env!("KIRA_MATRIX_DIRTY").map(|v|v=="true"),"lock_sha256":hex(lock.as_bytes()),"locked_dependencies":dependencies,
+        "locked_sources":sources,"target":env!("KIRA_BUILD_TARGET"),"compiler":env!("KIRA_BUILD_RUSTC"),
+        "features":env!("KIRA_BUILD_FEATURES").split(',').filter(|s| !s.is_empty()).collect::<Vec<_>>() })
 }
 
 fn hex(data: &[u8]) -> String {
@@ -191,7 +280,7 @@ fn hex(data: &[u8]) -> String {
         .map(|b| format!("{b:02x}"))
         .collect()
 }
-fn ordered(ids: &[String]) -> String {
+pub(super) fn ordered(ids: &[String]) -> String {
     let mut sha = Sha256::new();
     for id in ids {
         sha.update((id.len() as u64).to_le_bytes());
@@ -208,22 +297,80 @@ pub(super) fn source_hash(path: &Path) -> Result<String, Box<dyn Error>> {
         .ok_or("expected a regular input")?)
 }
 
-pub(super) fn complete(cli: &Cli, record: &mut Json) -> CliResult {
+fn observation_hash(input: &Input) -> Option<String> {
+    input
+        .group_axis_hash
+        .get()
+        .cloned()
+        .or_else(|| input.resolved_observations.get().map(|ids| ordered(ids)))
+}
+
+fn result_axes(cli: &Cli, plan: &ExecutionPlan, path: &Path) -> Result<Json, Box<dyn Error>> {
+    let input = cli.command.input();
+    if let Some(samples) = input.sample_axis_hash.get() {
+        return Ok(
+            json!({"features_sha256":input.resolved_features.get().map(|ids|ordered(ids)), "observations_sha256":samples}),
+        );
+    }
+    #[cfg(any(feature = "hdf5", feature = "zarr"))]
+    if let Some((features, observations)) = annotated::output_axes(path, cli.max_segments)? {
+        return Ok(
+            json!({"features_sha256":ordered(&features),"observations_sha256":ordered(&observations)}),
+        );
+    }
+    if path.extension().is_some_and(|ext| ext == "mtxbundle")
+        && let Some(bundle) = super::market_bundle::MarketBundle::discover(path, cli.max_segments)?
+    {
+        return Ok(
+            json!({"features_sha256":ordered(&bundle.var),"observations_sha256":ordered(&bundle.obs)}),
+        );
+    }
+    // Matrix-only exports have no physical labels. Preserve their logical axes
+    // only when the operation defines a mapping to input identifiers.
+    let hash = |axis: Option<&Vec<String>>, row: bool| -> Option<String> {
+        let ids = axis?;
+        match &cli.command {
+            Command::Select { rows, cols, .. } => {
+                let selection = if row { rows } else { cols };
+                let labels = selection
+                    .iter()
+                    .map(|&i| ids.get(i as usize).cloned())
+                    .collect::<Option<Vec<_>>>()?;
+                Some(ordered(&labels))
+            }
+            Command::Slice { rows, cols, .. } => {
+                let range = if row { rows } else { cols };
+                if let Some(range) = range {
+                    Some(ordered(ids.get(range.start as usize..range.end as usize)?))
+                } else {
+                    Some(ordered(ids))
+                }
+            }
+            Command::Vstack(_)
+            | Command::Hstack(_)
+            | Command::Spgemm(_)
+            | Command::Aggregate { .. }
+            | Command::Pseudobulk { .. } => None,
+            _ => Some(ordered(ids)),
+        }
+    };
+    let rows = matches!(plan.axes.observations, Direction::Rows);
+    Ok(
+        json!({"features_sha256":hash(input.resolved_features.get(), !rows), "observations_sha256":hash(input.resolved_observations.get(), rows)}),
+    )
+}
+
+pub(super) fn complete(cli: &Cli, plan: &ExecutionPlan, record: &mut Json) -> CliResult {
     let input = cli.command.input();
     record["precision_losses"] = json!(input.precision_losses.get());
     record["backed_workers"] = json!(input.backed_workers.get());
-    record["axes"] = json!({"features_sha256":input.resolved_features.get().map(|ids|ordered(ids)),"observations_sha256":input.resolved_observations.get().map(|ids|ordered(ids))});
+    record["axes"] = json!({"features_sha256":input.resolved_features.get().map(|ids|ordered(ids)),"observations_sha256":observation_hash(input),"positional":input.positional});
     if let Some(paths) = input.import_paths.get() {
-        let mut labels = BTreeMap::new();
-        for p in paths {
-            if record["sha256"]
-                .get(p.to_str().ok_or("non-UTF-8 label path")?)
-                .is_none()
-            {
-                digest(p, &mut labels)?;
-            }
-        }
-        for (p, sha) in labels {
+        for (p, sha) in input
+            .import_digests
+            .get()
+            .ok_or("missing reader checksums")?
+        {
             record["sha256"][p] = json!(sha);
         }
         record["reader_files"] = json!(paths);
@@ -256,7 +403,9 @@ pub(super) fn complete(cli: &Cli, record: &mut Json) -> CliResult {
         let mut files = BTreeMap::new();
         digest(path, &mut files)?;
         record["output_sha256"] = json!(files);
+        record["output_axes"] = result_axes(cli, plan, path)?;
     }
+    record["status"] = json!("complete");
     Ok(())
 }
 
@@ -265,8 +414,9 @@ pub(super) fn bundle_record(cli: &Cli, stage: &Path, record: &mut Json) -> CliRe
     let input = cli.command.input();
     record["build"] = build_identity();
     record["features_sha256"] = json!(input.resolved_features.get().map(|ids| ordered(ids)));
-    record["observations_sha256"] =
-        json!(input.resolved_observations.get().map(|ids| ordered(ids)));
+    record["observations_sha256"] = json!(observation_hash(input));
+    record["output_axes"] = json!({"features_sha256":record["features_sha256"], "observations_sha256":input.sample_axis_hash.get()});
+    record["status"] = json!("complete");
     let mut inputs = BTreeMap::new();
     if let Some(paths) = input.import_paths.get() {
         for path in paths {
@@ -280,7 +430,7 @@ pub(super) fn bundle_record(cli: &Cli, stage: &Path, record: &mut Json) -> CliRe
         {
             return Err("place the bundle outside the source dataset".into());
         }
-        digest(&input.input, &mut inputs)?;
+        digest_matrix(&input.input, &mut inputs)?;
     }
     if let Command::Pseudobulk {
         cell_ids, metadata, ..
@@ -289,6 +439,7 @@ pub(super) fn bundle_record(cli: &Cli, stage: &Path, record: &mut Json) -> CliRe
         for path in [
             cell_ids.as_ref(),
             input.feature_ids.as_ref(),
+            input.observation_ids.as_ref(),
             Some(metadata),
         ]
         .into_iter()
