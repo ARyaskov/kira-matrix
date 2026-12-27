@@ -1,6 +1,40 @@
 use std::{num::NonZeroUsize, thread};
 
-use crate::{Error, Index, capacity};
+use crate::{AccumulationMode, Error, Index, capacity};
+
+/// Limits parallel work and optionally overrides the estimated startup cost.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Parallelism {
+    /// Upper bound on simultaneous workers, including the calling thread.
+    pub max_workers: NonZeroUsize,
+    /// Work units that a new worker must save. A unit is one compressed row
+    /// or stored value per output lane. The default depends on the kernel.
+    pub min_work_per_worker: Option<NonZeroUsize>,
+}
+
+impl From<NonZeroUsize> for Parallelism {
+    fn from(max_workers: NonZeroUsize) -> Self {
+        Self {
+            max_workers,
+            min_work_per_worker: None,
+        }
+    }
+}
+
+pub(crate) enum Workload {
+    Reduction,
+    Product(AccumulationMode),
+}
+
+impl Workload {
+    fn startup_work(self) -> u128 {
+        match self {
+            Self::Reduction => 32_768,
+            Self::Product(AccumulationMode::Fast) => 65_536,
+            Self::Product(_) => 16_384,
+        }
+    }
+}
 
 /// Processes disjoint row chunks using compressed offsets as work estimates.
 /// Every row adds a unit of work, including rows without stored entries.
@@ -8,23 +42,19 @@ pub(crate) fn for_each_chunk_mut<T: Send, P: Index>(
     output: &mut [T],
     stride: usize,
     offsets: &[P],
-    min_work: u128,
-    requested: NonZeroUsize,
+    workload: Workload,
+    parallelism: Parallelism,
     operation: impl Fn(usize, &mut [T]) -> Result<(), Error> + Sync,
 ) -> Result<(), Error> {
     if output.is_empty() {
         return Ok(());
     }
     debug_assert_eq!(output.len() / stride, offsets.len() - 1);
-    let rows = offsets.len() - 1;
     let available = thread::available_parallelism().map_or(1, NonZeroUsize::get);
-    let total = work_prefix(offsets, rows).saturating_mul(stride as u128);
-    let workers = requested.get().min(available).min(rows);
-    let workers = (workers as u128).min(total / min_work) as usize;
-    if workers <= 1 {
+    let Some(ends) = plan_chunks(offsets, stride, workload, parallelism, available)? else {
         return operation(0, output);
-    }
-    let ends = chunk_ends(offsets, workers)?;
+    };
+    let workers = ends.len();
     thread::scope(|scope| {
         let (first, mut remaining) = output.split_at_mut(ends[0] * stride);
         let mut handles = capacity(workers - 1)?;
@@ -48,6 +78,46 @@ pub(crate) fn for_each_chunk_mut<T: Send, P: Index>(
         }
         result
     })
+}
+
+fn plan_chunks<P: Index>(
+    offsets: &[P],
+    stride: usize,
+    workload: Workload,
+    parallelism: Parallelism,
+    available: usize,
+) -> Result<Option<Vec<usize>>, Error> {
+    let rows = offsets.len() - 1;
+    let startup = parallelism
+        .min_work_per_worker
+        .map_or_else(|| workload.startup_work(), |work| work.get() as u128);
+    let total = work_prefix(offsets, rows).saturating_mul(stride as u128);
+    let limit = parallelism.max_workers.get().min(available).min(rows);
+    let limit = (limit as u128).min(total / startup) as usize;
+    let mut best = None;
+    let mut best_cost = total;
+    let mut workers = 2;
+    while workers <= limit {
+        let ends = chunk_ends(offsets, workers)?;
+        let mut previous = 0;
+        let mut longest = 0;
+        for &end in &ends {
+            longest = longest.max(work_prefix(offsets, end) - work_prefix(offsets, previous));
+            previous = end;
+        }
+        let cost = longest
+            .saturating_mul(stride as u128)
+            .saturating_add(startup.saturating_mul((workers - 1) as u128));
+        if cost < best_cost {
+            best = Some(ends);
+            best_cost = cost;
+        }
+        if workers == limit {
+            break;
+        }
+        workers = workers.saturating_mul(2).min(limit);
+    }
+    Ok(best)
 }
 
 fn work_prefix<P: Index>(offsets: &[P], row: usize) -> u128 {
@@ -113,6 +183,77 @@ mod tests {
         assert_eq!(
             chunk_ends(&[0_u64, 0, 1000, 1000, 1000], 4).unwrap(),
             [1, 2, 3, 4]
+        );
+    }
+
+    #[test]
+    fn planner_accounts_for_work_width_and_startup() {
+        let segments = [0_u64, 2000, 4000, 6000, 8000];
+        let options = NonZeroUsize::new(8).unwrap().into();
+        assert!(
+            plan_chunks(&segments, 1, Workload::Reduction, options, 8)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            plan_chunks(
+                &segments,
+                16,
+                Workload::Product(AccumulationMode::Fast),
+                options,
+                8
+            )
+            .unwrap()
+            .is_none()
+        );
+        let ends = plan_chunks(
+            &segments,
+            16,
+            Workload::Product(AccumulationMode::Compensated),
+            options,
+            8,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(ends, [2, 4]);
+        assert!(
+            plan_chunks(
+                &segments,
+                16,
+                Workload::Product(AccumulationMode::Compensated),
+                options,
+                1
+            )
+            .unwrap()
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn planner_avoids_indivisible_work_and_honors_the_override() {
+        let skewed = [0_u64, 500_000, 500_000, 500_000, 500_000];
+        let options = NonZeroUsize::new(4).unwrap().into();
+        assert!(
+            plan_chunks(&skewed, 1, Workload::Reduction, options, 4)
+                .unwrap()
+                .is_none()
+        );
+        let balanced = [0_u64, 1, 2, 3, 4, 5, 6, 7, 8];
+        let forced = Parallelism {
+            max_workers: NonZeroUsize::new(4).unwrap(),
+            min_work_per_worker: NonZeroUsize::new(1),
+        };
+        assert_eq!(
+            plan_chunks(&balanced, 1, Workload::Reduction, forced, 4)
+                .unwrap()
+                .unwrap(),
+            [2, 4, 6, 8]
+        );
+        assert_eq!(
+            plan_chunks(&balanced, 1, Workload::Reduction, forced, 2)
+                .unwrap()
+                .unwrap(),
+            [4, 8]
         );
     }
 }

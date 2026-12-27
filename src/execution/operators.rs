@@ -141,7 +141,7 @@ where
         Command::Sum(reduction) => {
             if let Some(axis) = reduction.axis {
                 check_axis_length(shape, axis, cli.max_segments)?;
-                for sum in matrix.sums_wide_parallel(axis.into(), cli.threads)? {
+                for sum in matrix.sums_wide_parallel_with_config(axis.into(), parallelism(cli))? {
                     writeln!(stdout, "{sum}")?;
                 }
             } else {
@@ -453,12 +453,13 @@ where
         } => {
             let left = kira_matrix::Csr::new(matrix, cli.max_segments)?;
             let dense = read_dense_panel(right, shape, *right_columns, cli.max_entries)?;
-            let product = kira_matrix::spmm_parallel(
+            let product = kira_matrix::spmm_parallel_with_config(
                 left.view(),
                 &dense,
                 *right_columns,
                 cli.max_entries,
-                cli.threads,
+                parallelism(cli),
+                kira_matrix::AccumulationMode::default(),
             )?;
             write_dense_panel(stdout, &product, *right_columns)?;
         }
@@ -470,6 +471,13 @@ where
         }
     }
     Ok(())
+}
+
+fn parallelism(cli: &Cli) -> kira_matrix::Parallelism {
+    kira_matrix::Parallelism {
+        max_workers: cli.threads,
+        min_work_per_worker: cli.parallel_min_work,
+    }
 }
 
 pub(super) fn write_stats(

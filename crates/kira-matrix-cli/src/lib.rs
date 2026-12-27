@@ -27,6 +27,9 @@ pub struct Cli {
     /// Maximum workers for compressed-axis sums and CSR panel products.
     #[arg(long, global = true, default_value = "1")]
     pub threads: std::num::NonZeroUsize,
+    /// Override the estimated work that each extra worker must save.
+    #[arg(long, global = true)]
+    pub parallel_min_work: Option<std::num::NonZeroUsize>,
     /// Observation axis. Required for biological operations on unlabelled matrices.
     #[arg(long, global = true, value_enum)]
     pub observations: Option<Direction>,

@@ -1,7 +1,8 @@
 use std::{fmt, num::NonZeroUsize};
 
 use crate::{
-    Axis, DType, Error, ExactCast, Index, Layout, Numeric, Shape, SparseView, Value, filled,
+    Axis, DType, Error, ExactCast, Index, Layout, Numeric, Parallelism, Shape, SparseView, Value,
+    filled,
 };
 
 /// A reduction result carrying the mathematical value independently of the
@@ -164,6 +165,19 @@ impl<T: ExactCast, I: Index, P: Index> SparseView<'_, T, I, P> {
         I: Sync,
         P: Sync,
     {
+        self.sums_wide_parallel_with_config(axis, workers.into())
+    }
+
+    pub fn sums_wide_parallel_with_config(
+        self,
+        axis: Axis,
+        parallelism: Parallelism,
+    ) -> Result<Vec<WideSum>, Error>
+    where
+        T: Sync,
+        I: Sync,
+        P: Sync,
+    {
         let (count, _) = axis.order(self.shape().rows, self.shape().cols);
         let count = usize::try_from(count).map_err(|_| Error::Overflow("reduction axis"))?;
         let mut sums = filled(count, WideAccumulator::zero(T::DTYPE))?;
@@ -175,8 +189,8 @@ impl<T: ExactCast, I: Index, P: Index> SparseView<'_, T, I, P> {
                 &mut sums,
                 1,
                 self.indptr(),
-                32_768,
-                workers,
+                crate::parallel::Workload::Reduction,
+                parallelism,
                 |start, output| {
                     for (major, sum) in (start..).zip(output) {
                         let (_, values) = self.segment(major).expect("validated segment");

@@ -29,9 +29,10 @@ mod projection;
 
 pub use kira_matrix_core::{
     AccumulationMode, Axis, CooMatrix, DType, DuplicatePolicy, Error, ExactCast, ExactFloat, Index,
-    Layout, MeasurementValidator, Moments, Numeric, Shape, SparseBlock, SparseBlocks, SparseMatrix,
-    SparseView, Transform, TransformPlan, TypedSparseMatrix, Value, WideSum, ZeroPolicy,
-    check_hardware, concatenate, spmm, spmm_parallel, spmm_parallel_with_mode, spmm_with_mode,
+    Layout, MeasurementValidator, Moments, Numeric, Parallelism, Shape, SparseBlock, SparseBlocks,
+    SparseMatrix, SparseView, Transform, TransformPlan, TypedSparseMatrix, Value, WideSum,
+    ZeroPolicy, check_hardware, concatenate, spmm, spmm_parallel, spmm_parallel_with_config,
+    spmm_parallel_with_mode, spmm_with_mode,
 };
 use kira_matrix_core::{capacity, filled};
 #[cfg(feature = "hdf5")]

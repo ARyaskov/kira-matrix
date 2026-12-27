@@ -1,8 +1,8 @@
 use std::num::NonZeroUsize;
 
 use crate::{
-    AccumulationMode, Error, ExactFloat, Index, Layout, Shape, SparseView, Value, check_hardware,
-    filled,
+    AccumulationMode, Error, ExactFloat, Index, Layout, Parallelism, Shape, SparseView, Value,
+    check_hardware, filled,
 };
 
 /// Multiplies CSR by a dense row-major f64 matrix. The output is
@@ -67,6 +67,24 @@ pub fn spmm_parallel_with_mode<T: ExactFloat + Sync, I: Index + Sync, P: Index +
     workers: NonZeroUsize,
     mode: AccumulationMode,
 ) -> Result<Vec<f64>, Error> {
+    spmm_parallel_with_config(
+        matrix,
+        right,
+        right_cols,
+        max_output_entries,
+        workers.into(),
+        mode,
+    )
+}
+
+pub fn spmm_parallel_with_config<T: ExactFloat + Sync, I: Index + Sync, P: Index + Sync>(
+    matrix: SparseView<'_, T, I, P>,
+    right: &[f64],
+    right_cols: usize,
+    max_output_entries: usize,
+    parallelism: Parallelism,
+    mode: AccumulationMode,
+) -> Result<Vec<f64>, Error> {
     let kernel = RowKernel::new()?;
     let mut output = spmm_output(matrix, right, right_cols, max_output_entries)?;
     if right_cols != 0 {
@@ -74,8 +92,8 @@ pub fn spmm_parallel_with_mode<T: ExactFloat + Sync, I: Index + Sync, P: Index +
             &mut output,
             right_cols,
             matrix.indptr(),
-            65_536,
-            workers,
+            crate::parallel::Workload::Product(mode),
+            parallelism,
             |start, output| multiply_rows(matrix, right, right_cols, &kernel, mode, start, output),
         )?;
     }

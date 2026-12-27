@@ -50,3 +50,41 @@ fn skewed_segments_produce_exact_parallel_reductions_and_panels() {
         }
     }
 }
+
+#[test]
+fn parallel_grain_cli_override_preserves_compressed_axis_sums() {
+    use std::{fs, process::Command};
+
+    let temporary = tempfile::tempdir().unwrap();
+    let matrix = temporary.path().join("workload.mtx");
+    fs::write(
+        &matrix,
+        "%%MatrixMarket matrix coordinate integer general\n4 2 4\n1 2 3\n2 1 11\n3 1 17\n4 2 41\n",
+    )
+    .unwrap();
+    let sum = |work: &str| {
+        Command::new(env!("CARGO_BIN_EXE_kira-matrix"))
+            .args([
+                "sum",
+                "--axis",
+                "rows",
+                "--threads",
+                "4",
+                "--parallel-min-work",
+                work,
+                "--input",
+            ])
+            .arg(&matrix)
+            .output()
+            .unwrap()
+    };
+    let output = sum("1");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"3\n11\n17\n41\n");
+    assert_eq!(sum("10000000").stdout, output.stdout);
+    assert!(!sum("0").status.success());
+}

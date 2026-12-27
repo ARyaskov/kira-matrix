@@ -1,8 +1,8 @@
 use std::{collections::HashMap, num::NonZeroUsize, ops::Range};
 
 use crate::{
-    AccumulationMode, CooMatrix, DuplicatePolicy, Error, Index, Layout, Shape, SparseMatrix,
-    SparseView, Value, ZeroPolicy, capacity, filled, reductions::CompensatedSum,
+    AccumulationMode, CooMatrix, DuplicatePolicy, Error, Index, Layout, Parallelism, Shape,
+    SparseMatrix, SparseView, Value, ZeroPolicy, capacity, filled, reductions::CompensatedSum,
 };
 
 /// A mathematical axis. An axis reduction reports one result per label on
@@ -55,6 +55,20 @@ impl<T: Value, I: Index, P: Index> SparseView<'_, T, I, P> {
         P: Sync,
         T::Sum: Send,
     {
+        self.sums_parallel_with_config(axis, workers.into())
+    }
+
+    pub fn sums_parallel_with_config(
+        self,
+        axis: Axis,
+        parallelism: Parallelism,
+    ) -> Result<Vec<T::Sum>, Error>
+    where
+        T: Sync,
+        I: Sync,
+        P: Sync,
+        T::Sum: Send,
+    {
         if !matches!(
             (self.layout(), axis),
             (Layout::Csr, Axis::Rows) | (Layout::Csc, Axis::Columns)
@@ -66,8 +80,8 @@ impl<T: Value, I: Index, P: Index> SparseView<'_, T, I, P> {
             &mut sums,
             1,
             self.indptr(),
-            32_768,
-            workers,
+            crate::parallel::Workload::Reduction,
+            parallelism,
             |start, output| {
                 for (major, sum) in (start..).zip(output) {
                     let (_, segment) = self.segment(major).expect("validated segment");
