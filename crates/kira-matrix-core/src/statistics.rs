@@ -323,20 +323,37 @@ impl<T: ExactFloat, I: Index, P: Index> SparseView<'_, T, I, P> {
             for &value in segment {
                 values.push(value.exact_f64()?);
             }
-            values.sort_unstable_by(f64::total_cmp);
             let zeros = length - values.len() as u64;
-            let negative = values.partition_point(|&value| value < 0.0) as u64;
-            let lookup = |rank| {
+            let negative = values.iter().filter(|&&value| value < 0.0).count() as u64;
+            let stored_index = |rank| {
                 if rank < negative {
-                    values[rank as usize]
+                    Some(rank as usize)
                 } else if rank - negative < zeros {
-                    0.0
+                    None
                 } else {
-                    values[(rank - zeros) as usize]
+                    Some((rank - zeros) as usize)
                 }
             };
-            let lower = lookup(lower_rank);
-            let upper = lookup(upper_rank);
+            let lower_index = stored_index(lower_rank);
+            let upper_index = stored_index(upper_rank);
+            let (lower, upper) = match (lower_index, upper_index) {
+                (None, None) => (0.0, 0.0),
+                (None, Some(upper)) => {
+                    (0.0, *values.select_nth_unstable_by(upper, f64::total_cmp).1)
+                }
+                (Some(lower), upper) => {
+                    let (_, value, tail) = values.select_nth_unstable_by(lower, f64::total_cmp);
+                    let upper = match upper {
+                        None => 0.0,
+                        Some(index) if index == lower => *value,
+                        Some(_) => *tail
+                            .iter()
+                            .min_by(|a, b| a.total_cmp(b))
+                            .expect("adjacent stored order statistic"),
+                    };
+                    (*value, upper)
+                }
+            };
             result.push(Some(if lower_rank == upper_rank {
                 lower
             } else {
