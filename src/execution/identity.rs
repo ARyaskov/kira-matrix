@@ -8,7 +8,8 @@ pub(super) fn needed(cli: &Cli) -> bool {
 }
 
 pub(super) fn requires_labels(cli: &Cli) -> bool {
-    cli.command.input().feature_ids.is_some()
+    cli.command.input().gene_id_column.is_some()
+        || cli.command.input().feature_ids.is_some()
         || cli.command.input().observation_ids.is_some()
         || matches!(
             cli.command,

@@ -205,7 +205,34 @@ pub(super) fn publish<T: ExactCast + CliValue + Sync, I: kira_matrix::Index + Sy
             })?;
         }
     }
-    let meta = json!({"schema_version":1,"producer":"kira-matrix","tool_version":env!("CARGO_PKG_VERSION"),"rows":"features","columns":"samples","shape":[features.len(),sample_ids.len()],"matrix_field":if weighted{"real"}else{"integer"},"value_units":if weighted{"weighted_assignments"}else{"integer_assignments"},"source_unit":cli.measurement_unit.map(|u|format!("{u:?}")),"coverage":"complete","consumer":if scg{"kira-scg"}else{"kira-count"}});
+    let types: BTreeSet<_> = input
+        .feature_annotations
+        .get()
+        .into_iter()
+        .flatten()
+        .map(|(_, ty)| ty.as_str())
+        .collect();
+    if !scg && types.len() > 1 {
+        return Err("kira-count requires a single feature type".into());
+    }
+    let source_unit = cli
+        .measurement_unit
+        .or(input.source_unit.get().copied())
+        .map(|unit| match unit {
+            Unit::Umi => "umi",
+            Unit::Read => "read",
+            Unit::Molecule => "molecule",
+            Unit::WeightedCount => "weighted-count",
+            Unit::Indicator => "indicator",
+        });
+    let meta = json!({
+        "schema_version":1,"producer":"kira-matrix","tool_version":env!("CARGO_PKG_VERSION"),
+        "rows":"features","columns":"samples","shape":[features.len(),sample_ids.len()],
+        "matrix_field":if weighted{"real"}else{"integer"},
+        "value_units":if weighted{"weighted_assignments"}else{"integer_assignments"},
+        "source_unit":source_unit,"feature_type":types.first().filter(|t|types.len()==1&&!t.is_empty()),
+        "coverage":"complete","consumer":if scg{"kira-scg"}else{"kira-count"}
+    });
     fs::write(path("metadata.json"), serde_json::to_vec_pretty(&meta)?)?;
     let mut record = json!({"stage":"pseudobulk","tool_version":env!("CARGO_PKG_VERSION"),"group_by":group_by,"input":input.input,"source_layer":input.layer,"input_state":cli.input_state.map(Scale::label),"metadata_sha256":provenance::source_hash(metadata)?,"input_observations":design.groups.len(),"observation_unit":if samples_as_input {"sample"}else{"cell"},"schema":meta});
     provenance::bundle_record(cli, stage.path(), &mut record)?;

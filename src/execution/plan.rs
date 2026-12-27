@@ -347,7 +347,7 @@ impl ExecutionPlan {
             || input.shared_labels
             || input.missing_as_zero
             || input.symbols
-            || custom_columns)
+            || (custom_columns && !matches!(format, InputFormat::H5ad | InputFormat::Zarr)))
             && !matches!(
                 format,
                 InputFormat::ScioF32 | InputFormat::ScioU64 | InputFormat::ScioF64

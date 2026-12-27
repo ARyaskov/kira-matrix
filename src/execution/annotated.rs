@@ -118,12 +118,14 @@ pub(super) fn resolve_axes(cli: &Cli, backend: Backend, plan: &ExecutionPlan) ->
     };
     let slot = anndata_slot(input.layer.as_deref());
     if identity::needed(cli) {
+        let feature_column = input.gene_id_column.as_deref();
         let features = access_backend!(
             backend,
-            axis_labels,
+            axis_keys,
             &input.input,
             slot,
             Axis::Columns,
+            feature_column,
             cli.max_segments
         )
         .map_err(backed_error)?;
@@ -150,15 +152,45 @@ pub(super) fn resolve_axes(cli: &Cli, backend: Backend, plan: &ExecutionPlan) ->
             let types =
                 access_backend!(backend, feature_types, &input.input, slot, cli.max_segments)
                     .map_err(backed_error)?;
-            let names = access_backend!(
-                backend,
-                variable_field,
-                &input.input,
-                slot,
-                cli.max_segments,
-                &["gene_symbols", "gene_name"]
-            )
-            .map_err(backed_error)?;
+            let names = if let Some(symbol) = input.gene_symbol_column.as_deref() {
+                Some(
+                    access_backend!(
+                        backend,
+                        axis_keys,
+                        &input.input,
+                        slot,
+                        Axis::Columns,
+                        Some(symbol),
+                        cli.max_segments
+                    )
+                    .map_err(backed_error)?,
+                )
+            } else {
+                let symbols = access_backend!(
+                    backend,
+                    variable_field,
+                    &input.input,
+                    slot,
+                    cli.max_segments,
+                    &["gene_symbols", "gene_name"]
+                )
+                .map_err(backed_error)?;
+                if symbols.is_none() && feature_column.is_some() {
+                    Some(
+                        access_backend!(
+                            backend,
+                            axis_labels,
+                            &input.input,
+                            slot,
+                            Axis::Columns,
+                            cli.max_segments
+                        )
+                        .map_err(backed_error)?,
+                    )
+                } else {
+                    symbols
+                }
+            };
             if names.as_ref().is_some_and(|n| n.len() != features.len()) {
                 return Err("invalid variable symbol column".into());
             }
@@ -207,12 +239,18 @@ pub(super) fn read(
         } else {
             Axis::Columns
         };
+        let key = if axis == Axis::Columns {
+            input.gene_id_column.as_deref()
+        } else {
+            None
+        };
         for label in access_backend!(
             backend,
-            axis_labels,
+            axis_keys,
             &input.input,
             slot,
             axis,
+            key,
             cli.max_segments
         )
         .map_err(backed_error)?

@@ -575,6 +575,8 @@ pub struct Input {
     #[arg(long)]
     pub observation_ids: Option<PathBuf>,
     #[arg(skip)]
+    pub source_unit: std::sync::OnceLock<Unit>,
+    #[arg(skip)]
     pub sample_input: std::sync::OnceLock<bool>,
     #[arg(skip)]
     pub validated_axes: std::sync::OnceLock<(u64, u64)>,

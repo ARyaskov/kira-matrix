@@ -327,18 +327,53 @@ fn dispatch(cli: &Cli, plan: &ExecutionPlan, stdout: &mut impl Write) -> CliResu
                 AssignmentUnit::Integer => Scale::Counts,
                 AssignmentUnit::Weighted => Scale::FractionalCounts,
             };
+            use kira_matrix::dataset::MeasurementUnit as Origin;
+            let source = match data.source_unit {
+                Origin::Umi => Some(Unit::Umi),
+                Origin::Read => Some(Unit::Read),
+                Origin::Molecule => Some(Unit::Molecule),
+                Origin::WeightedCount => Some(Unit::WeightedCount),
+                Origin::Unknown if state == Scale::FractionalCounts => Some(Unit::WeightedCount),
+                _ => None,
+            };
             if cli.input_state.is_some_and(|s| s != state)
-                || cli.measurement_unit.is_some_and(|unit| {
-                    unit != Unit::WeightedCount || state != Scale::FractionalCounts
-                })
+                || cli
+                    .measurement_unit
+                    .is_some_and(|unit| Some(unit) != source)
             {
                 return Err("input declaration conflicts with count bundle assignments".into());
+            }
+            if let Some(unit) = source {
+                input
+                    .source_unit
+                    .set(unit)
+                    .map_err(|_| "source unit already resolved")?;
+            }
+            if let Some(ty) = data.feature_type.as_ref()
+                && matches!(
+                    cli.command,
+                    Command::Pseudobulk {
+                        bundle: Some(_),
+                        ..
+                    }
+                )
+            {
+                input
+                    .feature_annotations
+                    .set(
+                        data.features
+                            .ids()
+                            .iter()
+                            .map(|id| (id.clone(), ty.clone()))
+                            .collect(),
+                    )
+                    .map_err(|_| "feature annotations already resolved")?;
             }
             if matches!(cli.command, Command::Inspect(_)) {
                 writeln!(
                     stdout,
-                    "assignment_unit\t{:?}\nproducer_version\t{}",
-                    data.unit, data.producer_version
+                    "assignment_unit\t{:?}\nproducer_version\t{}\nsource_unit\t{:?}",
+                    data.unit, data.producer_version, data.source_unit
                 )?;
             }
             if matches!(cli.command, Command::Obs(_) | Command::Var(_)) {

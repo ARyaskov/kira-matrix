@@ -210,3 +210,68 @@ fn pooling_preserves_members_and_rejects_mixed_conditions() {
             .contains("n_cells")
     );
 }
+
+#[test]
+fn source_units_round_trip_and_mixed_assays_do_not_collapse() {
+    use kira_matrix::dataset::MeasurementUnit;
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path();
+    fs::write(
+        p.join("matrix.mtx"),
+        "%%MatrixMarket matrix coordinate integer general\n2 1 2\n1 1 5\n2 1 3\n",
+    )
+    .unwrap();
+    fs::write(p.join("barcodes.tsv"), "x\n").unwrap();
+    fs::write(p.join("meta"), "barcode\tsample_id\nx\tS\n").unwrap();
+    let run = |kind: &str| {
+        fs::write(
+            p.join("features.tsv"),
+            format!("g1\tX\tGene Expression\ng2\tX\t{kind}\n"),
+        )
+        .unwrap();
+        Command::new(env!("CARGO_BIN_EXE_kira-matrix"))
+            .current_dir(p)
+            .args([
+                "pseudobulk",
+                "--input",
+                "matrix.mtx",
+                "--bundle",
+                "kira-count",
+                "--input-state",
+                "counts",
+                "--measurement-unit",
+                "umi",
+                "--feature-type",
+                "all",
+                "--metadata",
+                "meta",
+                "--output",
+                "bundle",
+            ])
+            .output()
+            .unwrap()
+    };
+    assert!(!run("Antibody Capture").status.success());
+    assert!(!p.join("bundle").exists());
+    let cmd = run("Gene Expression");
+    assert!(cmd.status.success(), "{cmd:?}");
+    let bundle = CountBundle::read(&p.join("bundle"), 8, 8).unwrap();
+    assert_eq!(bundle.source_unit, MeasurementUnit::Umi);
+    assert_eq!(bundle.feature_type.as_deref(), Some("Gene Expression"));
+    for unit in ["umi", "read"] {
+        let cmd = Command::new(env!("CARGO_BIN_EXE_kira-matrix"))
+            .current_dir(p)
+            .args([
+                "sum",
+                "--input",
+                "bundle",
+                "--input-state",
+                "counts",
+                "--measurement-unit",
+                unit,
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(cmd.status.success(), unit == "umi", "{cmd:?}");
+    }
+}

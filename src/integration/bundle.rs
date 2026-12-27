@@ -1,5 +1,6 @@
 //! Versioned interchange of sample-by-feature count bundles written by kira-count.
 use super::*;
+use crate::dataset::MeasurementUnit;
 use crate::{
     AxisMetadata, MatrixState, Orientation,
     market::{MarketMatrix, MarketOptions, read_matrix_market},
@@ -24,6 +25,9 @@ pub struct CountBundle {
     pub features: AxisMetadata,
     pub matrix: MarketMatrix,
     pub unit: AssignmentUnit,
+    /// Unit before aggregation, independent of the assignment representation.
+    pub source_unit: MeasurementUnit,
+    pub feature_type: Option<String>,
     pub producer_version: String,
 }
 impl CountBundle {
@@ -101,7 +105,32 @@ impl CountBundle {
             }
             _ => return Err("count matrix disagrees with declared shape, field or units".into()),
         };
+        let source_unit = match metadata.get("source_unit") {
+            None | Some(serde_json::Value::Null) => MeasurementUnit::Unknown,
+            Some(v) => match (v.as_str(), &unit) {
+                (Some("umi" | "Umi"), AssignmentUnit::Integer) => MeasurementUnit::Umi,
+                (Some("read" | "Read"), AssignmentUnit::Integer) => MeasurementUnit::Read,
+                (Some("molecule" | "Molecule"), AssignmentUnit::Integer) => {
+                    MeasurementUnit::Molecule
+                }
+                (Some("weighted-count" | "WeightedCount"), AssignmentUnit::Weighted) => {
+                    MeasurementUnit::WeightedCount
+                }
+                _ => return Err("incompatible or unknown source measurement unit".into()),
+            },
+        };
+        let feature_type = match metadata.get("feature_type") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(v) => Some(
+                v.as_str()
+                    .filter(|s| !s.trim().is_empty() && !s.contains(['\t', '\r', '\n']))
+                    .ok_or("invalid count bundle feature type")?
+                    .to_owned(),
+            ),
+        };
         Ok(Self {
+            source_unit,
+            feature_type,
             matrix,
             unit,
             features,
