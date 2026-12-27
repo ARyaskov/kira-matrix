@@ -265,6 +265,9 @@ pub enum Command {
         /// Permit a pseudobulk bundle group to pool several biological samples.
         #[arg(long, requires = "bundle")]
         allow_mixed_samples: bool,
+        /// Preserve multiple donors as a pooled kira-count group within one condition.
+        #[arg(long, requires = "allow_mixed_samples")]
+        allow_mixed_donors: bool,
         #[command(flatten)]
         output: Output,
         #[arg(long)]
@@ -571,6 +574,8 @@ pub struct Input {
     /// Observation labels in matrix order, checked against embedded identifiers.
     #[arg(long)]
     pub observation_ids: Option<PathBuf>,
+    #[arg(skip)]
+    pub sample_input: std::sync::OnceLock<bool>,
     #[arg(skip)]
     pub validated_axes: std::sync::OnceLock<(u64, u64)>,
     #[arg(skip)]

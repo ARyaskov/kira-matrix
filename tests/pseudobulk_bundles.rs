@@ -131,3 +131,82 @@ fn pooling_is_explicit_and_failed_exports_leave_no_partial_files() {
             .contains("\t2\t10\ttrue\tc\n")
     );
 }
+
+#[test]
+fn pooling_preserves_members_and_rejects_mixed_conditions() {
+    let root = tempfile::tempdir().unwrap();
+    let file = |s: &str| root.path().join(s);
+    fs::write(
+        file("matrix.mtx"),
+        "%%MatrixMarket matrix coordinate integer general\n1 2 2\n1 1 2\n1 2 5\n",
+    )
+    .unwrap();
+    fs::write(file("features.tsv"), "G\tX\n").unwrap();
+    fs::write(file("barcodes.tsv"), "a\nb\n").unwrap();
+    let invoke = |extra: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_kira-matrix"))
+            .current_dir(root.path())
+            .args([
+                "pseudobulk",
+                "--input",
+                "matrix.mtx",
+                "--input-state",
+                "counts",
+                "--bundle",
+                "kira-count",
+                "--group-by",
+                "cluster",
+                "--metadata",
+                "meta",
+                "--output",
+                "bulk",
+                "--allow-mixed-samples",
+            ])
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    let meta = |condition: &str| {
+        fs::write(file("meta"),format!("barcode\tsample_id\tdonor\tcondition\tcluster\na\tS1\tD1\tcase\tA\nb\tS2\tD2\t{condition}\tA\n")).unwrap()
+    };
+    meta("control");
+    assert!(!invoke(&["--allow-mixed-donors"]).status.success());
+    meta("case");
+    assert!(!invoke(&[]).status.success());
+    let cmd = invoke(&["--allow-mixed-donors"]);
+    assert!(cmd.status.success(), "{cmd:?}");
+    let data: serde_json::Value =
+        serde_json::from_slice(&fs::read(file("bulk/membership.json")).unwrap()).unwrap();
+    assert_eq!(data[0]["n_donors"], 2);
+    assert_eq!(data[0]["members"][1]["donor_id"], "D2");
+    assert_eq!(data[0]["exclude_from_independent_replicates"], true);
+    fs::write(file("regroup"), "barcode\tsample_id\npseudobulk_1\tpool\n").unwrap();
+    let cmd = Command::new(env!("CARGO_BIN_EXE_kira-matrix"))
+        .current_dir(root.path())
+        .args([
+            "pseudobulk",
+            "--input",
+            "bulk",
+            "--input-state",
+            "counts",
+            "--bundle",
+            "kira-count",
+            "--metadata",
+            "regroup",
+            "--output",
+            "again",
+        ])
+        .output()
+        .unwrap();
+    assert!(cmd.status.success(), "{cmd:?}");
+    assert!(
+        fs::read_to_string(file("again/design.tsv"))
+            .unwrap()
+            .contains("\tn_samples\t")
+    );
+    assert!(
+        !fs::read_to_string(file("again/design.tsv"))
+            .unwrap()
+            .contains("n_cells")
+    );
+}

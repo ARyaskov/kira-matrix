@@ -28,6 +28,7 @@ pub(super) fn publish<T: ExactCast + CliValue + Sync, I: kira_matrix::Index + Sy
         group_by,
         metadata,
         allow_mixed_samples,
+        allow_mixed_donors,
         ..
     } = &cli.command
     else {
@@ -48,6 +49,16 @@ pub(super) fn publish<T: ExactCast + CliValue + Sync, I: kira_matrix::Index + Sy
         return Err("invalid pseudobulk feature or sample axis".into());
     }
     let scg = kind == PseudobulkBundle::KiraScg;
+    let samples_as_input = input.sample_input.get().is_some();
+    let count_label = if samples_as_input {
+        "n_samples"
+    } else {
+        "n_cells"
+    };
+    if scg && *allow_mixed_donors {
+        return Err("kira-scg requires one donor per group".into());
+    }
+    let mut membership = Vec::new();
     let weighted = cli.input_state == Some(Scale::FractionalCounts);
     let parent = dest
         .parent()
@@ -64,12 +75,12 @@ pub(super) fn publish<T: ExactCast + CliValue + Sync, I: kira_matrix::Index + Sy
         .collect::<Result<Vec<_>, Box<dyn Error>>>()?
         .join("\t");
     let mut design_tsv = format!(
-        "pseudobulk_id\tsample_id\tdonor_id\tcondition\tbatch\tmixed_or_missing_batch\tn_cells\tlibrary_size\tpooled\t{columns}\n"
+        "pseudobulk_id\tsample_id\tdonor_id\tcondition\tbatch\tmixed_or_missing_batch\t{count_label}\tlibrary_size\tpooled\t{columns}\n"
     );
     let mut samples_tsv =
         format!("pseudobulk_id\tn_cells\tlibrary_size\tsample_ids\tdonor\tcondition\t{columns}\n");
     let mut sample_ids = Vec::new();
-    let mut coverage = String::from("pseudobulk_id\tn_cells\tn_observed_per_feature\n");
+    let mut coverage = format!("pseudobulk_id\t{count_label}\tn_observed_per_feature\n");
     for (i, row) in design.table.lines().skip(1).enumerate() {
         let (_, tail) = row.split_once('\t').ok_or("missing group ID")?;
         let (key, n) = tail.rsplit_once('\t').ok_or("missing membership count")?;
@@ -89,6 +100,18 @@ pub(super) fn publish<T: ExactCast + CliValue + Sync, I: kira_matrix::Index + Sy
         if samples.is_empty() || samples.contains("") {
             return Err("bundle export requires sample_id for every cell".into());
         }
+        let donors = attrs.get("donor_id").or_else(|| attrs.get("donor"));
+        if donors.is_some_and(|s| {
+            s.iter().any(|v| v.trim().is_empty()) || (s.len() != 1 && !allow_mixed_donors)
+        }) {
+            return Err("missing or conflicting donors in pseudobulk group".into());
+        }
+        if attrs
+            .get("condition")
+            .is_some_and(|s| s.len() != 1 || s.iter().any(|v| v.trim().is_empty()))
+        {
+            return Err("missing or conflicting conditions in pseudobulk group".into());
+        }
         let sample = field(one("sample_id"))?;
         let donor = field(if attrs.contains_key("donor_id") {
             one("donor_id")
@@ -107,6 +130,16 @@ pub(super) fn publish<T: ExactCast + CliValue + Sync, I: kira_matrix::Index + Sy
             return Err("kira-scg library size exceeds u64".into());
         }
         let id = format!("pseudobulk_{}", i + 1);
+        let members = samples
+            .iter()
+            .map(|s| {
+                let (donor, condition) = &design.identities[s];
+                json!({"sample_id":s,"donor_id":donor,"condition":condition})
+            })
+            .collect::<Vec<_>>();
+        membership.push(json!({"id":id,"members":members,"n_samples":samples.len(),
+            "n_donors":donors.map(BTreeSet::len),"n_cells":if samples_as_input {None}else{Some(n.parse::<u64>()?)},
+            "pooled":pooled,"exclude_from_independent_replicates":pooled}));
         let lib = totals[i];
         design_tsv.push_str(&format!(
             "{id}\t{sample}\t{donor}\t{condition}\t{batch}\t{mixed}\t{n}\t{lib}\t{pooled}\t{key}\n"
@@ -121,6 +154,10 @@ pub(super) fn publish<T: ExactCast + CliValue + Sync, I: kira_matrix::Index + Sy
         coverage.push_str(&format!("{id}\t{n}\t{n}\n"));
         sample_ids.push(id);
     }
+    fs::write(
+        path("membership.json"),
+        serde_json::to_vec_pretty(&membership)?,
+    )?;
     fs::write(path("design.tsv"), design_tsv)?;
     compressed(&path("coverage.tsv.gz"), |w| {
         Ok(w.write_all(coverage.as_bytes())?)
@@ -170,7 +207,7 @@ pub(super) fn publish<T: ExactCast + CliValue + Sync, I: kira_matrix::Index + Sy
     }
     let meta = json!({"schema_version":1,"producer":"kira-matrix","tool_version":env!("CARGO_PKG_VERSION"),"rows":"features","columns":"samples","shape":[features.len(),sample_ids.len()],"matrix_field":if weighted{"real"}else{"integer"},"value_units":if weighted{"weighted_assignments"}else{"integer_assignments"},"source_unit":cli.measurement_unit.map(|u|format!("{u:?}")),"coverage":"complete","consumer":if scg{"kira-scg"}else{"kira-count"}});
     fs::write(path("metadata.json"), serde_json::to_vec_pretty(&meta)?)?;
-    let mut record = json!({"stage":"pseudobulk","tool_version":env!("CARGO_PKG_VERSION"),"group_by":group_by,"input":input.input,"source_layer":input.layer,"input_state":cli.input_state.map(Scale::label),"metadata_sha256":provenance::source_hash(metadata)?,"n_cells":design.groups.len(),"schema":meta});
+    let mut record = json!({"stage":"pseudobulk","tool_version":env!("CARGO_PKG_VERSION"),"group_by":group_by,"input":input.input,"source_layer":input.layer,"input_state":cli.input_state.map(Scale::label),"metadata_sha256":provenance::source_hash(metadata)?,"input_observations":design.groups.len(),"observation_unit":if samples_as_input {"sample"}else{"cell"},"schema":meta});
     provenance::bundle_record(cli, stage.path(), &mut record)?;
     fs::write(path("provenance.json"), serde_json::to_vec_pretty(&record)?)?;
     if scg {

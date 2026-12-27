@@ -7,6 +7,8 @@ pub(super) struct Design {
     pub count: u64,
     pub table: String,
     #[cfg(feature = "kira")]
+    pub identities: BTreeMap<String, (Option<String>, Option<String>)>,
+    #[cfg(feature = "kira")]
     pub annotations: BTreeMap<String, BTreeMap<String, std::collections::BTreeSet<String>>>,
 }
 impl Design {
@@ -39,6 +41,8 @@ pub(super) fn resolve(cli: &Cli, n: u64) -> Result<Design, Box<dyn Error>> {
             groups: read_lines(groups, n)?,
             count: *group_count,
             table: String::new(),
+            #[cfg(feature = "kira")]
+            identities: BTreeMap::new(),
             #[cfg(feature = "kira")]
             annotations: BTreeMap::new(),
         });
@@ -99,7 +103,7 @@ pub(super) fn resolve(cli: &Cli, n: u64) -> Result<Design, Box<dyn Error>> {
     let mut annotations =
         BTreeMap::<String, BTreeMap<String, std::collections::BTreeSet<String>>>::new();
     #[cfg(feature = "kira")]
-    let mut identities = HashMap::new();
+    let mut identities = BTreeMap::new();
     let mut by_id = HashMap::new();
     let mut counts = BTreeMap::new();
     for line in lines {
@@ -135,6 +139,11 @@ pub(super) fn resolve(cli: &Cli, n: u64) -> Result<Design, Box<dyn Error>> {
                     .position(|s| *s == name)
                     .map(|i| row[i].to_owned())
             };
+            if let (Some(donor), Some(id)) = (value("donor"), value("donor_id"))
+                && donor != id
+            {
+                return Err("donor and donor_id disagree".into());
+            }
             if let Some(sample) = value("sample_id") {
                 let identity = (
                     value("donor_id").or_else(|| value("donor")),
@@ -165,7 +174,12 @@ pub(super) fn resolve(cli: &Cli, n: u64) -> Result<Design, Box<dyn Error>> {
             return Err("duplicate or extra metadata key".into());
         }
     }
-    let mut table = format!("group_id\t{}\tn_cells\n", group_by.join("\t"));
+    let count_label = if input.sample_input.get().is_some() {
+        "n_samples"
+    } else {
+        "n_cells"
+    };
+    let mut table = format!("group_id\t{}\t{count_label}\n", group_by.join("\t"));
     let mut lookup = HashMap::new();
     for (i, (key, count)) in counts.into_iter().enumerate() {
         table.push_str(&format!("{i}\t{key}\t{count}\n"));
@@ -184,6 +198,8 @@ pub(super) fn resolve(cli: &Cli, n: u64) -> Result<Design, Box<dyn Error>> {
         groups,
         count: lookup.len() as u64,
         table,
+        #[cfg(feature = "kira")]
+        identities,
         #[cfg(feature = "kira")]
         annotations,
     })

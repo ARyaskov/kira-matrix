@@ -377,6 +377,23 @@ impl ExecutionPlan {
             return Err("--block-entries requires sum, stats, slice, select, aggregate, vstack, hstack, convert, transpose, matvec, spmm or normalize with H5AD or Zarr input".into());
         }
 
+        if matches!(format, InputFormat::KiraCount) {
+            input
+                .sample_input
+                .set(true)
+                .map_err(|_| "sample axis already resolved")?;
+            if matches!(
+                cli.command,
+                Command::Pseudobulk {
+                    bundle: Some(PseudobulkBundle::KiraScg),
+                    ..
+                }
+            ) {
+                return Err(
+                    "kira-scg requires cell observations, not pre-aggregated samples".into(),
+                );
+            }
+        }
         let orientation = match format {
             InputFormat::H5ad | InputFormat::Zarr => Orientation::ObservationsByVariables,
             InputFormat::KiraCount | InputFormat::ExprBin => Orientation::GenesBySamples,
