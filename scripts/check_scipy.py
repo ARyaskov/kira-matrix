@@ -24,6 +24,12 @@ def main():
     matrix = sparse.coo_array((values, ([0, 1, 3], [1, 2, 0])), shape=(5, 4))
     with tempfile.TemporaryDirectory() as directory:
         directory = Path(directory)
+        raw = directory / "repeated.npz"
+        for pair in [(-1., 3.), (.5, .5), (1., 2.)]:
+            sparse.save_npz(raw, sparse.coo_matrix((pair, ([0, 0], [0, 0])), shape=(1, 1)))
+            result = subprocess.run([binary, "sum", "--input", raw, "--input-state", "counts"],
+                                    capture_output=True)
+            assert result.returncode == 0 if pair[0] == 1 else result.returncode != 0, result
         for source_format in ("csr", "csc", "coo"):
             for source_class in ("array", "matrix"):
                 source = getattr(sparse, f"{source_format}_{source_class}")(matrix)

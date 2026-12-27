@@ -341,14 +341,18 @@ fn validate_declaration(cli: &Cli) -> CliResult {
     }
     Ok(())
 }
+pub(super) fn validator(state: Option<Scale>) -> kira_matrix::MeasurementValidator {
+    use kira_matrix::MeasurementValidator as V;
+    match state {
+        Some(Scale::Counts) => V::Counts,
+        Some(Scale::FractionalCounts) => V::Fractional,
+        Some(Scale::Binary) => V::Binary,
+        _ => V::Finite,
+    }
+}
 pub(super) fn validate_values<T: ExactCast>(cli: &Cli, values: &[T]) -> CliResult {
-    if let Some(scale @ (Scale::Counts | Scale::FractionalCounts | Scale::Binary)) = cli.input_state
-    {
-        for &value in values {
-            value
-                .numeric()
-                .validate_count(scale == Scale::FractionalCounts, scale == Scale::Binary)?;
-        }
+    if cli.input_state.is_some() {
+        validator(cli.input_state).check_slice(values)?;
     }
     Ok(())
 }

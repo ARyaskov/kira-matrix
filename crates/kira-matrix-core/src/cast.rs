@@ -20,11 +20,13 @@ impl Numeric {
     /// Check measurement semantics without rounding integers through f64.
     pub fn validate_count(self, fractional: bool, binary: bool) -> Result<(), Error> {
         let valid = match self {
-            Self::Integer(v) => v >= 0 && (!binary || v <= 1),
+            Self::Integer(v) => {
+                v >= 0 && (fractional || v <= i128::from(u64::MAX)) && (!binary || v <= 1)
+            }
             Self::Float(v) => {
                 v.is_finite()
                     && v >= 0.0
-                    && (fractional || v.fract() == 0.0)
+                    && (fractional || (v.fract() == 0.0 && v < 18_446_744_073_709_551_616.0))
                     && (!binary || v == 0.0 || v == 1.0)
             }
         };
@@ -148,5 +150,31 @@ impl<T: ExactCast, I: Index, P: Index> SparseMatrix<T, I, P> {
             converted
         };
         SparseMatrix::new(shape, layout, offsets, indices, converted)
+    }
+}
+
+/// Validate raw values before any lossy conversion or duplicate reduction.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MeasurementValidator {
+    #[default]
+    Finite,
+    Counts,
+    Fractional,
+    Binary,
+}
+impl MeasurementValidator {
+    pub fn check(self, value: Numeric) -> Result<(), Error> {
+        match self {
+            Self::Finite => match value {
+                Numeric::Float(v) if !v.is_finite() => {
+                    Err(Error::InvalidValue("nonfinite measurement"))
+                }
+                _ => Ok(()),
+            },
+            _ => value.validate_count(self == Self::Fractional, self == Self::Binary),
+        }
+    }
+    pub fn check_slice<T: ExactCast>(self, values: &[T]) -> Result<(), Error> {
+        values.iter().try_for_each(|v| self.check(v.numeric()))
     }
 }

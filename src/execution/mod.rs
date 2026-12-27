@@ -345,7 +345,11 @@ fn dispatch(cli: &Cli, plan: &ExecutionPlan, stdout: &mut impl Write) -> CliResu
         }
         InputFormat::MatrixMarket => {
             let input = open_coordinate(&input.input)?;
-            match read_matrix_market(input, options)? {
+            match kira_matrix::market::read_matrix_market_checked(
+                input,
+                options,
+                plan::validator(plan.measurement.state),
+            )? {
                 MarketMatrix::Integer(matrix) => {
                     execute(cli, matrix.view(), Orientation::Unspecified, stdout)
                 }
@@ -362,17 +366,18 @@ fn dispatch(cli: &Cli, plan: &ExecutionPlan, stdout: &mut impl Write) -> CliResu
         }
         #[cfg(feature = "npz")]
         InputFormat::ScipyNpz => {
-            use kira_matrix::npz::{NpzLimits, read_npz};
+            use kira_matrix::npz::{NpzLimits, read_npz_checked};
             let limits = NpzLimits {
                 max_entries: plan.resources.eager,
                 max_segments: plan.resources.segments,
                 ..NpzLimits::default()
             };
-            let matrix = read_npz(
+            let matrix = read_npz_checked(
                 File::open(&input.input)?,
                 limits,
                 options.duplicates,
                 options.zeros,
+                plan::validator(plan.measurement.state),
             )?;
             execute_typed(cli, matrix, Orientation::Unspecified, stdout)
         }
@@ -492,6 +497,18 @@ fn dispatch(cli: &Cli, plan: &ExecutionPlan, stdout: &mut impl Write) -> CliResu
                 })
             } else {
                 reader
+            };
+            use kira_matrix::integration::kira_scio::ExpressionScale as S;
+            let reader = match (plan.measurement.state, plan.measurement.unit) {
+                (Some(Scale::Counts), Some(Unit::Umi)) => reader.with_expression_scale(S::RawUmi),
+                (Some(Scale::Counts), Some(Unit::Read)) => {
+                    reader.with_expression_scale(S::RawReadCounts)
+                }
+                (Some(Scale::Binary), _) => reader.with_expression_scale(S::Binary),
+                (Some(Scale::FractionalCounts), _) => {
+                    reader.with_expression_scale(S::WeightedCounts)
+                }
+                _ => reader,
             };
             use single_cell::execute_import;
             match format {

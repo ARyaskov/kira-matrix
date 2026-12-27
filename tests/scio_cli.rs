@@ -544,3 +544,47 @@ fn shared_cache_uses_embedded_keys_for_metadata_and_pseudobulk() {
     assert!(run(&cache, &args).status.success());
     assert_eq!(fs::read_to_string(out).unwrap(), expected);
 }
+
+#[test]
+fn raw_measurements_cannot_be_hidden_by_reduction_or_rounding() {
+    let d = tempfile::tempdir().unwrap();
+    let path = d.path().join("matrix.mtx");
+    for (a, b) in [
+        ("0.5", "0.5"),
+        ("-1", "3"),
+        ("1.00000001", "0"),
+        ("18446744073709551616", "0"),
+        ("2", "3"),
+    ] {
+        fs::write(
+            &path,
+            format!("%%MatrixMarket matrix coordinate real general\n1 1 2\n1 1 {a}\n1 1 {b}\n"),
+        )
+        .unwrap();
+        for fmt in ["matrix-market", "scio-f32", "scio-f64"] {
+            let result = run(
+                &path,
+                &["sum", "--input-format", fmt, "--input-state", "counts"],
+            );
+            assert_eq!(result.status.success(), a == "2", "{fmt} {a}: {result:?}");
+        }
+    }
+    for token in [
+        "1.000000000000000001",
+        "9007199254740993.0",
+        "1e-999",
+        "1.25e2",
+    ] {
+        fs::write(
+            &path,
+            format!("%%MatrixMarket matrix coordinate real general\n1 1 1\n1 1 {token}\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            run(&path, &["sum", "--input-state", "counts"])
+                .status
+                .success(),
+            token == "1.25e2"
+        );
+    }
+}

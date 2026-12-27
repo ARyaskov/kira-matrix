@@ -136,6 +136,14 @@ pub fn read_matrix_market(
     reader: impl BufRead,
     options: MarketOptions,
 ) -> Result<MarketMatrix, MarketError> {
+    read_matrix_market_checked(reader, options, crate::MeasurementValidator::Finite)
+}
+
+pub fn read_matrix_market_checked(
+    reader: impl BufRead,
+    options: MarketOptions,
+    domain: crate::MeasurementValidator,
+) -> Result<MarketMatrix, MarketError> {
     let (mut lines, field, coordinates) = read_header(reader, options.max_entries)?;
     let shape = coordinates.shape;
     if options.layout.major_len(shape)? > options.max_major_dimension {
@@ -146,7 +154,7 @@ pub fn read_matrix_market(
             let entries = read_entries(
                 &mut lines,
                 coordinates,
-                |lines, token| parse::<i128, _>(lines, token, "invalid integer"),
+                |lines, token| integer_measurement(lines, token, domain),
                 |value| value.checked_neg(),
                 |v| v == 0,
             )?;
@@ -161,7 +169,7 @@ pub fn read_matrix_market(
             let entries = read_entries(
                 &mut lines,
                 coordinates,
-                |lines, token| parse::<f64, _>(lines, token, "invalid real value"),
+                |lines, token| real_measurement(lines, token, domain),
                 |v| Some(-v),
                 |v| v == 0.0,
             )?;
@@ -184,6 +192,59 @@ pub fn read_matrix_market(
             build(shape, entries, Some, options).map(MarketMatrix::Pattern)
         }
     }
+}
+
+fn integer_measurement<R: BufRead>(
+    lines: &Lines<R>,
+    token: Option<&str>,
+    domain: crate::MeasurementValidator,
+) -> Result<i128, MarketError> {
+    let value = parse::<i128, _>(lines, token, "invalid integer")?;
+    domain.check(crate::Numeric::Integer(value))?;
+    Ok(value)
+}
+
+fn real_measurement<R: BufRead>(
+    lines: &Lines<R>,
+    token: Option<&str>,
+    domain: crate::MeasurementValidator,
+) -> Result<f64, MarketError> {
+    let value = parse::<f64, _>(lines, token, "invalid real value")?;
+    domain.check(crate::Numeric::Float(value))?;
+    if matches!(
+        domain,
+        crate::MeasurementValidator::Counts | crate::MeasurementValidator::Binary
+    ) {
+        // Decimal fractions and large odd integers may round to integral f64 values.
+        let raw = token.unwrap().trim_start_matches(['+', '-']);
+        let (digits, exp) = raw.split_once(['e', 'E']).unwrap_or((raw, "0"));
+        let exp = exp
+            .parse::<i64>()
+            .map_err(|_| lines.error("invalid count exponent"))?;
+        let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
+        let mut significant = whole
+            .bytes()
+            .chain(fraction.bytes())
+            .skip_while(|&b| b == b'0')
+            .peekable();
+        if significant.peek().is_some() {
+            let shift = exp.saturating_sub(fraction.len() as i64);
+            let len = significant.clone().count() as i64;
+            let keep = len.saturating_add(shift);
+            let invalid = || lines.error("inexact count in real field");
+            if !(1..=20).contains(&keep) {
+                return Err(invalid());
+            }
+            let mut exact = 0u128;
+            for _ in 0..keep {
+                exact = 10 * exact + u128::from(significant.next().unwrap_or(b'0') - b'0');
+            }
+            if significant.any(|b| b != b'0') || exact != value as u128 {
+                return Err(invalid());
+            }
+        }
+    }
+    Ok(value)
 }
 
 fn read_header<R: BufRead>(reader: R, limit: usize) -> Result<Header<R>, MarketError> {

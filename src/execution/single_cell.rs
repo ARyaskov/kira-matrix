@@ -19,6 +19,14 @@ where
         return Err("duplicate coordinates in single-cell input".into());
     }
     let report = &data.metadata.report;
+    // Generic counts do not imply either UMI or read units.
+    if cli.input_state == Some(Scale::Counts)
+        && (report.negative_inputs != 0
+            || report.fractional_inputs != 0
+            || !report.values_preserved())
+    {
+        return Err("raw input conflicts with declared measurement state".into());
+    }
     if cli.command.reject_duplicates()
         && (!report.duplicate_gene_ids.is_empty() || !report.duplicate_barcodes.is_empty())
     {

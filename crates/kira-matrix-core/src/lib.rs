@@ -12,7 +12,7 @@ mod spmm;
 mod statistics;
 
 pub use blocks::{SparseBlock, SparseBlocks};
-pub use cast::{ExactCast, Numeric};
+pub use cast::{ExactCast, MeasurementValidator, Numeric};
 pub use matrix::{
     CooMatrix, DuplicatePolicy, Layout, Shape, SparseMatrix, SparseView, TypedSparseMatrix,
     ZeroPolicy,

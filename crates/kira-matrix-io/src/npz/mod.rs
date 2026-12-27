@@ -88,10 +88,26 @@ enum Structure {
 /// Loads a SciPy sparse matrix or array. Signed bytes and shorts widen to i32.
 /// Noncanonical segments use the supplied duplicate and stored-zero policies.
 pub fn read_npz<R: Read + Seek>(
+    input: R,
+    limits: NpzLimits,
+    duplicates: DuplicatePolicy,
+    zeros: ZeroPolicy,
+) -> Result<NpzMatrix, NpzError> {
+    read_npz_checked(
+        input,
+        limits,
+        duplicates,
+        zeros,
+        crate::MeasurementValidator::Finite,
+    )
+}
+
+pub fn read_npz_checked<R: Read + Seek>(
     mut input: R,
     limits: NpzLimits,
     duplicates: DuplicatePolicy,
     zeros: ZeroPolicy,
+    domain: crate::MeasurementValidator,
 ) -> Result<NpzMatrix, NpzError> {
     let members = check_directory(&mut input, limits.archive_bytes)?;
     let mut archive = ZipArchive::new(input)?;
@@ -220,7 +236,11 @@ pub fn read_npz<R: Read + Seek>(
             finish_matrix(
                 shape,
                 structure,
-                read_data::<$ty>(member, &header)?,
+                {
+                    let values = read_data::<$ty>(member, &header)?;
+                    domain.check_slice(&values)?;
+                    values
+                },
                 duplicates,
                 zeros,
             )
@@ -236,7 +256,11 @@ pub fn read_npz<R: Read + Seek>(
         Kind::SignedByte | Kind::SignedShort => finish_matrix(
             shape,
             structure,
-            npy::read_narrow(member, &header)?,
+            {
+                let values = npy::read_narrow(member, &header)?;
+                domain.check_slice(&values)?;
+                values
+            },
             duplicates,
             zeros,
         )
