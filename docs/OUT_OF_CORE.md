@@ -49,8 +49,15 @@ directory is published with `matrix.mtx`, `obs.tsv`, `var.tsv`,
 `coverage.tsv`, and `join.tsv`. Select `.h5ad` or `.zarr` to write a
 standalone AnnData object with the joined matrix in `X`. The stacked axis
 gets `left:` and `right:` identifier prefixes and columns with the original
-identifiers and their input membership. Other source annotations and derived
-analysis objects are outside the joined object.
+identifiers and their input membership. Observation and variable metadata
+are merged using the same axis alignment as the matrix. The default
+`--metadata-merge preserve-compatible` rejects conflicting non-null values
+and rejects a column when some output identifiers have no corresponding
+source value. Use `require-equal` to require the same input column names and
+equal metadata on matched keys, `allow-missing` to admit one-sided columns
+with missing values, or `drop-explicitly` to discard source annotations.
+Conflicts and incompatible dtypes require source corrections or explicit
+discard. Derived analysis objects are outside the joined object.
 
 The coverage flags record the presence of every shared key in each input.
 For AnnData, they appear at `uns/kira_concat/left` and

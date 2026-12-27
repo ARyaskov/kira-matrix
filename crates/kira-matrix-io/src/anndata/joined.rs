@@ -1,11 +1,11 @@
 //! A standalone AnnData result built from an aligned typed sparse join.
 
-use std::path::Path;
+use std::{collections::BTreeMap, path::Path};
 
 use kira_matrix_core::{Axis, Layout, TypedSparseMatrix};
 use serde_json::json;
 
-use crate::{ConcatenationAxes, FillPolicy};
+use crate::{ConcatenationAxes, FillPolicy, MatrixSlot};
 
 use super::{
     AnnDataFormat, ArrayData, Attrs, TransferError, WriteOptions, check_write_options,
@@ -14,6 +14,18 @@ use super::{
     stream::{InputKind, InputNode},
     transfer, with_codec_pool,
 };
+
+mod metadata;
+
+pub use metadata::MetadataMergePolicy;
+
+/// Source slots and policy for copying aligned observations and variables.
+#[derive(Clone, Copy)]
+pub struct JoinedMetadata<'a> {
+    pub slots: [MatrixSlot<'a>; 2],
+    pub right_path: &'a Path,
+    pub policy: MetadataMergePolicy,
+}
 
 /// Writes a newly joined sparse matrix, both axis identities and compact
 /// per-input shared-axis coverage. Analysis artifacts of the source files are
@@ -24,12 +36,20 @@ pub fn write_concatenated(
     matrix: TypedSparseMatrix,
     axes: ConcatenationAxes,
     options: WriteOptions,
+    metadata: JoinedMetadata<'_>,
 ) -> Result<(), TransferError> {
     let (source_path, source_format) = source;
     let (destination_path, destination_format) = destination;
     check_write_options(destination_format, options)?;
     with_codec_pool([source_format, destination_format], || {
-        let root = joined_tree(matrix, axes)?;
+        let fields = metadata::read_joined(
+            source_path,
+            source_format,
+            metadata,
+            &axes,
+            options.block_entries.get(),
+        )?;
+        let root = joined_tree(matrix, axes, fields)?;
         publish_staged(
             source_path,
             source_format,
@@ -43,6 +63,7 @@ pub fn write_concatenated(
 fn joined_tree(
     matrix: TypedSparseMatrix,
     axes: ConcatenationAxes,
+    fields: [BTreeMap<String, InputNode>; 2],
 ) -> Result<InputNode, TransferError> {
     let ConcatenationAxes {
         axis,
@@ -52,6 +73,7 @@ fn joined_tree(
         left_len,
         coverage,
         fill,
+        ..
     } = axes;
     let fill = match fill {
         FillPolicy::Reject => "reject",
@@ -81,14 +103,19 @@ fn joined_tree(
     let source_ids = (0..stacked_len)
         .map(|index| if index < left_len { "left" } else { "right" }.to_owned())
         .collect();
-    let stacked = dataframe(
-        stacked,
-        [
-            ("kira_source", source_ids),
-            ("kira_original_id", original_ids),
-        ],
+    let [mut obs_fields, mut var_fields] = fields;
+    let (stacked_fields, shared_fields) = if axis == Axis::Rows {
+        (&mut obs_fields, &mut var_fields)
+    } else {
+        (&mut var_fields, &mut obs_fields)
+    };
+    stacked_fields.insert("kira_source".into(), array(ArrayData::Text(source_ids)));
+    stacked_fields.insert(
+        "kira_original_id".into(),
+        array(ArrayData::Text(original_ids)),
     );
-    let shared = dataframe(shared, []);
+    let stacked = dataframe(stacked, std::mem::take(stacked_fields));
+    let shared = dataframe(shared, std::mem::take(shared_fields));
     let (obs, var, rows, cols) = if axis == Axis::Rows {
         (stacked, shared, stacked_len, coverage_len)
     } else {
@@ -185,19 +212,16 @@ fn text_scalar(value: &str) -> InputNode {
     }
 }
 
-fn dataframe<const N: usize>(labels: Vec<String>, fields: [(&str, Vec<String>); N]) -> InputNode {
+fn dataframe(labels: Vec<String>, mut fields: BTreeMap<String, InputNode>) -> InputNode {
     let mut attrs = encoding("dataframe", "0.2.0");
     attrs.insert("_index".into(), json!("_index"));
     attrs.insert(
         "column-order".into(),
-        json!(fields.iter().map(|(name, _)| *name).collect::<Vec<_>>()),
+        json!(fields.keys().collect::<Vec<_>>()),
     );
-    group(
+    fields.insert("_index".to_owned(), array(ArrayData::Text(labels)));
+    InputNode {
         attrs,
-        std::iter::once(("_index", array(ArrayData::Text(labels)))).chain(
-            fields
-                .into_iter()
-                .map(|(name, values)| (name, array(ArrayData::Text(values)))),
-        ),
-    )
+        kind: InputKind::Group(fields),
+    }
 }

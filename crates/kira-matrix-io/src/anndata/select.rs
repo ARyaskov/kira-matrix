@@ -252,7 +252,7 @@ fn select_mapping(
     Ok(())
 }
 
-fn dataframe_len(node: &Node, path: &str) -> Result<usize, TransferError> {
+pub(super) fn dataframe_len(node: &Node, path: &str) -> Result<usize, TransferError> {
     match encoding(node) {
         ("dataframe", "0.2.0") => {
             let index = node
@@ -270,7 +270,7 @@ fn dataframe_len(node: &Node, path: &str) -> Result<usize, TransferError> {
     }
 }
 
-fn dataframe_shape(node: &Node, path: &str) -> Result<[usize; 2], TransferError> {
+pub(super) fn dataframe_shape(node: &Node, path: &str) -> Result<[usize; 2], TransferError> {
     let shape = node
         .attrs
         .get("df:shape")
@@ -430,7 +430,7 @@ fn materialize_index(
     Ok(())
 }
 
-fn indexed_names(
+pub(super) fn indexed_names(
     node: &Node,
     attr: &str,
     name: &str,
@@ -459,7 +459,7 @@ fn indexed_names(
     }
 }
 
-fn attr_strings(
+pub(super) fn attr_strings(
     attrs: &super::Attrs,
     name: &str,
     path: &str,
@@ -523,7 +523,10 @@ fn extent(value: &Json, path: &str) -> Result<usize, TransferError> {
         .ok_or_else(|| invalid(path, "expected a nonnegative dimension"))
 }
 
-fn group<'a>(node: &'a Node, path: &str) -> Result<&'a BTreeMap<String, Node>, TransferError> {
+pub(super) fn group<'a>(
+    node: &'a Node,
+    path: &str,
+) -> Result<&'a BTreeMap<String, Node>, TransferError> {
     match &node.kind {
         Kind::Group(children) => Ok(children),
         _ => Err(invalid(path, "expected a group")),
@@ -540,7 +543,7 @@ fn group_mut<'a>(
     }
 }
 
-fn array<'a>(node: &'a Node, path: &str) -> Result<&'a dyn InputArray, TransferError> {
+pub(super) fn array<'a>(node: &'a Node, path: &str) -> Result<&'a dyn InputArray, TransferError> {
     match &node.kind {
         Kind::Array(array) => Ok(array.as_ref()),
         _ => Err(invalid(path, "expected an array")),
@@ -581,7 +584,7 @@ impl InputArray for ImplicitIndex {
     }
 }
 
-fn child<'a>(
+pub(super) fn child<'a>(
     group: &'a BTreeMap<String, Node>,
     name: &str,
     path: &str,
@@ -601,7 +604,7 @@ fn child_mut<'a>(
         .ok_or_else(|| invalid(path, &format!("missing member {name:?}")))
 }
 
-fn encoding(node: &Node) -> (&str, &str) {
+pub(super) fn encoding(node: &Node) -> (&str, &str) {
     let attr = |key| {
         node.attrs
             .get(key)

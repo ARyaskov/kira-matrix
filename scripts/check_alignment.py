@@ -231,10 +231,71 @@ def check_native_modalities(directory, suffix):
               "--layer", "raw/X", error=b"mixed AnnData modalities")
 
 
+def check_joined_metadata(directory, suffix):
+    left, right, out, dropped = (
+        directory / (name + suffix)
+        for name in ("metadata-left", "metadata-right", "metadata-out", "metadata-dropped")
+    )
+    read = ad.read_h5ad if suffix == ".h5ad" else ad.read_zarr
+
+    def store(path, sample, order, types, donor=None):
+        value = np.array([[13, 27]], dtype=np.int32)[:, order]
+        data = ad.AnnData(sparse.csr_matrix(value))
+        data.obs["sample_id"] = [sample]
+        if donor is not None:
+            data.obs["donor"] = pd.Categorical([donor])
+        data.var_names = np.array(["geneA", "proteinB"])[order]
+        data.var["gene_ids"] = np.array(["ENSG0001", "ADT0002"])[order]
+        data.var["feature_types"] = pd.Categorical(np.array(types)[order])
+        data.var["annotation_release"] = np.array([7, 11], dtype=np.uint64)[order]
+        (data.write_h5ad if suffix == ".h5ad" else data.write_zarr)(path)
+
+    modalities = ["Gene Expression", "Antibody Capture"]
+    store(left, "sample-a", [0, 1], modalities, "donor-a")
+    store(right, "sample-b", [1, 0], modalities)
+    command = [sys.argv[1], "vstack", "--input", left, "--right", right, "--join", "inner"]
+
+    def run(*flags, output=out, error=None):
+        result = subprocess.run([*command, "--output", output, *flags], capture_output=True)
+        if error:
+            assert result.returncode != 0 and error in result.stderr, result.stderr
+            assert not output.exists()
+        else:
+            assert result.returncode == 0, result.stderr
+
+    run(error=b"no metadata at axis key")
+    run("--metadata-merge", "require-equal", error=b"require-equal needs the column")
+    run("--metadata-merge", "allow-missing")
+    merged = read(out)
+    assert merged.obs["sample_id"].tolist() == ["sample-a", "sample-b"]
+    assert merged.obs["donor"].iloc[0] == "donor-a" and pd.isna(merged.obs["donor"].iloc[1])
+    assert merged.var["gene_ids"].tolist() == ["ENSG0001", "ADT0002"]
+    assert merged.var["feature_types"].tolist() == modalities
+    assert merged.var["annotation_release"].dtype == np.uint64
+    assert merged.var["annotation_release"].tolist() == [7, 11]
+    np.testing.assert_array_equal(merged.X.toarray(), [[13, 27], [13, 27]])
+
+    plan = [sys.argv[1], "normalize", "--input", out, "--input-state", "counts", "--target-sum", "10000",
+            "--output", directory / ("normalized-metadata" + suffix)]
+    rejected = subprocess.run(plan, capture_output=True)
+    assert rejected.returncode != 0 and b"mixed AnnData modalities" in rejected.stderr, rejected.stderr
+    subprocess.run([*plan, "--feature-type", "all"], check=True)
+    run("--metadata-merge", "drop-explicitly", output=dropped)
+    assert list(read(dropped).var.columns) == []
+    assert list(read(dropped).obs.columns) == ["kira_original_id", "kira_source"]
+
+    store(right, "sample-b", [1, 0], ["Antibody Capture", "Antibody Capture"], "donor-b")
+    run(error=b'conflicting metadata at axis key "geneA"',
+        output=directory / ("metadata-conflict" + suffix))
+    store(right, "sample-b", [1, 0], modalities, "donor-b")
+    run("--metadata-merge", "require-equal", output=directory / ("metadata-equal" + suffix))
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         for suffix in (".h5ad", ".zarr"):
             exercise(Path(tmp), suffix)
             check_transform_layers(Path(tmp), suffix)
             check_native_modalities(Path(tmp), suffix)
+            check_joined_metadata(Path(tmp), suffix)
             print(suffix, "ordered, intersected, union and positional joins passed")

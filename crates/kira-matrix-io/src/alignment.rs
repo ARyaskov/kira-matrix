@@ -153,6 +153,7 @@ pub struct ConcatenationAxes {
     pub left_len: usize,
     pub coverage: [Vec<bool>; 2],
     pub fill: FillPolicy,
+    pub(crate) shared_positions: Option<[Vec<Option<u64>>; 2]>,
 }
 
 impl ConcatenationAxes {
@@ -249,6 +250,9 @@ impl ConcatenationAxes {
                 left_len,
                 coverage,
                 fill: options.fill,
+                shared_positions: alignment
+                    .as_ref()
+                    .map(|a| [a.left.clone(), a.right.clone()]),
             },
             alignment,
         ))

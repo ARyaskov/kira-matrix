@@ -16,7 +16,7 @@ mod stream;
 #[cfg(feature = "zarr")]
 mod zarr;
 
-pub use joined::write_concatenated;
+pub use joined::{JoinedMetadata, MetadataMergePolicy, write_concatenated};
 pub use select::{AxisSelection, SelectionLimits};
 
 /// A compact interoperable payload using UTF-8 JSON encoded in a uint8 array.

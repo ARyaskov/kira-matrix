@@ -519,7 +519,10 @@ fn concatenate_backed(
         kira_matrix::BackedError,
     >,
 ) -> CliResult {
-    use kira_matrix::anndata::{self, AnnDataFormat, WriteOptions};
+    use kira_matrix::anndata::{
+        self, AnnDataFormat, JoinedMetadata, MetadataMergePolicy, WriteOptions,
+    };
+    use kira_matrix_cli::MetadataMergePolicy as CliMetadataPolicy;
     let output = &binary.output;
     if output.output_layer.is_some() || output.overwrite_slot {
         return Err("concatenation writes the joined matrix to X in a standalone dataset".into());
@@ -579,6 +582,9 @@ fn concatenate_backed(
         block_entries: block,
         layout: output.storage.and_then(Storage::layout),
     };
+    if binary.metadata_merge.is_some() && !matches!(extension, Some("h5ad" | "zarr")) {
+        return Err("--metadata-merge requires AnnData output".into());
+    }
     match extension {
         Some("mtx") => {
             if options.fill == kira_matrix::FillPolicy::Missing {
@@ -628,6 +634,26 @@ fn concatenate_backed(
                 WriteOptions {
                     block_entries: block,
                     anndata_compatible: output.anndata_compatible,
+                },
+                JoinedMetadata {
+                    slots: [
+                        anndata_slot(output.source.layer.as_deref()),
+                        anndata_slot(
+                            binary
+                                .right_layer
+                                .as_deref()
+                                .or(output.source.layer.as_deref()),
+                        ),
+                    ],
+                    right_path: &binary.right,
+                    policy: match binary.metadata_merge.unwrap_or_default() {
+                        CliMetadataPolicy::RequireEqual => MetadataMergePolicy::RequireEqual,
+                        CliMetadataPolicy::PreserveCompatible => {
+                            MetadataMergePolicy::PreserveCompatible
+                        }
+                        CliMetadataPolicy::AllowMissing => MetadataMergePolicy::AllowMissing,
+                        CliMetadataPolicy::DropExplicitly => MetadataMergePolicy::DropExplicitly,
+                    },
                 },
             )
             .map_err(backed_error)

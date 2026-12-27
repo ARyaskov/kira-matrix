@@ -23,7 +23,7 @@ mod attributes;
 mod compat;
 mod records;
 mod stream;
-pub(super) use stream::{create_stream, open_stream};
+pub(super) use stream::{create_stream, open_axis, open_stream};
 
 const MAX_DEPTH: usize = 128;
 

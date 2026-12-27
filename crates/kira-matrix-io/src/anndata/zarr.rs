@@ -39,6 +39,18 @@ pub(super) fn open_stream(path: &Path) -> Result<InputNode, TransferError> {
     read_node(&store, &path, "/", 0)
 }
 
+pub(super) fn open_axis(path: &Path, key: &str) -> Result<InputNode, TransferError> {
+    let root = path.canonicalize()?;
+    let mut dir = root.clone();
+    for part in key.split('/') {
+        dir.push(part);
+        if !fs::symlink_metadata(&dir)?.file_type().is_dir() {
+            return Err(format!("AnnData /{key} requires local Zarr groups").into());
+        }
+    }
+    read_node(&open(&root)?, &dir, &format!("/{key}"), 0)
+}
+
 fn read_node(
     store: &Store,
     dir: &Path,

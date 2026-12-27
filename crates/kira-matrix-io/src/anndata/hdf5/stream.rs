@@ -18,6 +18,26 @@ pub(in crate::anndata) fn open_stream(path: &Path) -> Result<InputNode, Transfer
     open_group(&file.group("/")?, 0)
 }
 
+pub(in crate::anndata) fn open_axis(path: &Path, key: &str) -> Result<InputNode, TransferError> {
+    let file = File::open(path)?;
+    // Do not traverse unrelated assay slots, embeddings or analysis metadata.
+    let mut group = file.group("/")?;
+    for part in key.split('/') {
+        let mut local = false;
+        group.iter_visit_default(|name, info| {
+            if name == part && info.link_type == hdf5_metno::LinkType::Hard {
+                local = true;
+            }
+            Ok(())
+        })?;
+        if !local || group.loc_info_by_name(part)?.num_links != 1 {
+            return Err(format!("AnnData /{key} requires unique local hard links").into());
+        }
+        group = group.group(part)?;
+    }
+    open_group(&group, 0)
+}
+
 fn open_group(group: &Group, depth: usize) -> Result<InputNode, TransferError> {
     let attrs = read_attrs(group)?;
     let children = read_members(group, depth, open_group, open_dataset)?;

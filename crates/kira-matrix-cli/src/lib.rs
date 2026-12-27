@@ -432,6 +432,15 @@ impl Scale {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
+pub enum MetadataMergePolicy {
+    RequireEqual,
+    #[default]
+    PreserveCompatible,
+    AllowMissing,
+    DropExplicitly,
+}
+
 #[derive(Args)]
 pub struct Stack {
     #[command(flatten)]
@@ -444,6 +453,9 @@ pub struct Stack {
     /// Treatment of features or observations absent from one input in an outer join.
     #[arg(long, value_enum)]
     pub fill_policy: Option<FillPolicy>,
+    /// Resolve obs and var metadata for a joined AnnData output.
+    #[arg(long, value_enum)]
+    pub metadata_merge: Option<MetadataMergePolicy>,
     /// Use a text column on the shared axis from both inputs.
     #[arg(long, conflicts_with_all = ["left_join_key", "right_join_key"])]
     pub join_key: Option<String>,
