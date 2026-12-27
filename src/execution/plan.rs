@@ -2,14 +2,47 @@
 use super::*;
 use std::num::NonZeroUsize;
 
-pub(super) struct ExecutionPlan {
+pub(super) struct SourceDescriptor {
+    pub layer: Option<String>,
     pub format: InputFormat,
     #[cfg(feature = "kira")]
     pub custom_columns: bool,
-    pub block: Option<NonZeroUsize>,
+}
+
+pub(super) struct AxisContract {
     pub observations: Direction,
     orientation: Orientation,
     explicit_axis: bool,
+}
+
+pub(super) struct MeasurementSchema {
+    pub state: Option<Scale>,
+    pub unit: Option<Unit>,
+}
+pub(super) struct ResourceBudget {
+    pub eager: usize,
+    pub streamed: usize,
+    pub segments: usize,
+    pub block: Option<NonZeroUsize>,
+    pub workers: NonZeroUsize,
+}
+pub(super) struct MissingPolicy {
+    pub dense_zero: bool,
+    joined_zero: bool,
+}
+pub(super) struct OutputPlan {
+    pub extension: Option<String>,
+    pub reject_duplicates: bool,
+    pub layer: Option<String>,
+}
+pub(super) struct ExecutionPlan {
+    pub source: SourceDescriptor,
+    pub axes: AxisContract,
+    pub measurement: MeasurementSchema,
+    pub resources: ResourceBudget,
+    pub output: OutputPlan,
+    pub missing: MissingPolicy,
+    precision: &'static str,
 }
 
 impl ExecutionPlan {
@@ -187,21 +220,75 @@ impl ExecutionPlan {
                 && matches!(cli.command, Command::Vstack(_) | Command::Hstack(_)))
             .then(|| NonZeroUsize::new(65536).unwrap())
         });
+        let output = cli.command.output();
+        let extension = output
+            .and_then(|o| o.output.extension()?.to_str())
+            .map(String::from);
+        let layer = output.and_then(|o| o.output_layer.clone());
+        if !matches!(extension.as_deref(), Some("h5ad" | "zarr")) {
+            if layer.is_some() {
+                return Err("--output-layer requires AnnData H5AD or Zarr output".into());
+            }
+            if output.is_some_and(|o| o.overwrite_slot) {
+                return Err("--overwrite-slot requires AnnData H5AD or Zarr output".into());
+            }
+        }
         Ok(Self {
-            format,
-            #[cfg(feature = "kira")]
-            custom_columns,
-            block,
-            observations: observations(cli, orientation),
-            orientation,
-            explicit_axis: cli.observations.is_some(),
+            source: SourceDescriptor {
+                format,
+                layer: input.layer.clone(),
+                #[cfg(feature = "kira")]
+                custom_columns,
+            },
+            axes: AxisContract {
+                observations: observations(cli, orientation),
+                orientation,
+                explicit_axis: cli.observations.is_some(),
+            },
+            measurement: MeasurementSchema {
+                state: cli.input_state,
+                unit: cli.measurement_unit,
+            },
+            resources: ResourceBudget {
+                eager: cli.max_entries,
+                streamed: cli.max_input_entries,
+                segments: cli.max_segments,
+                block,
+                workers: cli.threads,
+            },
+            missing: MissingPolicy {
+                dense_zero: input.missing_as_zero,
+                joined_zero: input.treat_unmeasured_as_zero,
+            },
+            precision: match format {
+                InputFormat::ScioF32 => "f32",
+                InputFormat::ScioF64 => "f64",
+                InputFormat::ScioU64 => "u64",
+                _ => "source",
+            },
+            output: OutputPlan {
+                extension,
+                layer,
+                reject_duplicates: cli.command.reject_duplicates(),
+            },
         })
     }
 
     pub fn describe(&self) -> serde_json::Value {
-        let axis = (self.explicit_axis || self.orientation.observations().is_some())
-            .then(|| operators::observation_axis_name(self.observations));
-        serde_json::json!({"input_format":format!("{:?}",self.format),"orientation":self.orientation.to_string(),"observations":axis,"block_entries":self.block.map(NonZeroUsize::get)})
+        use serde_json::json;
+        let axes = &self.axes;
+        let axis = (axes.explicit_axis || axes.orientation.observations().is_some())
+            .then(|| operators::observation_axis_name(axes.observations));
+        let r = &self.resources;
+        json!({
+            "input_format":format!("{:?}",self.source.format),"layer":self.source.layer,
+            "orientation":axes.orientation.to_string(),"observations":axis,"block_entries":r.block,
+            "measurement":{"state":self.measurement.state.map(|s|format!("{s:?}")),"unit":self.measurement.unit.map(|u|format!("{u:?}"))},
+            "missing":{"dense_as_zero":self.missing.dense_zero,"joined_as_zero":self.missing.joined_zero},
+            "precision":self.precision,
+            "resources":{"max_entries":r.eager,"max_input_entries":r.streamed,"max_segments":r.segments,"threads":r.workers},
+            "output":{"extension":self.output.extension,"layer":self.output.layer,"reject_duplicates":self.output.reject_duplicates}
+        })
     }
 }
 pub(super) fn observations(cli: &Cli, orientation: Orientation) -> Direction {

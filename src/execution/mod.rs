@@ -113,11 +113,11 @@ pub(super) fn run(cli: &Cli, stdout: &mut impl Write) -> CliResult {
 }
 fn dispatch(cli: &Cli, plan: &ExecutionPlan, stdout: &mut impl Write) -> CliResult {
     let input = cli.command.input();
-    let format = plan.format;
+    let format = plan.source.format;
     #[cfg(feature = "kira")]
-    let custom_columns = plan.custom_columns;
+    let custom_columns = plan.source.custom_columns;
     if let Some(output) = cli.command.output() {
-        let extension = output.output.extension().and_then(|ext| ext.to_str());
+        let extension = plan.output.extension.as_deref();
         let h5ad = extension == Some("h5ad");
         let zarr = extension == Some("zarr");
         if output.anndata_compatible
@@ -130,12 +130,6 @@ fn dispatch(cli: &Cli, plan: &ExecutionPlan, stdout: &mut impl Write) -> CliResu
             return Err(
                 "--anndata-compatible requires convert, slice or select with H5AD output".into(),
             );
-        }
-        if !h5ad && !zarr && output.overwrite_slot {
-            return Err("--overwrite-slot requires AnnData H5AD or Zarr output".into());
-        }
-        if !h5ad && !zarr && output.output_layer.is_some() {
-            return Err("--output-layer requires AnnData H5AD or Zarr output".into());
         }
         if h5ad || zarr {
             if h5ad && !cfg!(feature = "hdf5") {
@@ -244,20 +238,20 @@ fn dispatch(cli: &Cli, plan: &ExecutionPlan, stdout: &mut impl Write) -> CliResu
         let result = kira_matrix::market::stream_matrix_market_sum(
             input,
             order.layout().ok_or("--stream-order requires csr or csc")?,
-            cli.max_input_entries,
+            plan.resources.streamed,
         )?;
         writeln!(stdout, "{result}")?;
         return Ok(());
     }
 
     let options = MarketOptions {
-        duplicates: if cli.command.reject_duplicates() {
+        duplicates: if plan.output.reject_duplicates {
             DuplicatePolicy::Reject
         } else {
             DuplicatePolicy::Sum
         },
-        max_entries: cli.max_entries,
-        max_major_dimension: cli.max_segments,
+        max_entries: plan.resources.eager,
+        max_major_dimension: plan.resources.segments,
         ..MarketOptions::default()
     };
     if let Command::Canonicalize {
@@ -290,7 +284,7 @@ fn dispatch(cli: &Cli, plan: &ExecutionPlan, stdout: &mut impl Write) -> CliResu
                     zeros: options.zeros,
                     run_entries: *run_entries,
                     merge_fan_in: *merge_fan_in,
-                    max_records: cli.max_input_entries,
+                    max_records: plan.resources.streamed,
                     max_temp_bytes: *max_temp_bytes,
                 },
             )?;
@@ -303,7 +297,8 @@ fn dispatch(cli: &Cli, plan: &ExecutionPlan, stdout: &mut impl Write) -> CliResu
         #[cfg(feature = "kira")]
         InputFormat::KiraCount => {
             use kira_matrix::integration::{AssignmentUnit, CountBundle};
-            let data = CountBundle::read(&input.input, cli.max_segments, cli.max_entries)?;
+            let data =
+                CountBundle::read(&input.input, plan.resources.segments, plan.resources.eager)?;
             let state = match data.unit {
                 AssignmentUnit::Integer => Scale::Counts,
                 AssignmentUnit::Weighted => Scale::FractionalCounts,
@@ -369,8 +364,8 @@ fn dispatch(cli: &Cli, plan: &ExecutionPlan, stdout: &mut impl Write) -> CliResu
         InputFormat::ScipyNpz => {
             use kira_matrix::npz::{NpzLimits, read_npz};
             let limits = NpzLimits {
-                max_entries: cli.max_entries,
-                max_segments: cli.max_segments,
+                max_entries: plan.resources.eager,
+                max_segments: plan.resources.segments,
                 ..NpzLimits::default()
             };
             let matrix = read_npz(
@@ -430,8 +425,8 @@ fn dispatch(cli: &Cli, plan: &ExecutionPlan, stdout: &mut impl Write) -> CliResu
                 max_hdf5_dataset_bytes: input
                     .hdf5_buffer_bytes
                     .map_or(ReadLimits::default().max_hdf5_dataset_bytes, |n| n.get()),
-                max_axis_len: cli.max_segments,
-                max_entries: cli.max_entries,
+                max_axis_len: plan.resources.segments,
+                max_entries: plan.resources.eager,
                 ..ReadLimits::default()
             };
             let h5ad_source = match input.layer.as_deref() {
@@ -481,7 +476,7 @@ fn dispatch(cli: &Cli, plan: &ExecutionPlan, stdout: &mut impl Write) -> CliResu
             {
                 return Err("custom gene columns require H5AD".into());
             }
-            let reader = if input.missing_as_zero {
+            let reader = if plan.missing.dense_zero {
                 use kira_matrix::integration::kira_scio::{
                     DenseOptions, DetectedFormat, MissingValuePolicy,
                 };

@@ -85,7 +85,7 @@ pub(super) fn read(
         }};
     }
     let limits = kira_matrix::SparseLimits {
-        max_entries: if plan.block.is_some() {
+        max_entries: if plan.resources.block.is_some() {
             cli.max_input_entries
         } else {
             cli.max_entries
@@ -134,7 +134,7 @@ pub(super) fn read(
         writeln!(stdout, "{}\t{}", shape.rows, shape.cols)?;
         return Ok(());
     }
-    if let Some(block) = plan.block {
+    if let Some(block) = plan.resources.block {
         if let Some(scale @ (Scale::Counts | Scale::FractionalCounts | Scale::Binary)) =
             cli.input_state
         {
@@ -187,7 +187,7 @@ pub(super) fn read(
         if let Command::Pseudobulk { output, .. } | Command::Aggregate { output, .. } = &cli.command
         {
             let shape = access!(sparse_shape, &input.input, slot, limits).map_err(backed_error)?;
-            let observations = plan.observations;
+            let observations = plan.axes.observations;
             check_axis_length(shape, observations, cli.max_segments)?;
             let design = grouping::resolve(
                 cli,
@@ -262,7 +262,7 @@ pub(super) fn read(
                     slot,
                     limits,
                     writer,
-                    (plan.observations.into(), *target_sum,),
+                    (plan.axes.observations.into(), *target_sum,),
                     block,
                     layout,
                 )

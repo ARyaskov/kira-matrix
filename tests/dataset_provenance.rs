@@ -106,6 +106,13 @@ fn provenance_captures_axis_order_parameters_and_input_identity() {
     assert!(result.status.success(), "{result:?}");
     let parsed: serde_json::Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
     assert_eq!(parsed["schema"], 1);
+    let plan = &parsed["plan"];
+    assert!(plan["observations"].is_null());
+    assert_eq!(plan["precision"], "source");
+    assert_eq!(plan["missing"]["joined_as_zero"], false);
+    assert!(plan["measurement"]["state"].is_null());
+    assert_eq!(plan["resources"]["threads"], 1);
+    assert_eq!(plan["output"]["extension"], "mtx");
     assert_eq!(
         parsed["sha256"][input.to_str().unwrap()]
             .as_str()

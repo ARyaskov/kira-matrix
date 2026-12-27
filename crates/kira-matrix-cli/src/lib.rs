@@ -339,7 +339,7 @@ pub enum JoinMode {
     Positional,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum Unit {
     Umi,
     Read,
@@ -355,7 +355,7 @@ pub enum FillPolicy {
     Missing,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum Scale {
     Counts,
     FractionalCounts,
