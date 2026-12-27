@@ -53,7 +53,7 @@ pub use decomposition::{PcaError, PcaResult, SvdOptions, TruncatedSvd, pca, trun
 pub use operator::{Centered, MatrixOperator, Scaled};
 
 mod tfidf;
-pub use tfidf::{TfidfProfile, tfidf};
+pub use tfidf::{TfidfModel, TfidfProfile, tfidf};
 
 pub use tfidf::TfidfOperator;
 #[cfg(feature = "linalg")]

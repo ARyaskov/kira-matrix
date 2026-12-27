@@ -55,7 +55,8 @@ so features with repeated counts can receive weights different from KIRA.
 In the table, `tf` is the value divided by the observation total, `s` is
 the scale, and `idf` is the number of observations divided by the feature
 total. The input has observations on rows. Empty observations and features
-stay zero.
+stay zero. Signac 4 uses the original count times IDF and
+does not apply per-observation normalization or the scale factor.
 
 | Profile | Weight |
 | --- | --- |
@@ -63,6 +64,7 @@ stay zero.
 | `signac-1` | `log1p(s * tf * idf)` |
 | `signac-2` | `tf * log1p(idf)` |
 | `signac-3` | `log1p(s * tf) * log1p(idf)` |
+| `signac-4` | `count * idf` |
 
 The Signac weighting follows the [RunTFIDF implementation](https://cran.r-project.org/package=Signac),
 using its internally computed IDF. The scale does not affect method 2.
@@ -79,3 +81,15 @@ forward and adjoint products. It budgets one `f64` per observation and one
 per feature in addition to the dense SVD workspace. Logarithmic Signac
 weights are evaluated on each sparse pass. The native and Signac 2 profiles
 have no per-entry logarithm.
+
+For TF-IDF and LSI, `--idf FILE` supplies the effective IDF vector as one
+finite nonnegative number per feature in input order. For Signac 2 or 3
+the supplied vector already includes the IDF logarithm, as required by
+Signac. A zero weight suppresses a feature. The Rust `TfidfModel` exposes
+the fitted vector, scale and profile and can reconstruct the same
+transformation on another matrix with the same ordered feature axis.
+
+The Signac reference script compares inferred and supplied IDF for all
+four Signac formulas. It also compares uncentered LSI against NumPy SVD
+of the exact matrix emitted by Signac, with the same selected rank. This
+comparison does not apply optional downstream embedding scaling.

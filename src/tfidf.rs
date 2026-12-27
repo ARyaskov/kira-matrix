@@ -1,5 +1,7 @@
 //! Term-frequency and inverse-document-frequency transformations.
 
+use std::borrow::Cow;
+
 use crate::{
     Error, ExactFloat, Index, MatrixOperator, Shape, SparseMatrix, SparseView, Value, capacity,
     filled,
@@ -18,72 +20,183 @@ pub enum TfidfProfile {
     Signac2,
     /// Signac method 3 with inferred IDF.
     Signac3,
+    /// Signac method 4 multiplies the original counts by IDF.
+    Signac4,
 }
 
-struct TfidfWeights {
-    row_sums: Vec<f64>,
+/// A reusable TF-IDF transformation with fixed feature weights.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TfidfModel {
     idf: Vec<f64>,
     scale: f64,
     profile: TfidfProfile,
 }
 
-impl TfidfWeights {
-    fn new<T: ExactFloat, I: Index, P: Index>(
+impl TfidfModel {
+    /// Fits the effective IDF vector on a reference matrix.
+    pub fn fit<T: ExactFloat, I: Index, P: Index>(
         matrix: SparseView<'_, T, I, P>,
         scale: f64,
         profile: TfidfProfile,
     ) -> Result<Self, Error> {
+        Ok(TfidfWeights::new(matrix, scale, profile)?
+            .model
+            .into_owned())
+    }
+
+    /// Accepts effective weights, including any logarithm for Signac 2 or 3.
+    /// Zero weights suppress features, including undetected reference features.
+    pub fn from_idf(idf: Vec<f64>, scale: f64, profile: TfidfProfile) -> Result<Self, Error> {
         if !scale.is_finite() || scale <= 0.0 {
             return Err(Error::InvalidValue(
                 "TF-IDF scale must be finite and positive",
             ));
         }
-        let shape = matrix.shape();
-        let rows = usize::try_from(shape.rows).map_err(|_| Error::Overflow("TF-IDF rows"))?;
-        let cols = usize::try_from(shape.cols).map_err(|_| Error::Overflow("TF-IDF columns"))?;
-        let mut row_sums = filled(rows, 0.0_f64)?;
-        let mut idf = filled(cols, 0.0_f64)?;
-        for (row, col, value) in matrix.entries() {
-            let value = value.exact_f64()?;
-            if value < 0.0 {
-                return Err(Error::InvalidValue("TF-IDF requires nonnegative values"));
-            }
-            let total = &mut row_sums[row as usize];
-            *total = total.add(value)?;
-            let feature = &mut idf[col as usize];
-            match profile {
-                TfidfProfile::KiraNative => *feature += f64::from(value > 0.0),
-                _ => *feature = feature.add(value)?,
-            }
-        }
-        let observations = rows as f64;
-        for value in &mut idf {
-            *value = match profile {
-                TfidfProfile::KiraNative => 1.0 + ((1.0 + observations) / (1.0 + *value)).ln(),
-                _ if *value == 0.0 => 0.0,
-                TfidfProfile::Signac1 => observations / *value,
-                TfidfProfile::Signac2 | TfidfProfile::Signac3 => (observations / *value).ln_1p(),
-            };
+        if idf.iter().any(|value| !value.is_finite() || *value < 0.0) {
+            return Err(Error::InvalidValue(
+                "IDF weights must be finite and nonnegative",
+            ));
         }
         Ok(Self {
-            row_sums,
             idf,
             scale,
             profile,
         })
     }
 
+    pub fn idf(&self) -> &[f64] {
+        &self.idf
+    }
+
+    pub fn scale(&self) -> f64 {
+        self.scale
+    }
+
+    pub fn profile(&self) -> TfidfProfile {
+        self.profile
+    }
+
+    /// Applies the fitted weights to observations with the same feature order.
+    pub fn transform<T: ExactFloat, I: Index, P: Index>(
+        &self,
+        matrix: SparseView<'_, T, I, P>,
+    ) -> Result<SparseMatrix<f64, u64>, Error> {
+        materialize(matrix, TfidfWeights::from_model(matrix, self)?)
+    }
+
+    /// Returns a lazy operator using the fitted weights.
+    pub fn operator<'a, T: ExactFloat, I: Index, P: Index>(
+        &'a self,
+        matrix: SparseView<'a, T, I, P>,
+    ) -> Result<TfidfOperator<'a, T, I, P>, Error> {
+        Ok(TfidfOperator {
+            matrix,
+            weights: TfidfWeights::from_model(matrix, self)?,
+        })
+    }
+
+    /// Computes a truncated SVD of the matrix weighted by this model.
+    #[cfg(feature = "linalg")]
+    pub fn decompose<T: ExactFloat, I: Index, P: Index>(
+        &self,
+        matrix: SparseView<'_, T, I, P>,
+        options: crate::SvdOptions,
+    ) -> Result<crate::TruncatedSvd, crate::PcaError> {
+        if axis_bytes(matrix.shape())? > options.memory_bytes {
+            return Err(Error::LimitExceeded("TF-IDF axis buffers").into());
+        }
+        crate::truncated_svd(&self.operator(matrix)?, options)
+    }
+}
+
+struct TfidfWeights<'a> {
+    row_sums: Vec<f64>,
+    model: Cow<'a, TfidfModel>,
+}
+
+impl<'a> TfidfWeights<'a> {
+    fn new<T: ExactFloat, I: Index, P: Index>(
+        matrix: SparseView<'_, T, I, P>,
+        scale: f64,
+        profile: TfidfProfile,
+    ) -> Result<Self, Error> {
+        let shape = matrix.shape();
+        let cols = usize::try_from(shape.cols).map_err(|_| Error::Overflow("TF-IDF columns"))?;
+        let mut idf = filled(cols, 0.0_f64)?;
+        let row_sums = Self::row_totals(matrix, profile, Some(&mut idf))?;
+        let observations = shape.rows as f64;
+        for value in &mut idf {
+            *value = match profile {
+                TfidfProfile::KiraNative => 1.0 + ((1.0 + observations) / (1.0 + *value)).ln(),
+                _ if *value == 0.0 => 0.0,
+                TfidfProfile::Signac1 | TfidfProfile::Signac4 => observations / *value,
+                TfidfProfile::Signac2 | TfidfProfile::Signac3 => (observations / *value).ln_1p(),
+            };
+        }
+        let model = Cow::Owned(TfidfModel::from_idf(idf, scale, profile)?);
+        Ok(Self { row_sums, model })
+    }
+
+    fn from_model<T: ExactFloat, I: Index, P: Index>(
+        matrix: SparseView<'_, T, I, P>,
+        model: &'a TfidfModel,
+    ) -> Result<Self, Error> {
+        if matrix.shape().cols != model.idf.len() as u64 {
+            return Err(Error::InvalidStructure(
+                "expected one IDF weight per feature",
+            ));
+        }
+        let row_sums = Self::row_totals(matrix, model.profile, None)?;
+        Ok(Self {
+            row_sums,
+            model: Cow::Borrowed(model),
+        })
+    }
+
+    fn row_totals<T: ExactFloat, I: Index, P: Index>(
+        matrix: SparseView<'_, T, I, P>,
+        profile: TfidfProfile,
+        mut feature_weights: Option<&mut [f64]>,
+    ) -> Result<Vec<f64>, Error> {
+        let rows =
+            usize::try_from(matrix.shape().rows).map_err(|_| Error::Overflow("TF-IDF rows"))?;
+        let mut row_sums = filled(rows, 0.0_f64)?;
+        for (row, col, value) in matrix.entries() {
+            let value = value.exact_f64()?;
+            if value < 0.0 {
+                return Err(Error::InvalidValue("TF-IDF requires nonnegative values"));
+            }
+            if profile != TfidfProfile::Signac4 {
+                let total = &mut row_sums[row as usize];
+                *total = total.add(value)?;
+            }
+            if let Some(idf) = &mut feature_weights {
+                let feature = &mut idf[col as usize];
+                match profile {
+                    TfidfProfile::KiraNative => *feature += f64::from(value > 0.0),
+                    _ => *feature = feature.add(value)?,
+                }
+            }
+        }
+        Ok(row_sums)
+    }
+
     fn weight(&self, row: u64, col: u64, value: f64) -> Result<f64, Error> {
         if value == 0.0 {
             return Ok(0.0);
         }
-        let tf = value / self.row_sums[row as usize];
-        let idf = self.idf[col as usize];
-        let weighted = match self.profile {
-            TfidfProfile::KiraNative => (tf * idf) * self.scale,
-            TfidfProfile::Signac1 => ((tf * idf) * self.scale).ln_1p(),
-            TfidfProfile::Signac2 => tf * idf,
-            TfidfProfile::Signac3 => (tf * self.scale).ln_1p() * idf,
+        let tf = if self.model.profile == TfidfProfile::Signac4 {
+            value
+        } else {
+            value / self.row_sums[row as usize]
+        };
+        let idf = self.model.idf[col as usize];
+        let scale = self.model.scale;
+        let weighted = match self.model.profile {
+            TfidfProfile::KiraNative => (tf * idf) * scale,
+            TfidfProfile::Signac1 => ((tf * idf) * scale).ln_1p(),
+            TfidfProfile::Signac2 | TfidfProfile::Signac4 => tf * idf,
+            TfidfProfile::Signac3 => (tf * scale).ln_1p() * idf,
         };
         if !weighted.is_finite() {
             return Err(Error::Overflow("TF-IDF weight"));
@@ -99,7 +212,13 @@ pub fn tfidf<T: ExactFloat, I: Index, P: Index>(
     scale: f64,
     profile: TfidfProfile,
 ) -> Result<SparseMatrix<f64, u64>, Error> {
-    let weights = TfidfWeights::new(matrix, scale, profile)?;
+    materialize(matrix, TfidfWeights::new(matrix, scale, profile)?)
+}
+
+fn materialize<T: ExactFloat, I: Index, P: Index>(
+    matrix: SparseView<'_, T, I, P>,
+    weights: TfidfWeights<'_>,
+) -> Result<SparseMatrix<f64, u64>, Error> {
     let mut offsets = capacity(matrix.indptr().len())?;
     let mut indices = capacity(matrix.nnz())?;
     let mut transformed = capacity(matrix.nnz())?;
@@ -130,7 +249,7 @@ pub fn tfidf<T: ExactFloat, I: Index, P: Index>(
 /// Forward and adjoint products apply the formula to each stored coordinate.
 pub struct TfidfOperator<'a, T, I = u32, P = u64> {
     matrix: SparseView<'a, T, I, P>,
-    weights: TfidfWeights,
+    weights: TfidfWeights<'a>,
 }
 
 impl<'a, T: ExactFloat, I: Index, P: Index> TfidfOperator<'a, T, I, P> {

@@ -54,6 +54,7 @@ fn profiles_distinguish_count_sums_from_document_frequencies() {
                     (13.0_f64 / 3.0).ln() * 4.0_f64.ln(),
                 ],
             ),
+            (TfidfProfile::Signac4, [2.0, 3.0, 1.0, 3.0]),
         ] {
             let result = tfidf(source, 10.0, profile).unwrap();
             let view = result.view();
@@ -88,6 +89,7 @@ fn profiles_reject_invalid_scale_and_negative_values() {
         TfidfProfile::Signac1,
         TfidfProfile::Signac2,
         TfidfProfile::Signac3,
+        TfidfProfile::Signac4,
     ] {
         assert!(matches!(
             tfidf(positive.view(), f64::INFINITY, profile),
@@ -112,6 +114,7 @@ fn lazy_tfidf_matches_forward_and_adjoint_products() {
             TfidfProfile::Signac1,
             TfidfProfile::Signac2,
             TfidfProfile::Signac3,
+            TfidfProfile::Signac4,
         ] {
             let explicit = tfidf(view, 10.0, profile).unwrap();
             let lazy = TfidfOperator::new(view, 10.0, profile).unwrap();
@@ -171,4 +174,79 @@ fn lsi_accounts_for_axis_buffers_and_matches_materialized_decomposition() {
             Err(PcaError::Matrix(Error::LimitExceeded(_)))
         ));
     }
+}
+
+#[test]
+fn fitted_idf_is_reused_across_observations() {
+    use kira_matrix::TfidfModel;
+
+    let model = TfidfModel::fit(input().view(), 10.0, TfidfProfile::Signac4).unwrap();
+    assert_eq!(model.idf(), &[0.5, 3.0, 0.0, 3.0]);
+    let query = SparseMatrix::<u32>::new(
+        Shape::new(1, 4),
+        Layout::Csr,
+        vec![0, 4],
+        vec![0, 1, 2, 3],
+        vec![3, 4, 5, 6],
+    )
+    .unwrap();
+    let calculated = model.transform(query.view()).unwrap();
+    assert_eq!(calculated.view().data(), &[1.5, 12.0, 18.0]);
+    assert_eq!(calculated.view().indices(), &[0, 1, 3]);
+
+    let supplied = TfidfModel::from_idf(vec![2.0, 3.0, 4.0, 5.0], 1.0, TfidfProfile::Signac2)
+        .unwrap()
+        .transform(query.view())
+        .unwrap();
+    for (&actual, expected) in supplied.view().data().iter().zip([6.0, 12.0, 20.0, 30.0]) {
+        assert!((actual - expected / 18.0).abs() < 1e-15);
+    }
+    let invalid = TfidfModel::from_idf(vec![1.0], 1.0, TfidfProfile::Signac4).unwrap();
+    assert!(invalid.transform(query.view()).is_err());
+    assert!(TfidfModel::from_idf(vec![-1.0], 1.0, TfidfProfile::Signac4).is_err());
+}
+
+#[test]
+fn signac_method_four_cli_uses_unscaled_counts_and_supplied_idf() {
+    use std::process::Command;
+
+    let directory = tempfile::tempdir().unwrap();
+    let matrix = directory.path().join("source.mtx");
+    let output = directory.path().join("weighted.mtx");
+    let weights = directory.path().join("idf.txt");
+    std::fs::write(
+        &matrix,
+        "%%MatrixMarket matrix coordinate integer general\n2 3 3\n1 1 4\n1 2 3\n2 3 2\n",
+    )
+    .unwrap();
+    std::fs::write(&weights, "3\n2\n5\n").unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_kira-matrix"))
+        .args([
+            "tfidf",
+            "--observations",
+            "rows",
+            "--input-state",
+            "counts",
+            "--input",
+        ])
+        .arg(&matrix)
+        .arg("--output")
+        .arg(&output)
+        .args(["--profile", "signac-4", "--scale", "20", "--idf"])
+        .arg(&weights)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let weighted = std::fs::read_to_string(output).unwrap();
+    let values: Vec<f64> = weighted
+        .lines()
+        .filter(|line| !line.starts_with('%'))
+        .skip(1)
+        .map(|record| record.split_whitespace().nth(2).unwrap().parse().unwrap())
+        .collect();
+    assert_eq!(values, [12.0, 6.0, 10.0]);
 }

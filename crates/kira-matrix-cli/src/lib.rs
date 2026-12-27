@@ -191,6 +191,9 @@ pub enum Command {
         scale: f64,
         #[arg(long,value_enum,default_value_t=Profile::KiraNative)]
         profile: Profile,
+        /// Precomputed effective IDF weights, one per feature in matrix order.
+        #[arg(long)]
+        idf: Option<PathBuf>,
     },
     /// Compute PCA with implicit centering and observations on rows.
     #[cfg_attr(not(feature = "linalg"), command(skip))]
@@ -207,6 +210,9 @@ pub enum Command {
         scale: f64,
         #[arg(long,value_enum,default_value_t=Profile::KiraNative)]
         profile: Profile,
+        /// Precomputed effective IDF weights, one per feature in matrix order.
+        #[arg(long)]
+        idf: Option<PathBuf>,
     },
     /// Apply square root to stored values.
     Sqrt(Output),
@@ -715,4 +721,6 @@ pub enum Profile {
     Signac2,
     #[value(name = "signac-3")]
     Signac3,
+    #[value(name = "signac-4")]
+    Signac4,
 }

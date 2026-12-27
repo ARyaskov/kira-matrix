@@ -181,14 +181,18 @@ where
             output,
             scale,
             profile,
+            idf,
         } => {
             check_axis_length(shape, Direction::Rows, cli.max_segments)?;
             check_axis_length(shape, Direction::Columns, cli.max_segments)?;
-            let result = kira_matrix::tfidf(
-                kira_matrix::observations_as_rows(matrix, observations.into()),
-                *scale,
-                weighting(*profile),
-            )?;
+            let source = kira_matrix::observations_as_rows(matrix, observations.into());
+            let result = if let Some(path) = idf {
+                let weights = read_lines::<f64>(path, source.shape().cols)?;
+                kira_matrix::TfidfModel::from_idf(weights, *scale, weighting(*profile))?
+                    .transform(source)?
+            } else {
+                kira_matrix::tfidf(source, *scale, weighting(*profile))?
+            };
             save(
                 output,
                 kira_matrix::observations_as_rows(result.view(), observations.into()),
@@ -221,16 +225,19 @@ where
             decomposition,
             scale,
             profile,
+            idf,
         } => {
             check_axis_length(shape, Direction::Rows, cli.max_segments)?;
             check_axis_length(shape, Direction::Columns, cli.max_segments)?;
             let matrix = kira_matrix::observations_as_rows(matrix, observations.into());
-            let result = kira_matrix::lsi(
-                matrix,
-                *scale,
-                weighting(*profile),
-                svd_options(decomposition),
-            )?;
+            let options = svd_options(decomposition);
+            let result = if let Some(path) = idf {
+                let weights = read_lines::<f64>(path, matrix.shape().cols)?;
+                kira_matrix::TfidfModel::from_idf(weights, *scale, weighting(*profile))?
+                    .decompose(matrix, options)?
+            } else {
+                kira_matrix::lsi(matrix, *scale, weighting(*profile), options)?
+            };
             write_decomposition(stdout, &result, None, decomposition)?;
         }
         Command::Log1p(output) => save(output, matrix.log1p()?.view(), cli.max_segments)?,
@@ -449,5 +456,6 @@ fn weighting(profile: Profile) -> kira_matrix::TfidfProfile {
         Profile::Signac1 => P::Signac1,
         Profile::Signac2 => P::Signac2,
         Profile::Signac3 => P::Signac3,
+        Profile::Signac4 => P::Signac4,
     }
 }
