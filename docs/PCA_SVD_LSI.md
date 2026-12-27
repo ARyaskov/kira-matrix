@@ -28,3 +28,30 @@ These preprocessing steps define the input to the decomposition comparison.
 The reported convergence flag bounds Ritz residuals relative to the leading
 returned singular value. The reference comparisons additionally test the
 accuracy of the leading spectrum and subspace.
+
+## TF-IDF profiles
+
+The default `kira-native` profile counts how many observations detect a
+feature. The Signac profiles use the feature's total counts to infer IDF,
+so features with repeated counts can receive weights different from KIRA.
+In the table, `tf` is the value divided by the observation total, `s` is
+the scale, and `idf` is the number of observations divided by the feature
+total. The input has observations on rows. Empty observations and features
+stay zero.
+
+| Profile | Weight |
+| --- | --- |
+| `kira-native` | `s * tf * (1 + ln((1 + n_obs) / (1 + document_frequency)))` |
+| `signac-1` | `log1p(s * tf * idf)` |
+| `signac-2` | `tf * log1p(idf)` |
+| `signac-3` | `log1p(s * tf) * log1p(idf)` |
+
+The Signac weighting follows the [RunTFIDF implementation](https://cran.r-project.org/package=Signac),
+using its internally computed IDF. The scale does not affect method 2.
+LSI performs an uncentered decomposition of the selected weighted matrix.
+
+Run `python scripts/check_signac.py target/release/kira-matrix` with an
+installed Signac package to compare the CLI outputs with `RunTFIDF.default`.
+The optional `--signac-source` argument selects the corresponding R source
+file from a trusted Signac release when only the Matrix package is installed.
+The script prints the package version or the source digest used by the oracle.

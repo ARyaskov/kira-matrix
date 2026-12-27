@@ -45,3 +45,6 @@ pub use dataset::{AnnotatedMatrix, AxisMetadata, MatrixLayer, MatrixState, Metad
 #[cfg(feature = "linalg")]
 pub use decomposition::{PcaError, PcaResult, SvdOptions, TruncatedSvd, pca, truncated_svd};
 pub use operator::{Centered, MatrixOperator, Scaled};
+
+mod tfidf;
+pub use tfidf::{TfidfProfile, tfidf};

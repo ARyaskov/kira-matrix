@@ -177,6 +177,8 @@ pub enum Command {
         output: Output,
         #[arg(long, default_value_t = 10_000.0)]
         scale: f64,
+        #[arg(long,value_enum,default_value_t=Profile::KiraNative)]
+        profile: Profile,
     },
     /// Compute PCA with implicit centering and observations on rows.
     #[cfg_attr(not(feature = "linalg"), command(skip))]
@@ -191,6 +193,8 @@ pub enum Command {
         decomposition: Decompose,
         #[arg(long, default_value_t = 10_000.0)]
         scale: f64,
+        #[arg(long,value_enum,default_value_t=Profile::KiraNative)]
+        profile: Profile,
     },
     /// Apply square root to stored values.
     Sqrt(Output),
@@ -564,4 +568,15 @@ mod tests {
             );
         }
     }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum Profile {
+    KiraNative,
+    #[value(name = "signac-1")]
+    Signac1,
+    #[value(name = "signac-2")]
+    Signac2,
+    #[value(name = "signac-3")]
+    Signac3,
 }

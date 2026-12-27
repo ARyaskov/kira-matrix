@@ -1261,10 +1261,15 @@ where
                 cli.max_segments,
             )?;
         }
-        Command::Tfidf { output, scale } => {
+        Command::Tfidf {
+            output,
+            scale,
+            profile,
+        } => {
             check_axis_length(shape, Direction::Rows, cli.max_segments)?;
             check_axis_length(shape, Direction::Columns, cli.max_segments)?;
-            let result = oriented(matrix, observations).tfidf(*scale)?;
+            let result =
+                kira_matrix::tfidf(oriented(matrix, observations), *scale, weighting(*profile))?;
             save(
                 output,
                 oriented(result.view(), observations),
@@ -1296,6 +1301,7 @@ where
         Command::Lsi {
             decomposition,
             scale,
+            profile,
         } => {
             check_axis_length(shape, Direction::Rows, cli.max_segments)?;
             check_axis_length(shape, Direction::Columns, cli.max_segments)?;
@@ -1325,7 +1331,7 @@ where
                 .memory_bytes
                 .checked_sub(matrix_bytes)
                 .ok_or("TF-IDF workspace exceeds --memory-bytes")?;
-            let tfidf = matrix.tfidf(*scale)?;
+            let tfidf = kira_matrix::tfidf(matrix, *scale, weighting(*profile))?;
             let mut result = kira_matrix::truncated_svd(&tfidf.view(), options)?;
             result.managed_bytes += matrix_bytes;
             write_decomposition(stdout, &result, None, decomposition)?;
@@ -1855,4 +1861,14 @@ fn execute_expression(
         _ => return Err("expr.bin supports inspect, shape, validate and sum".into()),
     }
     Ok(())
+}
+
+fn weighting(profile: Profile) -> kira_matrix::TfidfProfile {
+    use kira_matrix::TfidfProfile as P;
+    match profile {
+        Profile::KiraNative => P::KiraNative,
+        Profile::Signac1 => P::Signac1,
+        Profile::Signac2 => P::Signac2,
+        Profile::Signac3 => P::Signac3,
+    }
 }
