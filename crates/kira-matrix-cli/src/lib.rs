@@ -22,6 +22,10 @@ pub struct Cli {
     /// Observation axis. Defaults to columns for KIRA and scio, rows otherwise.
     #[arg(long, global = true, value_enum)]
     pub observations: Option<Direction>,
+    /// Maximum records per streamed numerical input, independent of output size.
+    #[arg(long, global = true, default_value_t = usize::MAX)]
+    pub max_input_entries: usize,
+    /// Maximum records for eager inputs and materialized sparse outputs or dense panels.
     #[arg(long, global = true, default_value_t = 10_000_000)]
     pub max_entries: usize,
     #[arg(long, global = true, default_value_t = 10_000_000)]

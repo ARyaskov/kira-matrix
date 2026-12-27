@@ -54,5 +54,6 @@ pub mod npz;
 pub mod zarr;
 #[cfg(any(feature = "hdf5", feature = "zarr"))]
 pub use backed::{
-    BackedError, BackedSums, ConcatenateOptions, MarketExport, SelectionOptions, SliceOptions,
+    BackedError, BackedSums, ComputeLimits, ConcatenateOptions, MarketExport, SelectionOptions,
+    SliceOptions,
 };

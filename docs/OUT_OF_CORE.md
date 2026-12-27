@@ -47,3 +47,13 @@ The right slot inherits `--layer`. To combine differently named slots, set
 `--right-layer` and declare identical `--left-state` and `--right-state`.
 These are caller assertions. AnnData slot names alone cannot certify units.
 Bare numerical matrices are combined by position.
+
+### Independent limits
+
+`--max-input-entries` limits each numerical backed scan, ordered Matrix
+Market stream or external sort input. By default this is the platform index
+limit. `--max-entries` still caps eager reads and materialized backed selections,
+group accumulators and panels. Streamed output can exceed that size.
+`--block-entries` controls the read window. `--max-segments` limits axes.
+`--memory-bytes` controls managed decomposition workspace. These settings
+do not limit total process RSS or codec caches.

@@ -333,7 +333,7 @@ pub fn group_backed(
     axis: Axis,
     groups: &[u64],
     group_count: u64,
-    block: NonZeroUsize,
+    compute: crate::ComputeLimits,
 ) -> Result<TypedSparseMatrix, BackedError> {
     if groups.len() > limits.max_segments || group_count > limits.max_segments as u64 {
         return Err(Error::LimitExceeded("backed grouping axis length").into());
@@ -343,7 +343,13 @@ pub fn group_backed(
         ($type:ty, $kind:ident) => {
             sparse
                 .backing::<$type>()
-                .group(axis, groups, group_count, block, limits.max_entries)
+                .group(
+                    axis,
+                    groups,
+                    group_count,
+                    compute.block_entries,
+                    compute.max_output_entries,
+                )
                 .map(TypedSparseMatrix::$kind)
         };
     }
@@ -357,14 +363,17 @@ pub fn spmm_backed(
     limits: ZarrLimits,
     right: &[f64],
     columns: usize,
-    block: NonZeroUsize,
+    compute: crate::ComputeLimits,
 ) -> Result<Vec<f64>, BackedError> {
     let sparse = open_sparse(&open(path)?, slot, limits)?;
     macro_rules! multiply {
         ($type:ty, $kind:ident) => {
-            sparse
-                .backing::<$type>()
-                .spmm(right, columns, block, limits.max_entries)
+            sparse.backing::<$type>().spmm(
+                right,
+                columns,
+                compute.block_entries,
+                compute.max_output_entries,
+            )
         };
     }
     dispatch_dtype!(dtype(&sparse.data)?, multiply)

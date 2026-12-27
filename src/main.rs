@@ -291,7 +291,7 @@ fn run(cli: &Cli, stdout: &mut impl Write) -> CliResult {
         let result = kira_matrix::market::stream_matrix_market_sum(
             input,
             order.layout().ok_or("--stream-order requires csr or csc")?,
-            cli.max_entries,
+            cli.max_input_entries,
         )?;
         writeln!(stdout, "{result}")?;
         return Ok(());
@@ -337,7 +337,7 @@ fn run(cli: &Cli, stdout: &mut impl Write) -> CliResult {
                     zeros: options.zeros,
                     run_entries: *run_entries,
                     merge_fan_in: *merge_fan_in,
-                    max_records: cli.max_entries,
+                    max_records: cli.max_input_entries,
                     max_temp_bytes: *max_temp_bytes,
                 },
             )?;
@@ -382,7 +382,11 @@ fn run(cli: &Cli, stdout: &mut impl Write) -> CliResult {
         InputFormat::H5ad => {
             use kira_matrix::h5ad::{H5adLimits, axis_labels, inspect_sparse, layers, read_sparse};
             let limits = H5adLimits {
-                max_entries: cli.max_entries,
+                max_entries: if backed_block(cli).is_some() {
+                    cli.max_input_entries
+                } else {
+                    cli.max_entries
+                },
                 max_segments: cli.max_segments,
             };
             if matches!(cli.command, Command::Layers(_)) {
@@ -455,7 +459,10 @@ fn run(cli: &Cli, stdout: &mut impl Write) -> CliResult {
                         observations.into(),
                         &groups,
                         *group_count,
-                        block,
+                        kira_matrix::ComputeLimits {
+                            block_entries: block,
+                            max_output_entries: cli.max_entries,
+                        },
                     )
                     .map_err(backed_error)?;
                     return save_backed_result(output, result, cli.max_segments);
@@ -474,7 +481,10 @@ fn run(cli: &Cli, stdout: &mut impl Write) -> CliResult {
                         limits,
                         &right,
                         *right_columns,
-                        block,
+                        kira_matrix::ComputeLimits {
+                            block_entries: block,
+                            max_output_entries: cli.max_entries,
+                        },
                     )
                     .map_err(backed_error)?;
                     return write_dense_panel(stdout, &product, *right_columns);
@@ -547,7 +557,11 @@ fn run(cli: &Cli, stdout: &mut impl Write) -> CliResult {
         InputFormat::Zarr => {
             use kira_matrix::zarr::{ZarrLimits, axis_labels, layers, read_sparse, sparse_shape};
             let limits = ZarrLimits {
-                max_entries: cli.max_entries,
+                max_entries: if backed_block(cli).is_some() {
+                    cli.max_input_entries
+                } else {
+                    cli.max_entries
+                },
                 max_segments: cli.max_segments,
             };
             if matches!(cli.command, Command::Layers(_)) {
@@ -622,7 +636,10 @@ fn run(cli: &Cli, stdout: &mut impl Write) -> CliResult {
                         observations.into(),
                         &groups,
                         *group_count,
-                        block,
+                        kira_matrix::ComputeLimits {
+                            block_entries: block,
+                            max_output_entries: cli.max_entries,
+                        },
                     )
                     .map_err(backed_error)?;
                     return save_backed_result(output, result, cli.max_segments);
@@ -641,7 +658,10 @@ fn run(cli: &Cli, stdout: &mut impl Write) -> CliResult {
                         limits,
                         &right,
                         *right_columns,
-                        block,
+                        kira_matrix::ComputeLimits {
+                            block_entries: block,
+                            max_output_entries: cli.max_entries,
+                        },
                     )
                     .map_err(backed_error)?;
                     return write_dense_panel(stdout, &product, *right_columns);

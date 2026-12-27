@@ -712,6 +712,13 @@ pub struct SelectionOptions<'a> {
     pub max_output_entries: usize,
 }
 
+/// Independent read-window and materialization limits for backed kernels.
+#[derive(Clone, Copy, Debug)]
+pub struct ComputeLimits {
+    pub block_entries: NonZeroUsize,
+    pub max_output_entries: usize,
+}
+
 /// Traversal requirements for concatenating two backed slots into Matrix Market.
 #[derive(Clone, Copy)]
 pub struct ConcatenateOptions {
