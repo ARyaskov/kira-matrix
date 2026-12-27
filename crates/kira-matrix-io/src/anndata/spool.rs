@@ -1,9 +1,12 @@
 //! Fixed-width disk spill runs with an entry-bounded sort buffer.
 
 use std::{
+    cell::Cell,
     fs::File,
-    io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
+    io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
+    ops::Deref,
     path::Path,
+    rc::Rc,
 };
 
 use tempfile::{NamedTempFile, TempPath};
@@ -20,8 +23,126 @@ pub(super) fn reader(file: File) -> BufReader<File> {
     BufReader::with_capacity(BUFFER_BYTES, file)
 }
 
-pub(super) fn writer<T: Write>(file: T) -> BufWriter<T> {
-    BufWriter::with_capacity(BUFFER_BYTES, file)
+/// Options for temporary sparse payload files.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ScratchOptions<'a> {
+    /// Maximum total payload bytes across concurrently live scratch files.
+    pub max_bytes: Option<u64>,
+    /// Existing directory for scratch files. Defaults to the staging directory.
+    pub directory: Option<&'a Path>,
+}
+
+pub(super) struct Scratch<'a> {
+    directory: &'a Path,
+    quota: Rc<Quota>,
+}
+
+struct Quota {
+    max_bytes: u64,
+    live_bytes: Cell<u64>,
+}
+
+impl<'a> Scratch<'a> {
+    pub(super) fn new(default_directory: &'a Path, options: ScratchOptions<'a>) -> Self {
+        Self {
+            directory: options.directory.unwrap_or(default_directory),
+            quota: Rc::new(Quota {
+                max_bytes: options.max_bytes.unwrap_or(u64::MAX),
+                live_bytes: Cell::new(0),
+            }),
+        }
+    }
+
+    pub(super) fn writer(&self) -> io::Result<SpoolWriter> {
+        Ok(SpoolWriter {
+            output: BufWriter::with_capacity(BUFFER_BYTES, NamedTempFile::new_in(self.directory)?),
+            lease: Lease {
+                quota: Rc::clone(&self.quota),
+                bytes: 0,
+            },
+        })
+    }
+}
+
+struct Lease {
+    quota: Rc<Quota>,
+    bytes: u64,
+}
+
+impl Lease {
+    fn reserve(&mut self, bytes: u64) -> io::Result<()> {
+        let new_size = self
+            .quota
+            .live_bytes
+            .get()
+            .checked_add(bytes)
+            .filter(|size| *size <= self.quota.max_bytes)
+            .ok_or_else(|| {
+                io::Error::other("AnnData temporary sparse payload exceeds --max-temp-bytes")
+            })?;
+        self.quota.live_bytes.set(new_size);
+        self.bytes += bytes;
+        Ok(())
+    }
+
+    fn release(&mut self, bytes: u64) {
+        self.quota
+            .live_bytes
+            .set(self.quota.live_bytes.get() - bytes);
+        self.bytes -= bytes;
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        self.release(self.bytes);
+    }
+}
+
+pub(super) struct SpoolWriter {
+    output: BufWriter<NamedTempFile>,
+    lease: Lease,
+}
+
+impl Write for SpoolWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let requested = u64::try_from(bytes.len()).map_err(io::Error::other)?;
+        self.lease.reserve(requested)?;
+        let result = self.output.write(bytes);
+        let written = result.as_ref().copied().unwrap_or_default() as u64;
+        self.lease.release(requested - written);
+        result
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.output.flush()
+    }
+}
+
+impl SpoolWriter {
+    pub(super) fn finish(self) -> io::Result<SpoolPath> {
+        Ok(SpoolPath {
+            path: self
+                .output
+                .into_inner()
+                .map_err(|error| error.into_error())?
+                .into_temp_path(),
+            _lease: self.lease,
+        })
+    }
+}
+
+pub(super) struct SpoolPath {
+    path: TempPath,
+    _lease: Lease,
+}
+
+impl Deref for SpoolPath {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.path
+    }
 }
 
 pub(super) fn seek_reader(
@@ -63,13 +184,13 @@ fn read_entry<const N: usize>(input: &mut impl io::BufRead) -> io::Result<Option
 
 pub(super) struct SortedRecords<'a, const N: usize> {
     limit: usize,
-    scratch: &'a Path,
+    scratch: &'a Scratch<'a>,
     rows: Vec<[u64; N]>,
-    runs: Vec<Option<TempPath>>,
+    runs: Vec<Option<SpoolPath>>,
 }
 
 impl<'a, const N: usize> SortedRecords<'a, N> {
-    pub(super) fn new(limit: usize, scratch: &'a Path) -> Self {
+    pub(super) fn new(limit: usize, scratch: &'a Scratch<'a>) -> Self {
         Self {
             limit,
             scratch,
@@ -94,22 +215,16 @@ impl<'a, const N: usize> SortedRecords<'a, N> {
 
     fn spill(&mut self) -> Result<(), TransferError> {
         self.rows.sort_unstable();
-        let mut file = writer(NamedTempFile::new_in(self.scratch)?);
+        let mut file = self.scratch.writer()?;
         for entry in self.rows.drain(..) {
             write_entry(&mut file, entry)?;
         }
-        let mut run = file
-            .into_inner()
-            .map_err(|error| error.into_error())?
-            .into_temp_path();
+        let mut run = file.finish()?;
         for level in &mut self.runs {
             if let Some(previous) = level.take() {
-                let mut merged = writer(NamedTempFile::new_in(self.scratch)?);
+                let mut merged = self.scratch.writer()?;
                 merge::<N>([previous, run], &mut merged)?;
-                run = merged
-                    .into_inner()
-                    .map_err(|error| error.into_error())?
-                    .into_temp_path();
+                run = merged.finish()?;
             } else {
                 *level = Some(run);
                 return Ok(());
@@ -138,25 +253,21 @@ impl<'a, const N: usize> SortedRecords<'a, N> {
             if remaining.peek().is_none() {
                 return merge::<N>([run, next], output);
             }
-            let mut merged = writer(NamedTempFile::new_in(self.scratch)?);
+            let mut merged = self.scratch.writer()?;
             merge::<N>([run, next], &mut merged)?;
-            run = merged
-                .into_inner()
-                .map_err(|error| error.into_error())?
-                .into_temp_path();
+            run = merged.finish()?;
         }
-        let mut input = reader(File::open(&run)?);
-        io::copy(&mut input, output)?;
-        Ok(())
+        let mut input = reader(File::open(&*run)?);
+        Ok(copy_remaining(&mut input, output)?)
     }
 }
 
 fn merge<const N: usize>(
-    [left, right]: [TempPath; 2],
+    [left, right]: [SpoolPath; 2],
     out: &mut impl Write,
 ) -> Result<(), TransferError> {
-    let mut left_reader = reader(File::open(&left)?);
-    let mut right_reader = reader(File::open(&right)?);
+    let mut left_reader = reader(File::open(&*left)?);
+    let mut right_reader = reader(File::open(&*right)?);
     let mut lhs = read_entry::<N>(&mut left_reader)?;
     let mut rhs = read_entry::<N>(&mut right_reader)?;
     while let (Some(a), Some(b)) = (lhs, rhs) {
@@ -170,11 +281,23 @@ fn merge<const N: usize>(
     }
     if let Some(record) = lhs {
         write_entry(out, record)?;
-        io::copy(&mut left_reader, out)?;
+        copy_remaining(&mut left_reader, out)?;
     }
     if let Some(record) = rhs {
         write_entry(out, record)?;
-        io::copy(&mut right_reader, out)?;
+        copy_remaining(&mut right_reader, out)?;
     }
     Ok(())
+}
+
+fn copy_remaining(input: &mut impl BufRead, output: &mut impl Write) -> io::Result<()> {
+    loop {
+        let available = input.fill_buf()?;
+        if available.is_empty() {
+            return Ok(());
+        }
+        output.write_all(available)?;
+        let count = available.len();
+        input.consume(count);
+    }
 }

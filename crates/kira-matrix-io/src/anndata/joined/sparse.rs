@@ -10,14 +10,13 @@ use std::{
 
 use kira_matrix_core::{Axis, Error, Layout, Shape, Value};
 use serde_json::json;
-use tempfile::{NamedTempFile, TempPath};
 
 use super::{encoding, group};
 use crate::{
     Alignment, ConcatenateOptions, ConcatenationAxes,
     anndata::{
         ArrayData, TransferError,
-        spool::{SortedRecords, read_word, reader, seek_reader, writer},
+        spool::{Scratch, SortedRecords, SpoolPath, read_word, reader, seek_reader},
         stream::{Dtype, InputArray, InputKind, InputNode},
     },
     backed::Backing,
@@ -29,7 +28,7 @@ pub(super) fn spool_join<T: SpoolValue>(
     alignment: Option<&Alignment>,
     options: ConcatenateOptions<'_>,
     entry_limit: usize,
-    scratch: &Path,
+    scratch: &Scratch<'_>,
 ) -> Result<InputNode, TransferError> {
     let shape = Shape::new(
         axes.labels(Axis::Rows).len() as u64,
@@ -45,7 +44,7 @@ pub(super) fn spool_join<T: SpoolValue>(
         && sources.iter().all(|source| source.layout == layout)
         && maps.is_none_or(|maps| maps.iter().all(|map| map.iter().flatten().is_sorted()));
 
-    let mut entries = writer(NamedTempFile::new_in(scratch)?);
+    let mut entries = scratch.writer()?;
     let mut sort =
         (!ordered).then(|| SortedRecords::<3>::new(options.block_entries.get(), scratch));
     let mut nnz = 0_usize;
@@ -80,10 +79,7 @@ pub(super) fn spool_join<T: SpoolValue>(
     if let Some(sort) = sort {
         sort.finish(&mut entries)?;
     }
-    let entries = entries
-        .into_inner()
-        .map_err(|error| error.into_error())?
-        .into_temp_path();
+    let entries = entries.finish()?;
 
     let majors = layout.major_len(shape)?;
     let offsets = build_offsets(&entries, nnz, majors, scratch)?;
@@ -125,10 +121,10 @@ fn build_offsets(
     entries: &Path,
     nnz: usize,
     majors: usize,
-    scratch: &Path,
-) -> Result<TempPath, TransferError> {
+    scratch: &Scratch<'_>,
+) -> Result<SpoolPath, TransferError> {
     let mut input = reader(File::open(entries)?);
-    let mut output = writer(NamedTempFile::new_in(scratch)?);
+    let mut output = scratch.writer()?;
     let mut next_major = 0;
     let mut previous = None;
     for position in 0..nnz {
@@ -154,10 +150,7 @@ fn build_offsets(
     if input.read(&mut [0; 1])? != 0 {
         return Err("sparse join spool contains trailing records".into());
     }
-    Ok(output
-        .into_inner()
-        .map_err(|error| error.into_error())?
-        .into_temp_path())
+    Ok(output.finish()?)
 }
 
 enum Column<T> {
@@ -168,7 +161,7 @@ enum Column<T> {
 
 struct SpoolArray<T> {
     shape: [usize; 1],
-    path: Rc<TempPath>,
+    path: Rc<SpoolPath>,
     column: Column<T>,
 }
 

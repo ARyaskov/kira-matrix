@@ -187,6 +187,21 @@ pub(super) fn window(cli: &Cli, requested: NonZeroUsize) -> NonZeroUsize {
 impl ExecutionPlan {
     pub fn resolve(cli: &Cli) -> Result<Self, Box<dyn Error>> {
         validate_declaration(cli)?;
+        let writes_ann_data = uses_streamed_sparse_output(cli);
+        let external_sort = matches!(cli.command, Command::Canonicalize { external: true, .. });
+        if (cli.max_temp_bytes.is_some() || cli.temp_dir.is_some())
+            && !writes_ann_data
+            && !external_sort
+        {
+            return Err("--max-temp-bytes and --temp-dir require external sorting or a backed AnnData join or selection with AnnData output".into());
+        }
+        if cli.max_metadata_bytes.is_some()
+            && !(writes_ann_data && matches!(cli.command, Command::Vstack(_) | Command::Hstack(_)))
+        {
+            return Err(
+                "--max-metadata-bytes requires a backed AnnData join with AnnData output".into(),
+            );
+        }
         let input = cli.command.input();
         let market_bundle =
             super::market_bundle::MarketBundle::discover(&input.input, cli.max_segments)?;

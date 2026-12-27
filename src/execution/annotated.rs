@@ -570,6 +570,7 @@ pub(super) fn transfer_anndata(
         _ => return Err("cross-format AnnData output supports convert, slice and select".into()),
     };
     let limits = SelectionLimits {
+        scratch: scratch_options(cli),
         max_entries: cli.max_output_entries.unwrap_or(cli.max_entries),
         max_segments: cli.max_segments,
         uns_policy: match output.uns_policy.unwrap_or_default() {
@@ -588,6 +589,13 @@ pub(super) fn transfer_anndata(
         options,
     )
     .map_err(backed_error)
+}
+
+fn scratch_options(cli: &Cli) -> kira_matrix::anndata::ScratchOptions<'_> {
+    kira_matrix::anndata::ScratchOptions {
+        max_bytes: Some(cli.max_temp_bytes.unwrap_or(64_u64 << 30)),
+        directory: cli.temp_dir.as_deref(),
+    }
 }
 
 pub(super) fn backed_error(error: kira_matrix::BackedError) -> Box<dyn Error> {
@@ -792,6 +800,8 @@ fn concatenate_backed(
                 options,
                 cli.max_output_entries.unwrap_or(cli.max_entries),
                 JoinedWriteOptions {
+                    scratch: scratch_options(cli),
+                    max_metadata_bytes: cli.max_metadata_bytes,
                     writer: WriteOptions {
                         block_entries: block,
                         anndata_compatible: output.anndata_compatible,

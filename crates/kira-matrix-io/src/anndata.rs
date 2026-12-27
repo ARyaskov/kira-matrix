@@ -26,6 +26,7 @@ pub use joined::{
     write_concatenated,
 };
 pub use select::{AxisSelection, SelectionLimits, UnsPolicy};
+pub use spool::ScratchOptions;
 
 /// A compact interoperable payload using UTF-8 JSON encoded in a uint8 array.
 pub(crate) fn encode_layer_history(
@@ -184,7 +185,7 @@ pub fn select_axes(
     destination_format: AnnDataFormat,
     rows: AxisSelection<'_>,
     cols: AxisSelection<'_>,
-    limits: SelectionLimits,
+    limits: SelectionLimits<'_>,
 ) -> Result<(), TransferError> {
     select_axes_with_options(
         source,
@@ -206,7 +207,7 @@ pub fn select_axes_with_block(
     destination: &Path,
     destination_format: AnnDataFormat,
     axes: (AxisSelection<'_>, AxisSelection<'_>),
-    limits: SelectionLimits,
+    limits: SelectionLimits<'_>,
     block_entries: NonZeroUsize,
 ) -> Result<(), TransferError> {
     select_axes_with_options(
@@ -230,7 +231,7 @@ pub fn select_axes_with_options(
     destination: &Path,
     destination_format: AnnDataFormat,
     axes: (AxisSelection<'_>, AxisSelection<'_>),
-    limits: SelectionLimits,
+    limits: SelectionLimits<'_>,
     options: WriteOptions,
 ) -> Result<(), TransferError> {
     check_write_options(destination_format, options)?;
@@ -243,6 +244,7 @@ pub fn select_axes_with_options(
             destination_format,
             |path| {
                 let parent = path.parent().ok_or("staging path has no parent")?;
+                let scratch = spool::Scratch::new(parent, limits.scratch);
                 select::select(
                     &mut root,
                     axes.0,
@@ -251,7 +253,7 @@ pub fn select_axes_with_options(
                     &select::SelectionContext {
                         max_entries: limits.max_entries,
                         block: options.block_entries.get(),
-                        scratch: parent,
+                        scratch: &scratch,
                         uns_policy: limits.uns_policy,
                     },
                 )?;

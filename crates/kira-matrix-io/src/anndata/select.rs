@@ -1,14 +1,14 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     ops::Range,
-    path::Path,
     sync::Arc,
 };
 
 use serde_json::{Value as Json, json};
 
 use super::{
-    ArrayData, TransferError,
+    ArrayData, ScratchOptions, TransferError,
+    spool::Scratch,
     stream::{Dtype, InputArray, InputKind as Kind, InputNode as Node},
 };
 use crate::{Error, Layout};
@@ -29,13 +29,15 @@ pub enum AxisSelection<'a> {
 
 /// Limits for an axis-aware transformation.
 #[derive(Clone, Copy, Debug)]
-pub struct SelectionLimits {
+pub struct SelectionLimits<'a> {
     /// Maximum number of entries in each selected array.
     pub max_entries: usize,
     /// Maximum length of each selected axis.
     pub max_segments: usize,
     /// Policy for known analysis artifacts on changed axes.
     pub uns_policy: UnsPolicy,
+    /// Quota and directory for temporary sparse files.
+    pub scratch: ScratchOptions<'a>,
 }
 
 #[derive(Clone)]
@@ -119,7 +121,7 @@ impl Positions {
 pub(super) struct SelectionContext<'a> {
     pub max_entries: usize,
     pub block: usize,
-    pub scratch: &'a Path,
+    pub scratch: &'a Scratch<'a>,
     pub uns_policy: UnsPolicy,
 }
 
@@ -656,7 +658,7 @@ mod tests {
         let mut ctx = SelectionContext {
             max_entries: 8,
             block: 1,
-            scratch: directory.path(),
+            scratch: &Scratch::new(directory.path(), ScratchOptions::default()),
             uns_policy: UnsPolicy::Mark,
         };
         assert!(sparse::project(&mut children, &major, &minor, &ctx, "/X").is_err());

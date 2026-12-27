@@ -1,6 +1,7 @@
 //! Merge typed dataframe columns by their aligned axis positions.
 
 use std::{
+    cell::Cell as Counter,
     collections::{BTreeMap, BTreeSet, HashMap},
     path::Path,
 };
@@ -12,7 +13,7 @@ use crate::{
     ConcatenationAxes,
     anndata::{
         AnnDataFormat, ArrayData, TransferError, array_types, select,
-        stream::{Dtype, InputNode},
+        stream::{Dtype, InputArray, InputNode},
     },
 };
 
@@ -36,10 +37,12 @@ pub(super) fn read_joined(
     metadata: JoinedMetadata<'_>,
     axes: &ConcatenationAxes,
     block: usize,
+    max_metadata_bytes: Option<usize>,
 ) -> Result<[BTreeMap<String, InputNode>; 2], TransferError> {
     if metadata.policy == MetadataMergePolicy::DropExplicitly {
         return Ok([BTreeMap::new(), BTreeMap::new()]);
     }
+    let budget = DataframeBudget(Counter::new(max_metadata_bytes.unwrap_or(usize::MAX)));
     let [left_slot, right_slot] = metadata.slots;
     let read = |axis: Axis, name: &str, left_key: &str, right_key: &str| {
         let left = open_axis(left_path, format, left_key)?;
@@ -59,7 +62,7 @@ pub(super) fn read_joined(
             &maps,
             axes.labels(axis),
             metadata.policy,
-            block,
+            (block, &budget),
         )
     };
     Ok([
@@ -174,6 +177,21 @@ fn columns<'a>(
     Ok(fields)
 }
 
+struct DataframeBudget(Counter<usize>);
+
+impl DataframeBudget {
+    fn charge(&self, count: usize, width: usize, path: &str) -> Result<(), TransferError> {
+        let remaining = count
+            .checked_mul(width)
+            .and_then(|bytes| self.0.get().checked_sub(bytes))
+            .ok_or_else(|| {
+                format!("AnnData {path}: decoded dataframe exceeds --max-metadata-bytes")
+            })?;
+        self.0.set(remaining);
+        Ok(())
+    }
+}
+
 fn merge(
     axis_name: &str,
     left: &InputNode,
@@ -181,7 +199,7 @@ fn merge(
     maps: &AxisMaps,
     labels: &[String],
     policy: MetadataMergePolicy,
-    block: usize,
+    (block, budget): (usize, &DataframeBudget),
 ) -> Result<BTreeMap<String, InputNode>, TransferError> {
     let [left, right] = [columns(left, axis_name)?, columns(right, axis_name)?];
     let names = left.keys().chain(right.keys()).collect::<BTreeSet<_>>();
@@ -199,12 +217,38 @@ fn merge(
                 format!("AnnData {path}: require-equal needs the column on both inputs").into(),
             );
         }
-        let mut cells: Vec<Option<Cell>> = vec![None; maps.length];
-        let mut supplied = vec![false; maps.length];
+        // Include the aligned cells, presence flags, and temporary encoding arrays.
+        budget.charge(maps.length, 4 * size_of::<Option<Cell>>(), &path)?;
+        let mut cells = kira_matrix_core::filled(maps.length, None::<Cell>)?;
+        let mut supplied = kira_matrix_core::filled(maps.length, false)?;
         let mut column_kind = None;
         for (side, column) in columns.into_iter().enumerate() {
             let Some(column) = column else { continue };
-            let (kind, values) = decode(column, maps.target[side].len(), block, &path)?;
+            let targets = &maps.target[side];
+            let reader = Column::new(column, targets.len(), block, budget, &path)?;
+            for (batch, targets) in targets.chunks(block).enumerate() {
+                let start = batch * block;
+                let values = reader.read(start..start + targets.len(), budget, &path)?;
+                for (target, cell) in targets.iter().zip(values) {
+                    let Some(index) = *target else { continue };
+                    if supplied[index]
+                        && cells[index] != cell
+                        && (policy == MetadataMergePolicy::RequireEqual
+                            || (cells[index].is_some() && cell.is_some()))
+                    {
+                        return Err(format!(
+                            "AnnData {path}: conflicting metadata at axis key {:?}",
+                            labels[index]
+                        )
+                        .into());
+                    }
+                    if cells[index].is_none() {
+                        cells[index] = cell;
+                    }
+                    supplied[index] = true;
+                }
+            }
+            let kind = reader.into_kind();
             if column_kind.as_ref().is_some_and(|old| *old != kind) {
                 return Err(format!(
                     "AnnData {path}: incompatible metadata dtypes or category order"
@@ -212,24 +256,6 @@ fn merge(
                 .into());
             }
             column_kind = Some(kind);
-            for (target, cell) in maps.target[side].iter().zip(values) {
-                let Some(index) = *target else { continue };
-                if supplied[index]
-                    && cells[index] != cell
-                    && (policy == MetadataMergePolicy::RequireEqual
-                        || (cells[index].is_some() && cell.is_some()))
-                {
-                    return Err(format!(
-                        "AnnData {path}: conflicting metadata at axis key {:?}",
-                        labels[index]
-                    )
-                    .into());
-                }
-                if cells[index].is_none() {
-                    cells[index] = cell;
-                }
-                supplied[index] = true;
-            }
         }
         if policy != MetadataMergePolicy::AllowMissing
             && let Some(index) = supplied.iter().position(|value| !*value)
@@ -281,30 +307,38 @@ macro_rules! cells {
 }
 array_types!(cells);
 
-fn read(
-    node: &InputNode,
-    expected: Option<usize>,
-    block: usize,
+fn value_array<'a>(
+    node: &'a InputNode,
+    len: usize,
     path: &str,
-) -> Result<(Dtype, Vec<Option<Cell>>), TransferError> {
+) -> Result<&'a dyn InputArray, TransferError> {
     let array = select::array(node, path)?;
-    let &[len] = array.shape() else {
-        return Err(format!("AnnData {path}: expected a vector").into());
-    };
-    if expected.is_some_and(|n| n != len) {
+    if array.shape() != [len] {
         return Err(format!("AnnData {path}: metadata length does not match its axis").into());
     }
+    Ok(array)
+}
+
+fn output_dtype(array: &dyn InputArray, path: &str) -> Result<Dtype, TransferError> {
+    match array.dtype() {
+        Dtype::FixedText { .. } => Ok(Dtype::Text),
+        dtype if dtype.numeric() || dtype == Dtype::Text => Ok(dtype),
+        _ => Err(format!("AnnData {path}: unsupported metadata dtype").into()),
+    }
+}
+
+fn read_block(
+    array: &dyn InputArray,
+    range: std::ops::Range<usize>,
+    budget: &DataframeBudget,
+    path: &str,
+) -> Result<Vec<Option<Cell>>, TransferError> {
+    let len = range.len();
+    budget.charge(len, size_of::<Option<Cell>>(), path)?;
     let mut out = crate::capacity(len)?;
-    for start in (0..len).step_by(block) {
-        let end = start.saturating_add(block).min(len);
-        decode_block(
-            array.read(std::slice::from_ref(&(start..end)))?,
-            &mut out,
-            path,
-        )?;
-        if out.len() != end {
-            return Err(format!("AnnData {path}: invalid metadata payload length").into());
-        }
+    decode_block(array.read(&[range])?, &mut out, path)?;
+    if out.len() != len {
+        return Err(format!("AnnData {path}: invalid metadata payload length").into());
     }
     for cell in &mut out {
         if matches!(cell, Some(Cell::F32(value)) if value.is_nan())
@@ -312,13 +346,12 @@ fn read(
         {
             *cell = None;
         }
+        if let Some(Cell::Text(text)) = cell {
+            // Include future copies in encoded labels and the category lookup.
+            budget.charge(text.capacity(), 3, path)?;
+        }
     }
-    let dtype = match array.dtype() {
-        Dtype::FixedText { .. } => Dtype::Text,
-        dtype if dtype.numeric() || dtype == Dtype::Text => dtype,
-        _ => return Err(format!("AnnData {path}: unsupported metadata dtype").into()),
-    };
-    Ok((dtype, out))
+    Ok(out)
 }
 
 #[derive(PartialEq)]
@@ -357,38 +390,110 @@ impl Cell {
     }
 }
 
-fn decode(
-    node: &InputNode,
-    len: usize,
-    block: usize,
-    path: &str,
-) -> Result<(ColumnKind, Vec<Option<Cell>>), TransferError> {
-    match select::encoding(node) {
-        ("array" | "string-array", "0.2.0") => {
-            let (dtype, cells) = read(node, Some(len), block, path)?;
-            Ok((ColumnKind::Plain(dtype), cells))
-        }
-        ("categorical", "0.2.0") => {
-            let group = select::group(node, path)?;
-            let categories_node = select::child(group, "categories", path)?;
-            let count = select::vector_len(categories_node, path)?;
-            let (ColumnKind::Plain(dtype), categories) =
-                decode(categories_node, count, block, path)?
-            else {
-                return Err(
-                    format!("AnnData {path}: nested ordered categories are unsupported").into(),
-                );
-            };
-            if categories.iter().any(Option::is_none) {
-                return Err(
-                    format!("AnnData {path}: categorical levels must be nonmissing").into(),
-                );
+struct Column<'a> {
+    dtype: Dtype,
+    values: &'a dyn InputArray,
+    annotation: ColumnEncoding<'a>,
+}
+
+enum ColumnEncoding<'a> {
+    Plain,
+    Nullable(&'a dyn InputArray),
+    Categorical {
+        ordered: bool,
+        categories: Vec<Option<Cell>>,
+    },
+}
+
+impl<'a> Column<'a> {
+    fn new(
+        node: &'a InputNode,
+        len: usize,
+        block: usize,
+        budget: &DataframeBudget,
+        path: &str,
+    ) -> Result<Self, TransferError> {
+        let (values, annotation, dtype) = match select::encoding(node) {
+            ("array" | "string-array", "0.2.0") => {
+                let values = value_array(node, len, path)?;
+                (values, ColumnEncoding::Plain, output_dtype(values, path)?)
             }
-            let (_, codes) = read(select::child(group, "codes", path)?, Some(len), block, path)?;
-            let cells = codes
-                .into_iter()
-                .map(|code| {
-                    let code = match code {
+            ("categorical", "0.2.0") => {
+                let group = select::group(node, path)?;
+                let node_categories = select::child(group, "categories", path)?;
+                let count = select::vector_len(node_categories, path)?;
+                let array = value_array(node_categories, count, path)?;
+                budget.charge(count, 2 * size_of::<Option<Cell>>(), path)?;
+                let mut categories = crate::capacity(count)?;
+                for start in (0..count).step_by(block) {
+                    let end = start.saturating_add(block).min(count);
+                    categories.extend(read_block(array, start..end, budget, path)?);
+                }
+                if categories.iter().any(Option::is_none) {
+                    return Err(
+                        format!("AnnData {path}: categorical levels must be nonmissing").into(),
+                    );
+                }
+                (
+                    value_array(select::child(group, "codes", path)?, len, path)?,
+                    ColumnEncoding::Categorical {
+                        ordered: node.attrs.get("ordered").and_then(|value| value.as_bool())
+                            == Some(true),
+                        categories,
+                    },
+                    output_dtype(array, path)?,
+                )
+            }
+            ("nullable-boolean" | "nullable-integer" | "nullable-string-array", "0.1.0") => {
+                let group = select::group(node, path)?;
+                let values = value_array(select::child(group, "values", path)?, len, path)?;
+                let mask = value_array(select::child(group, "mask", path)?, len, path)?;
+                if mask.dtype() != Dtype::Bool {
+                    return Err(format!("AnnData {path}: expected a boolean null mask").into());
+                }
+                (
+                    values,
+                    ColumnEncoding::Nullable(mask),
+                    output_dtype(values, path)?,
+                )
+            }
+            _ => {
+                return Err(format!(
+                    "AnnData {path}: unsupported column encoding {:?}",
+                    select::encoding(node)
+                )
+                .into());
+            }
+        };
+        Ok(Self {
+            dtype,
+            values,
+            annotation,
+        })
+    }
+
+    fn read(
+        &self,
+        range: std::ops::Range<usize>,
+        budget: &DataframeBudget,
+        path: &str,
+    ) -> Result<Vec<Option<Cell>>, TransferError> {
+        let mut cells = read_block(self.values, range.clone(), budget, path)?;
+        match &self.annotation {
+            ColumnEncoding::Plain => {}
+            ColumnEncoding::Nullable(mask) => {
+                for (cell, masked) in cells
+                    .iter_mut()
+                    .zip(read_block(*mask, range, budget, path)?)
+                {
+                    if masked == Some(Cell::Bool(true)) {
+                        *cell = None;
+                    }
+                }
+            }
+            ColumnEncoding::Categorical { categories, .. } => {
+                for cell in &mut cells {
+                    let code = match *cell {
                         Some(Cell::I8(i)) => i as i64,
                         Some(Cell::I16(i)) => i as i64,
                         Some(Cell::I32(i)) => i as i64,
@@ -396,56 +501,38 @@ fn decode(
                         _ => {
                             return Err(format!(
                                 "AnnData {path}: categorical codes must be signed integers"
-                            ));
+                            )
+                            .into());
                         }
                     };
-                    if code == -1 {
-                        return Ok(None);
-                    }
-                    usize::try_from(code)
-                        .ok()
-                        .and_then(|i| categories.get(i))
-                        .cloned()
-                        .ok_or_else(|| format!("AnnData {path}: categorical code is out of bounds"))
-                })
-                .collect::<Result<_, _>>()?;
-            let kind = if node.attrs.get("ordered").and_then(|value| value.as_bool()) == Some(true)
-            {
-                ColumnKind::Ordered(dtype, categories)
-            } else {
-                ColumnKind::Plain(dtype)
-            };
-            Ok((kind, cells))
-        }
-        ("nullable-boolean" | "nullable-integer" | "nullable-string-array", "0.1.0") => {
-            let children = select::group(node, path)?;
-            let (dtype, mut values) = read(
-                select::child(children, "values", path)?,
-                Some(len),
-                block,
-                path,
-            )?;
-            let (mask_dtype, mask) = read(
-                select::child(children, "mask", path)?,
-                Some(len),
-                block,
-                path,
-            )?;
-            if mask_dtype != Dtype::Bool {
-                return Err(format!("AnnData {path}: expected a boolean null mask").into());
-            }
-            for (value, masked) in values.iter_mut().zip(mask) {
-                if masked == Some(Cell::Bool(true)) {
-                    *value = None;
+                    *cell = if code == -1 {
+                        None
+                    } else {
+                        let value = usize::try_from(code)
+                            .ok()
+                            .and_then(|i| categories.get(i))
+                            .ok_or_else(|| {
+                                format!("AnnData {path}: categorical code is out of bounds")
+                            })?;
+                        if let Some(Cell::Text(text)) = value {
+                            budget.charge(text.len(), 3, path)?;
+                        }
+                        value.clone()
+                    };
                 }
             }
-            Ok((ColumnKind::Plain(dtype), values))
         }
-        _ => Err(format!(
-            "AnnData {path}: unsupported column encoding {:?}",
-            select::encoding(node)
-        )
-        .into()),
+        Ok(cells)
+    }
+
+    fn into_kind(self) -> ColumnKind {
+        match self.annotation {
+            ColumnEncoding::Categorical {
+                ordered: true,
+                categories,
+            } => ColumnKind::Ordered(self.dtype, categories),
+            _ => ColumnKind::Plain(self.dtype),
+        }
     }
 }
 

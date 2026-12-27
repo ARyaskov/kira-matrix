@@ -11,9 +11,10 @@ use crate::{
 };
 
 use super::{
-    AnnDataFormat, ArrayData, Attrs, TransferError, WriteOptions, check_write_options,
-    publish_staged,
+    AnnDataFormat, ArrayData, Attrs, ScratchOptions, TransferError, WriteOptions,
+    check_write_options, publish_staged,
     select::projection::memory,
+    spool::Scratch,
     stream::{Dtype, InputArray, InputKind, InputNode},
     transfer, with_codec_pool,
 };
@@ -76,6 +77,7 @@ pub fn write_concatenated(
             metadata,
             &axes,
             options.block_entries.get(),
+            None,
         )?;
         let shape = [
             axes.labels(Axis::Rows).len() as u64,
@@ -130,10 +132,14 @@ fn in_memory_node(
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-pub struct JoinedWriteOptions {
+pub struct JoinedWriteOptions<'a> {
     pub writer: WriteOptions,
     pub metadata_merge: MetadataMergePolicy,
     pub missing_export: MissingExport,
+    /// Quota and directory for temporary sparse files.
+    pub scratch: ScratchOptions<'a>,
+    /// Conservative budget for decoded joined dataframe data.
+    pub max_metadata_bytes: Option<usize>,
 }
 
 /// Stream the aligned sparse payload from two backed AnnData input slots.
@@ -145,7 +151,7 @@ pub fn write_backed_join(
     source_limits: SparseLimits,
     join: ConcatenateOptions<'_>,
     max_output_entries: usize,
-    options: JoinedWriteOptions,
+    options: JoinedWriteOptions<'_>,
 ) -> Result<(), TransferError> {
     check_write_options(destination_format, options.writer)?;
     if join.fill == FillPolicy::Missing && matches!(options.missing_export, MissingExport::Reject) {
@@ -184,9 +190,10 @@ pub fn write_backed_join(
             destination,
             destination_format,
             |path| {
-                let scratch = path
+                let parent = path
                     .parent()
                     .ok_or("staged dataset has no parent directory")?;
+                let scratch = Scratch::new(parent, options.scratch);
                 macro_rules! read {
                     ($backend:ident) => {{
                         let PreparedConcatenation {
@@ -209,7 +216,7 @@ pub fn write_backed_join(
                                     alignment.as_ref(),
                                     join,
                                     max_output_entries,
-                                    scratch,
+                                    &scratch,
                                 )?
                             };
                         }
@@ -235,6 +242,7 @@ pub fn write_backed_join(
                     metadata,
                     &axes,
                     options.writer.block_entries.get(),
+                    options.max_metadata_bytes,
                 )?;
                 let root = joined_tree(matrix, axes, fields, options.missing_export)?;
                 transfer(root, path, destination_format, options.writer)

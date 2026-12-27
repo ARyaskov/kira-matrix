@@ -42,6 +42,15 @@ pub struct Cli {
     /// Maximum entries per sparse matrix written by backed AnnData joins and selections.
     #[arg(long, global = true)]
     pub max_output_entries: Option<usize>,
+    /// Cap temporary sparse files in external sorting and backed AnnData writes.
+    #[arg(long, global = true)]
+    pub max_temp_bytes: Option<u64>,
+    /// Directory for sparse scratch files in external sorting and backed AnnData writes.
+    #[arg(long, global = true)]
+    pub temp_dir: Option<PathBuf>,
+    /// Cap decoded dataframe payload when merging annotations in backed AnnData writes.
+    #[arg(long, global = true)]
+    pub max_metadata_bytes: Option<usize>,
     /// Cap the planned numerical buffers, including conversion and worker scratch.
     #[arg(long, global = true)]
     pub max_memory_bytes: Option<std::num::NonZeroUsize>,
@@ -84,10 +93,6 @@ pub enum Command {
         run_entries: std::num::NonZeroUsize,
         #[arg(long, default_value_t = 32, requires = "external")]
         merge_fan_in: usize,
-        #[arg(long, default_value_t = 64_u64 << 30, requires = "external")]
-        max_temp_bytes: u64,
-        #[arg(long, requires = "external")]
-        temp_dir: Option<PathBuf>,
     },
     /// Convert values exactly to a specified dtype.
     Cast {

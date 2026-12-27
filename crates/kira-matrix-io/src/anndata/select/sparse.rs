@@ -3,7 +3,6 @@
 use std::{collections::BTreeMap, io::Write, ops::Range, rc::Rc};
 
 use kira_matrix_core::support::selection_positions;
-use tempfile::{NamedTempFile, TempPath};
 
 use super::{
     Positions, SelectionContext, array, child, child_mut, invalid, projection, take_array,
@@ -12,7 +11,7 @@ use crate::{
     Error,
     anndata::{
         ArrayData, TransferError,
-        spool::{SortedRecords, read_word, seek_reader, writer},
+        spool::{SortedRecords, SpoolPath, read_word, seek_reader},
         stream::{Dtype, InputArray, InputKind, InputNode},
     },
     capacity,
@@ -77,8 +76,8 @@ struct SparseSource<'a> {
 }
 
 struct Spool {
-    pointers: TempPath,
-    entries: TempPath,
+    pointers: SpoolPath,
+    entries: SpoolPath,
     nnz: usize,
 }
 
@@ -89,8 +88,8 @@ fn spool(
     context: &SelectionContext<'_>,
     path: &str,
 ) -> Result<(Spool, Dtype, Dtype), TransferError> {
-    let mut offsets = writer(NamedTempFile::new_in(context.scratch)?);
-    let mut entries = writer(NamedTempFile::new_in(context.scratch)?);
+    let mut offsets = context.scratch.writer()?;
+    let mut entries = context.scratch.writer()?;
     let contiguous = minor.contiguous_range();
     let lookup = minor.indices().map(selection_positions).transpose()?;
     let mut offsets_reader = IndexReader::new(source.offsets, context.block);
@@ -146,14 +145,8 @@ fn spool(
         offsets.write_all(&(nnz as u64).to_le_bytes())?;
     }
     let spool = Spool {
-        pointers: offsets
-            .into_inner()
-            .map_err(|error| error.into_error())?
-            .into_temp_path(),
-        entries: entries
-            .into_inner()
-            .map_err(|error| error.into_error())?
-            .into_temp_path(),
+        pointers: offsets.finish()?,
+        entries: entries.finish()?,
         nnz,
     };
     Ok((

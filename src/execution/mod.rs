@@ -285,8 +285,6 @@ fn dispatch(cli: &Cli, plan: &ExecutionPlan, stdout: &mut impl Write) -> CliResu
         external: true,
         run_entries,
         merge_fan_in,
-        max_temp_bytes,
-        temp_dir,
     } = &cli.command
     {
         if !matches!(format, InputFormat::MatrixMarket)
@@ -304,7 +302,7 @@ fn dispatch(cli: &Cli, plan: &ExecutionPlan, stdout: &mut impl Write) -> CliResu
             kira_matrix::market::canonicalize_external_checked(
                 source,
                 writer,
-                temp_dir.as_deref(),
+                cli.temp_dir.as_deref(),
                 kira_matrix::market::ExternalOptions {
                     layout,
                     duplicates: options.duplicates,
@@ -312,7 +310,7 @@ fn dispatch(cli: &Cli, plan: &ExecutionPlan, stdout: &mut impl Write) -> CliResu
                     run_entries: *run_entries,
                     merge_fan_in: *merge_fan_in,
                     max_records: plan.resources.streamed,
-                    max_temp_bytes: *max_temp_bytes,
+                    max_temp_bytes: cli.max_temp_bytes.unwrap_or(64_u64 << 30),
                 },
                 plan::validator(plan.measurement.state),
             )?;
