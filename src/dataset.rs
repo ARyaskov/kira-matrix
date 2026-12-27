@@ -3,9 +3,11 @@ use std::collections::{BTreeMap, HashSet};
 use crate::{Error, Index, SparseMatrix, Value};
 
 mod layer;
+mod masked;
 mod provenance;
 mod typed;
 pub use layer::MatrixLayer;
+pub use masked::{GroupedMeasurementSums, MaskedMatrixView};
 pub use provenance::{
     LayerOperation, LayerProvenance, LayerSource, MeasurementUnit, ScaleEvidence,
 };
@@ -175,6 +177,14 @@ impl<T: Value, I: Index, P: Index> AnnotatedMatrix<T, I, P> {
     pub fn layers(&self) -> &BTreeMap<String, TypedMatrixLayer<I, P>> {
         &self.layers
     }
+    /// A numerical view of the primary layer with the dataset mask applied.
+    pub fn masked_primary(&self) -> Result<MaskedMatrixView<'_, T, I, P>, Error> {
+        MaskedMatrixView::new(
+            self.primary.matrix().view(),
+            self.missing.as_ref().map(SparseMatrix::view),
+        )
+    }
+
     pub fn missing(&self) -> Option<&SparseMatrix<bool, I, P>> {
         self.missing.as_ref()
     }

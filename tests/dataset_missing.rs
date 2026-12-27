@@ -1,0 +1,142 @@
+use kira_matrix::dataset::MaskedMatrixView;
+use kira_matrix::{
+    AnnotatedMatrix, Axis, AxisMetadata, CooMatrix, DuplicatePolicy, Layout, MatrixLayer,
+    MatrixState, Shape, SparseMatrix, Value, ZeroPolicy,
+};
+
+fn matrix<T: Value>(shape: Shape, layout: Layout, values: Vec<(u32, u32, T)>) -> SparseMatrix<T> {
+    CooMatrix::new(shape, values)
+        .unwrap()
+        .compress(layout, DuplicatePolicy::Reject, ZeroPolicy::Keep)
+        .unwrap()
+}
+
+#[test]
+fn annotated_reductions_distinguish_missing_from_measured_zeros() {
+    let shape = Shape::new(3, 3);
+    let input = matrix(
+        shape,
+        Layout::Csr,
+        vec![(0, 0, 4_u32), (0, 1, 100), (2, 1, 8), (2, 2, 0)],
+    );
+    let axes = |ids: [&str; 3]| {
+        AxisMetadata::new(
+            ids.into_iter().map(str::to_owned).collect(),
+            Default::default(),
+        )
+        .unwrap()
+    };
+    let mask = matrix(
+        shape,
+        Layout::Csc,
+        vec![
+            (0, 1, true),
+            (1, 0, true),
+            (1, 1, true),
+            (1, 2, true),
+            (2, 0, false),
+        ],
+    );
+    let dataset = AnnotatedMatrix::new(
+        MatrixLayer::new(input, MatrixState::Counts, None).unwrap(),
+        axes(["A", "B", "C"]),
+        axes(["x", "y", "z"]),
+        Some(mask),
+    )
+    .unwrap();
+    let view = dataset.masked_primary().unwrap();
+    assert_eq!(view.get(0, 1).unwrap(), None);
+    assert_eq!(view.get(0, 2).unwrap(), Some(0));
+    assert_eq!(view.get(2, 2).unwrap(), Some(0));
+    assert_eq!(view.sums(Axis::Rows).unwrap(), [Some(4), None, Some(8)]);
+    assert_eq!(
+        view.sums(Axis::Columns).unwrap(),
+        [Some(4), Some(8), Some(0)]
+    );
+    assert_eq!(
+        view.detection_fractions(Axis::Rows).unwrap(),
+        [Some(0.5), None, Some(1.0 / 3.0)]
+    );
+    assert_eq!(
+        view.fraction_in_features(&[true, false, false]).unwrap(),
+        [Some(1.0), None, Some(0.0)]
+    );
+    let rows = view.moments(Axis::Rows, 1).unwrap();
+    assert_eq!(
+        (
+            rows[0].count,
+            rows[0].stored,
+            rows[0].mean,
+            rows[0].variance
+        ),
+        (2, 1, Some(2.0), Some(8.0))
+    );
+    assert_eq!(
+        (rows[1].count, rows[1].mean, rows[1].variance),
+        (0, None, None)
+    );
+    assert_eq!(
+        (rows[2].count, rows[2].stored, rows[2].min),
+        (3, 2, Some(0.0))
+    );
+
+    let selected = dataset.select(&[2, 1, 0], &[1, 2], 12).unwrap();
+    assert_eq!(selected.obs().ids(), ["C", "B", "A"]);
+    assert_eq!(selected.var().ids(), ["y", "z"]);
+    assert_eq!(
+        selected.masked_primary().unwrap().sums(Axis::Rows).unwrap(),
+        [Some(8), None, Some(0)]
+    );
+}
+
+#[test]
+fn grouped_sums_preserve_exact_counts_and_distinguish_empty_groups() {
+    let shape = Shape::new(4, 3);
+    let large_count = 9_007_199_254_740_993_u64;
+    let input = matrix(
+        shape,
+        Layout::Csc,
+        vec![(0, 0, large_count), (1, 0, 17), (3, 1, 13)],
+    );
+    let mask = matrix(
+        shape,
+        Layout::Csr,
+        vec![(0, 1, true), (1, 0, true), (1, 1, true), (2, 1, true)],
+    );
+    let grouped = MaskedMatrixView::new(input.view(), Some(mask.view()))
+        .unwrap()
+        .group_rows(&[1, 1, 1, 2], 3)
+        .unwrap();
+    assert_eq!(grouped.shape(), Shape::new(3, 3));
+    assert_eq!(grouped.get(0, 0).unwrap(), None);
+    assert_eq!(grouped.get(1, 0).unwrap(), Some(large_count));
+    assert_eq!(grouped.observed_count(1, 0).unwrap(), 2);
+    assert_eq!(grouped.get(1, 1).unwrap(), None);
+    assert_eq!(grouped.get(1, 2).unwrap(), Some(0));
+    assert_eq!(grouped.get(2, 1).unwrap(), Some(13));
+    assert!(grouped.get(3, 1).is_err());
+
+    let unmasked = MaskedMatrixView::new(input.view(), None)
+        .unwrap()
+        .group_rows(&[1, 1, 1, 2], 3)
+        .unwrap();
+    assert_eq!(unmasked.get(1, 0).unwrap(), Some(large_count + 17));
+    assert_eq!(unmasked.get(1, 1).unwrap(), Some(0));
+    assert_eq!(unmasked.get(0, 0).unwrap(), None);
+}
+
+#[test]
+fn concentration_fractions_reject_measured_negative_values() {
+    let shape = Shape::new(1, 3);
+    let input = matrix(shape, Layout::Csc, vec![(0, 0, -1.0), (0, 1, 3.0)]);
+    let view = MaskedMatrixView::new(input.view(), None).unwrap();
+    assert!(view.fraction_in_features(&[false, true, false]).is_err());
+    let mask = matrix(shape, Layout::Csr, vec![(0, 0, true)]);
+    let view = MaskedMatrixView::new(input.view(), Some(mask.view())).unwrap();
+    assert_eq!(
+        view.fraction_in_features(&[false, true, false]).unwrap(),
+        [Some(1.0)]
+    );
+    let mask = matrix(Shape::new(2, 3), Layout::Csr, vec![(0, 0, true)]);
+    assert!(MaskedMatrixView::new(input.view(), Some(mask.view())).is_err());
+}

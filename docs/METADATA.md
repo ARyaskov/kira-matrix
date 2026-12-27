@@ -13,3 +13,9 @@ A count-shaped numeric distribution does not establish the origin or units of a 
 Construct layers with `MatrixLayer::new` or `MatrixLayer::from_source`. Both check the declared numeric domain and consistency with any supplied source evidence. A value verified to be a nonnegative integer is compatible with the count domain. The measurement scale still requires a declaration.
 
 Layer methods record their ordered operations and parameters in the original source lineage. Total normalization and grouped summation require observed or fractional counts. `log1p` accepts counts or normalized values. Binarization records mathematical nonzero presence for any valid layer. Bare sparse matrix methods remain available for numerical work outside these domains.
+
+## Missing measurements
+
+Use `AnnotatedMatrix::masked_primary` or a `MaskedMatrixView` of another layer to apply a measurement mask. A true mask entry excludes its coordinate from sums, moments, detection fractions and grouped sums. An explicit false mask entry leaves a coordinate measured. The observed count includes measured implicit and explicit zeros.
+
+A segment with zero observed positions has no value. Grouped results store the sparse sums, group sizes and sparse counts of missing positions. Use `GroupedMeasurementSums::get` to distinguish an unavailable group-feature result from an observed sum of zero. Feature concentration fractions require nonnegative observed measurements and a positive observed total.
