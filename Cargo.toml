@@ -25,6 +25,8 @@ npz = ["kira-matrix-io/npz"]
 zarr = ["kira-matrix-io/zarr"]
 
 [dependencies]
+serde_json = "1.0.157"
+sha2 = "0.11.3"
 flate2 = { version = "1.1.11", optional = true }
 kira-matrix-core = { path = "crates/kira-matrix-core", version = "0.1.0" }
 kira-matrix-io = { path = "crates/kira-matrix-io", version = "0.1.0" }

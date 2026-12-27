@@ -59,6 +59,13 @@ fn selection_preserves_mixed_layer_types_and_independent_patterns() {
 
     assert!(dataset.select(&[1, 0], &[2, 0], 2).is_err());
     let selected = dataset.select(&[1, 0], &[2, 0], 4).unwrap();
+    assert_eq!(
+        selected.primary().provenance().unwrap().history().last(),
+        Some(&kira_matrix::dataset::LayerOperation::Select {
+            observations: vec![1, 0],
+            variables: vec![2, 0]
+        })
+    );
     assert_eq!(selected.obs().ids(), ["a", "b"]);
     assert_eq!(selected.var().ids(), ["g1", "g3"]);
     assert_eq!(

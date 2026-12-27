@@ -511,7 +511,7 @@ fn write_decomposition(
     Ok(())
 }
 
-fn weighting(profile: Profile) -> kira_matrix::TfidfProfile {
+pub(super) fn weighting(profile: Profile) -> kira_matrix::TfidfProfile {
     use kira_matrix::TfidfProfile as P;
     match profile {
         Profile::KiraNative => P::KiraNative,

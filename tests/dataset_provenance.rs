@@ -78,3 +78,47 @@ fn scio_declared_weighted_counts_preserve_units_and_source_identity() {
     assert_eq!(source.source().feature_path.as_ref(), Some(&features));
     assert_eq!(source.source().barcode_path.as_ref(), Some(&barcodes));
 }
+
+#[test]
+fn provenance_captures_axis_order_parameters_and_input_identity() {
+    use std::{fs, process::Command};
+    let d = tempfile::tempdir().unwrap();
+    let input = d.path().join("source.mtx");
+    fs::write(
+        &input,
+        "%%MatrixMarket matrix coordinate integer general\n1 2 1\n1 1 7\n",
+    )
+    .unwrap();
+    let output = d.path().join("selected.mtx");
+    let record = d.path().join("recipe.json");
+    let run = || {
+        Command::new(env!("CARGO_BIN_EXE_kira-matrix"))
+            .args(["select", "--rows", "0", "--cols", "1,0", "--input"])
+            .arg(&input)
+            .arg("--output")
+            .arg(&output)
+            .arg("--provenance")
+            .arg(&record)
+            .output()
+            .unwrap()
+    };
+    let result = run();
+    assert!(result.status.success(), "{result:?}");
+    let parsed: serde_json::Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+    assert_eq!(parsed["schema"], 1);
+    assert_eq!(
+        parsed["sha256"][input.to_str().unwrap()]
+            .as_str()
+            .unwrap()
+            .len(),
+        64
+    );
+    assert!(
+        parsed["arguments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "1,0")
+    );
+    assert!(!run().status.success());
+}

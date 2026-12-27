@@ -89,11 +89,20 @@ mod grouping;
 mod operators;
 use operators::execute;
 mod output;
+mod provenance;
 use output::*;
 
 pub(super) fn run(cli: &Cli, stdout: &mut impl Write) -> CliResult {
     kira_matrix::check_hardware()?;
     validate_declaration(cli)?;
+    let Some(path) = &cli.provenance else {
+        return dispatch(cli, stdout);
+    };
+    let record = provenance::capture(cli, path)?;
+    dispatch(cli, stdout)?;
+    provenance::publish(path, &record)
+}
+fn dispatch(cli: &Cli, stdout: &mut impl Write) -> CliResult {
     let input = cli.command.input();
     let format = match input.input_format {
         #[cfg(feature = "kira")]

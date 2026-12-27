@@ -90,3 +90,13 @@ reader and shared cache. Override with `--observations rows|columns`.
 
 See [consumer verification](docs/CONSUMERS.md), [bounded HDF5 input](docs/SCIO_HDF5.md),
 [streaming and alignment](docs/OUT_OF_CORE.md), and [decompositions](docs/PCA_SVD_LSI.md).
+
+### Reproducibility records
+
+Add `--provenance run.json` to record the argument vector, version, thread count,
+selected layer, decomposition settings and SHA-256 digests of source files and
+auxiliary inputs. Use a new path outside the source dataset. Directory inputs
+are hashed recursively, including metadata. Keep inputs immutable during a run.
+Records contain local paths and arguments and should be treated as private.
+The sidecar is published after successful execution. A sidecar write failure
+does not roll back an already written matrix.

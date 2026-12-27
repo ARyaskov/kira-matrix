@@ -21,6 +21,9 @@ pub struct Cli {
     pub input_state: Option<Scale>,
     #[arg(long, global = true, value_enum, requires = "input_state")]
     pub measurement_unit: Option<Unit>,
+    /// Write a reproducibility record with source checksums and resolved parameters.
+    #[arg(long, global = true)]
+    pub provenance: Option<PathBuf>,
     /// Maximum workers for compressed-axis sums and CSR panel products.
     #[arg(long, global = true, default_value = "1")]
     pub threads: std::num::NonZeroUsize,

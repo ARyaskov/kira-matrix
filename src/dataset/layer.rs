@@ -69,10 +69,26 @@ impl<T: Value, I: Index, P: Index> MatrixLayer<T, I, P> {
     ) -> Result<MatrixLayer<T>, Error> {
         let matrix = self.matrix.view().select(obs, var, max_entries)?;
         let remaining = max_entries - matrix.view().nnz();
+        let mut provenance = match &self.provenance {
+            Some(p) => p.clone(),
+            None if self.state == MatrixState::General => {
+                LayerProvenance::unknown(LayerSource::default())
+            }
+            None => LayerProvenance::declared(
+                LayerSource::default(),
+                self.state,
+                MeasurementUnit::Unknown,
+                ScaleEvidence::Caller,
+            )?,
+        };
+        provenance.append(LayerOperation::Select {
+            observations: obs.to_vec(),
+            variables: var.to_vec(),
+        })?;
         Ok(MatrixLayer {
             matrix,
             state: self.state,
-            provenance: self.provenance.clone(),
+            provenance: Some(provenance),
             missing: self
                 .missing()
                 .map(|mask| mask.view().select(obs, var, remaining).map(Arc::new))

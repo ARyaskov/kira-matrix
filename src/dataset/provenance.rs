@@ -37,10 +37,19 @@ pub struct LayerSource {
 /// Ordered operations applied since the source matrix was read.
 #[derive(Clone, Debug, PartialEq)]
 pub enum LayerOperation {
-    NormalizeRows { target_sum: f64 },
+    Select {
+        observations: Vec<u64>,
+        variables: Vec<u64>,
+    },
+    NormalizeRows {
+        target_sum: f64,
+    },
     Log1p,
     BinarizeNonzero,
-    AggregateRows { groups: Vec<u64>, group_count: u64 },
+    AggregateRows {
+        groups: Vec<u64>,
+        group_count: u64,
+    },
 }
 
 impl LayerOperation {
@@ -49,7 +58,7 @@ impl LayerOperation {
             Self::NormalizeRows { .. } => MatrixState::Normalized,
             Self::Log1p => MatrixState::LogTransformed,
             Self::BinarizeNonzero => MatrixState::Binary,
-            Self::AggregateRows { .. } => input,
+            Self::AggregateRows { .. } | Self::Select { .. } => input,
         }
     }
 }
