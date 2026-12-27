@@ -120,7 +120,11 @@ fn run(cli: &Cli, stdout: &mut impl Write) -> CliResult {
         return Err("--symbols requires var".into());
     }
     let custom_columns = input.gene_id_column.is_some() || input.gene_symbol_column.is_some();
-    if (input.shared_labels || input.missing_as_zero || input.symbols || custom_columns)
+    if (input.hdf5_buffer_bytes.is_some()
+        || input.shared_labels
+        || input.missing_as_zero
+        || input.symbols
+        || custom_columns)
         && !matches!(
             format,
             InputFormat::ScioF32 | InputFormat::ScioU64 | InputFormat::ScioF64
@@ -694,6 +698,9 @@ fn run(cli: &Cli, stdout: &mut impl Write) -> CliResult {
                 scio,
             };
             let limits = ReadLimits {
+                max_hdf5_dataset_bytes: input
+                    .hdf5_buffer_bytes
+                    .map_or(ReadLimits::default().max_hdf5_dataset_bytes, |n| n.get()),
                 max_axis_len: cli.max_segments,
                 max_entries: cli.max_entries,
                 ..ReadLimits::default()
@@ -707,9 +714,9 @@ fn run(cli: &Cli, stdout: &mut impl Write) -> CliResult {
                 && !input
                     .input
                     .extension()
-                    .is_some_and(|extension| extension == "h5ad")
+                    .is_some_and(|extension| extension == "h5ad" || extension == "loom")
             {
-                return Err("layer selection requires an AnnData H5AD path".into());
+                return Err("layer selection requires an H5AD or Loom path".into());
             }
             let options = ReaderOptions {
                 h5ad_source,
@@ -722,6 +729,7 @@ fn run(cli: &Cli, stdout: &mut impl Write) -> CliResult {
                     id: input.gene_id_column.clone(),
                     symbol: input.gene_symbol_column.clone(),
                 })
+                .with_qc(kira_matrix::integration::kira_scio::QcOptions::sums_only())
                 .with_shared_labels(input.shared_labels)
                 .with_limits(limits);
             if custom_columns
