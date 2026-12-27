@@ -3,7 +3,9 @@ use std::collections::{BTreeMap, HashSet};
 use crate::{Error, Index, SparseMatrix, Value};
 
 mod provenance;
+mod typed;
 pub use provenance::{LayerProvenance, LayerSource, MeasurementUnit, ScaleEvidence};
+pub use typed::TypedMatrixLayer;
 
 /// A typed metadata field. Missing annotations are represented by None.
 #[derive(Clone, Debug, PartialEq)]
@@ -131,13 +133,28 @@ impl<T, I, P> MatrixLayer<T, I, P> {
     }
 }
 
+impl<T: Value, I: Index, P: Index> MatrixLayer<T, I, P> {
+    fn select(
+        &self,
+        obs: &[u64],
+        var: &[u64],
+        max_entries: usize,
+    ) -> Result<MatrixLayer<T>, Error> {
+        Ok(MatrixLayer {
+            matrix: self.matrix.view().select(obs, var, max_entries)?,
+            state: self.state,
+            provenance: self.provenance.clone(),
+        })
+    }
+}
+
 /// A mathematical observations-by-variables matrix and independent layers.
 /// Missing coordinates may be recorded separately from numerical zeros.
 pub struct AnnotatedMatrix<T, I = u64, P = u64> {
     primary: MatrixLayer<T, I, P>,
     obs: AxisMetadata,
     var: AxisMetadata,
-    layers: BTreeMap<String, MatrixLayer<T, I, P>>,
+    layers: BTreeMap<String, TypedMatrixLayer<I, P>>,
     missing: Option<SparseMatrix<bool, I, P>>,
 }
 
@@ -183,21 +200,26 @@ impl<T: Value, I: Index, P: Index> AnnotatedMatrix<T, I, P> {
     pub fn var(&self) -> &AxisMetadata {
         &self.var
     }
-    pub fn layers(&self) -> &BTreeMap<String, MatrixLayer<T, I, P>> {
+    pub fn layers(&self) -> &BTreeMap<String, TypedMatrixLayer<I, P>> {
         &self.layers
     }
     pub fn missing(&self) -> Option<&SparseMatrix<bool, I, P>> {
         self.missing.as_ref()
     }
 
-    pub fn insert_layer(&mut self, name: String, layer: MatrixLayer<T, I, P>) -> Result<(), Error> {
+    pub fn insert_layer(
+        &mut self,
+        name: String,
+        layer: impl Into<TypedMatrixLayer<I, P>>,
+    ) -> Result<(), Error> {
         if name.is_empty() || self.layers.contains_key(&name) {
             return Err(Error::InvalidStructure(
                 "layer names must be nonempty and unique",
             ));
         }
         let primary_shape = self.primary.matrix.view().shape();
-        let layer_shape = layer.matrix.view().shape();
+        let layer = layer.into();
+        let layer_shape = layer.shape();
         if primary_shape != layer_shape {
             return Err(Error::ShapeMismatch {
                 left: primary_shape,
@@ -218,26 +240,19 @@ impl<T: Value, I: Index, P: Index> AnnotatedMatrix<T, I, P> {
     ) -> Result<AnnotatedMatrix<T>, Error> {
         let obs_metadata = self.obs.select(obs)?;
         let var_metadata = self.var.select(var)?;
-        let select_layer = |layer: &MatrixLayer<T, I, P>| -> Result<MatrixLayer<T>, Error> {
-            Ok(MatrixLayer {
-                matrix: layer.matrix.view().select(obs, var, max_entries)?,
-                state: layer.state,
-                provenance: layer.provenance.clone(),
-            })
-        };
         let missing = self
             .missing
             .as_ref()
             .map(|mask| mask.view().select(obs, var, max_entries))
             .transpose()?;
         let mut dataset = AnnotatedMatrix::new(
-            select_layer(&self.primary)?,
+            self.primary.select(obs, var, max_entries)?,
             obs_metadata,
             var_metadata,
             missing,
         )?;
         for (name, layer) in &self.layers {
-            dataset.insert_layer(name.clone(), select_layer(layer)?)?;
+            dataset.insert_layer(name.clone(), layer.select(obs, var, max_entries)?)?;
         }
         Ok(dataset)
     }

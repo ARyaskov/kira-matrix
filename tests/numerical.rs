@@ -191,6 +191,7 @@ fn exact_casts_quantiles_and_fused_transforms_preserve_sparse_contracts() {
 
 #[test]
 fn annotated_selection_reindexes_independent_patterns_and_missing_mask() {
+    use kira_matrix::dataset::TypedMatrixLayer;
     use kira_matrix::{AnnotatedMatrix, AxisMetadata, MatrixLayer, MatrixState, MetadataColumn};
     use std::collections::BTreeMap;
     let ids = |values: &[&str]| values.iter().map(|value| (*value).to_owned()).collect();
@@ -214,7 +215,7 @@ fn annotated_selection_reindexes_independent_patterns_and_missing_mask() {
         .insert_layer(
             "corrected".to_owned(),
             MatrixLayer {
-                matrix: matrix(2, 3, vec![(0, 1, 4), (1, 2, 9)]),
+                matrix: matrix(2, 3, vec![(0, 1, 4_u64), (1, 2, 9)]),
                 state: MatrixState::Counts,
                 provenance: None,
             },
@@ -224,14 +225,10 @@ fn annotated_selection_reindexes_independent_patterns_and_missing_mask() {
     assert_eq!(selected.obs().ids(), ["s2", "s1"]);
     assert_eq!(selected.var().ids(), ["f3", "f1"]);
     assert_eq!(selected.primary().matrix.view().nnz(), 0);
-    assert_eq!(
-        selected.layers()["corrected"]
-            .matrix
-            .view()
-            .get(0, 0)
-            .unwrap(),
-        9
-    );
+    let TypedMatrixLayer::U64(corrected) = &selected.layers()["corrected"] else {
+        panic!("integer layer type must survive selection");
+    };
+    assert_eq!(corrected.matrix.view().get(0, 0).unwrap(), 9);
     assert!(selected.missing().unwrap().view().get(0, 1).unwrap());
     assert_eq!(
         selected.obs().fields()["sample"],
