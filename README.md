@@ -14,14 +14,13 @@ and `cargo install --path . --locked` keep working.
 | --- | --- |
 | `kira-matrix-core` | Dependency-free sparse storage, validation, compression, borrowed views and numerical kernels |
 | `kira-matrix-io` | Shared format definitions and optional Matrix Market, NPZ, H5AD and Zarr adapters |
-| [`kira-scio`](crates/kira-scio/README.md) | Single-cell discovery, label alignment, feature selection, ingestion diagnostics and QC |
+| [`kira-scio` 0.4](https://crates.io/crates/kira-scio/0.4.0) (external) | Single-cell discovery, label alignment, feature selection, ingestion diagnostics and QC |
 | `kira-matrix` | Public API, annotated datasets, algebra, decompositions, KIRA integration and command execution |
 | `kira-matrix-cli` | Command definitions, argument parsing and validation |
 
 Use `cargo test --locked --workspace --all-features` to test every member.
-For text-only ingestion run `cargo test --locked -p kira-scio --no-default-features`.
-The reader depends on the core and the format definitions with default I/O
-features disabled. It does not require the CLI, linear algebra or storage backends.
+For text-only integration run `cargo test --locked -p kira-matrix --no-default-features --features kira --test workspace --test interoperability`.
+The registry reader owns typed CSC storage. The adapter validates and borrows its arrays without copying.
 
 See [consumer compatibility](docs/COMPATIBILITY.md#workspace-consumers)
 for local dependency overrides and axis conventions.

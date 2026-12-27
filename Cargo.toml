@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/kira-matrix-core", "crates/kira-matrix-io", "crates/kira-matrix-cli", "crates/kira-scio"]
+members = ["crates/kira-matrix-core", "crates/kira-matrix-io", "crates/kira-matrix-cli"]
 
 [package]
 name = "kira-matrix"
@@ -28,7 +28,7 @@ zarr = ["kira-matrix-io/zarr"]
 kira-matrix-core = { path = "crates/kira-matrix-core", version = "0.1.0" }
 kira-matrix-io = { path = "crates/kira-matrix-io", version = "0.1.0" }
 kira-matrix-cli = { path = "crates/kira-matrix-cli", version = "0.1.0" }
-kira-scio = { path = "crates/kira-scio", version = "0.3.1", optional = true }
+kira-scio = { version = "0.4.0", optional = true }
 kira-shared-sc-cache = { version = "0.2.1", optional = true }
 nalgebra = { version = "0.35.0", default-features = false, features = ["std"], optional = true }
 tempfile = "3.27.0"

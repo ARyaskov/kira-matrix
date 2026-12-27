@@ -20,44 +20,11 @@ See [the command inventory](FEATURES.toml) and `kira-matrix --help` for exact co
 
 ## Workspace consumers
 
-The reader was imported from `kira-scio` commit
-`685992afe445a5a659cb4d3bbfaaa40597adfe5e` (0.3.0). The workspace package
-is 0.3.1. It keeps the `kira_scio` import, reader options, entry points, error
-codes and optional format features. Error text from structural validation can
-differ. Use the error code for programmatic decisions.
-
-For a local 0.3 consumer checked out alongside this repository, place the
-following in the consumer's workspace root manifest.
-
-```toml
-[patch.crates-io]
-kira-scio = { path = "../kira-matrix/crates/kira-scio" }
-```
-
-If its lockfile still selects the registry version, run
-`cargo update -p kira-scio --precise 0.3.1` in the consumer and inspect
-`cargo tree -i kira-scio`. Remove the override and restore the original
-lockfile to return to the published version. Code using both libraries should
-resolve a single source of `kira-scio` or import it via
-`kira_matrix::integration::kira_scio` so that Rust sees one type identity.
-
-Consumers on 0.2.x keep their published dependency and lockfile. The 0.3
-reader cannot substitute for 0.2 source code that constructs the two-field
-`ReaderOptions`, takes ownership of public CSC vectors or uses old path helpers.
-Migrate such consumers separately. Use `..ReaderOptions::default()` to fill
-new options, the matrix accessors for borrowed buffers and `cache_paths` for
-cache naming. Verify labels, duplicate handling and totals before switching.
-
-| Entry point | Shape and coordinates | Values |
-| --- | --- | --- |
-| `Reader::read_shape()` | `(n_cells, n_genes)` | Header and label inspection |
-| `SoaCscMatrix::try_from_triplets` | `(cell, gene, value)` | Stable f32 duplicate sums with overflow recovery |
-| `SoaCscMatrix::view()` and `integration::scio` | Gene rows, cell columns | Validated borrowed f32 CSC |
-| `Reader::read_mtx_counts()` | Gene rows, cell columns | Checked u64 sums for integer or pattern 10x MTX |
-| `h5ad::read_sparse` | Observation rows, variable columns | Original supported primitive type |
-
-For the same AnnData slot, compare the direct view with the transpose of
-the reader view after accounting for any selected features and f32 conversion.
-The direct reader expects canonical compressed arrays. The single-cell reader
-also accepts dense input and records repairs. The original cache format and
-its owner, `kira-shared-sc-cache`, are unchanged.
+The optional integration uses the published kira-scio 0.4.0 reader.
+Import it via `kira_matrix::integration::kira_scio` to share one type identity.
+Use `Reader::read_typed::<u64>()` for integer data and annotations together,
+or `read_typed::<f64>()` for fractional estimates. Unsigned MTX reads accept
+integer tokens even under a real banner. Decimal tokens such as 1.0 fail.
+The adapter validates borrowed CSC buffers. No matrix arrays are copied.
+The shape probe returns (cells, features), while `integration::scio` returns
+features by cells. Transpose the view to compare with a direct AnnData read.

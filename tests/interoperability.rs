@@ -147,7 +147,7 @@ fn upstream_kira_buffers_are_borrowed_and_cache_cli_is_exact() {
         scio, shared_cache,
     };
     let f32_csc =
-        SoaCscMatrix::try_from_csc(2, 3, vec![0, 1, 2], vec![1, 0], vec![1.5, 2.5]).unwrap();
+        SoaCscMatrix::<f32>::try_from_csc(2, 3, vec![0, 1, 2], vec![1, 0], vec![1.5, 2.5]).unwrap();
     let view = scio(&f32_csc).unwrap();
     assert_eq!(view.shape(), Shape::new(3, 2));
     assert!(std::ptr::eq(view.data(), f32_csc.values()));

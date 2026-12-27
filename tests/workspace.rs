@@ -12,7 +12,7 @@ fn custom_compression_rejects_nonfinite_results() {
 mod single_cell {
     use super::*;
     use kira_matrix::{
-        Axis, SparseMatrix, SparseView,
+        Axis, SparseView,
         integration::{
             kira_scio::{ErrorCode, FeatureTypeFilter, ReadLimits, Reader, ReaderOptions},
             scio,
@@ -40,19 +40,19 @@ mod single_cell {
                 ..Default::default()
             },
         );
-        let old = reader.read_all().unwrap();
-        assert_eq!(old.metadata.gene_ids, ["g1", "g3"]);
-        assert_eq!(old.metadata.barcodes, ["c1", "c2"]);
-        assert!(old.metadata.report.transposed);
-        assert_eq!(old.metadata.report.merged_duplicates, 1);
-        assert_eq!(old.metadata.report.excluded_features, 1);
-        assert_eq!(old.metadata.report.explicit_zeros, 1);
-        let view: SparseView<'_, f32> = scio(&old.matrix).unwrap();
-        assert!(std::ptr::eq(view.data(), old.matrix.values()));
-        assert!(std::ptr::eq(view.indptr(), old.matrix.col_ptr()));
-        assert!(std::ptr::eq(view.indices(), old.matrix.row_idx()));
-        let counts: SparseMatrix<u64> = reader.read_mtx_counts().unwrap();
-        let exact = counts.view();
+        let data = reader.read_typed::<u64>().unwrap();
+        assert_eq!(data.metadata.gene_ids, ["g1", "g3"]);
+        assert_eq!(data.metadata.barcodes, ["c1", "c2"]);
+        assert!(data.metadata.report.transposed);
+        assert_eq!(data.metadata.report.merged_duplicates, 1);
+        assert_eq!(data.metadata.report.excluded_features, 1);
+        assert_eq!(data.metadata.report.explicit_zeros, 1);
+        let view: SparseView<'_, u64> = scio(&data.matrix).unwrap();
+        assert!(std::ptr::eq(view.data(), data.matrix.values()));
+        assert!(std::ptr::eq(view.indptr(), data.matrix.col_ptr()));
+        assert!(std::ptr::eq(view.indices(), data.matrix.row_idx()));
+        let counts = reader.read_mtx_counts().unwrap();
+        let exact = scio(&counts).unwrap();
         assert_eq!(exact.layout(), Layout::Csc);
         assert_eq!(exact.shape(), Shape::new(2, 2));
         assert_eq!(
@@ -61,9 +61,9 @@ mod single_cell {
         );
         assert_eq!(exact.indices(), [0, 1]);
         let full = Reader::new(root).read_mtx_counts().unwrap();
-        assert_eq!(full.view().shape(), Shape::new(3, 2));
-        assert_eq!(full.view().get(1, 0).unwrap(), 13);
-        assert_eq!(full.view().get(2, 1).unwrap(), 9);
+        assert_eq!(scio(&full).unwrap().shape(), Shape::new(3, 2));
+        assert_eq!(scio(&full).unwrap().get(1, 0).unwrap(), 13);
+        assert_eq!(scio(&full).unwrap().get(2, 1).unwrap(), 9);
         let limited = reader.with_limits(ReadLimits {
             max_entries: 4,
             ..Default::default()
@@ -85,9 +85,9 @@ mod single_cell {
                 "1 1 18446744073709551615\n1 1 1",
                 ErrorCode::ValidationError,
             ),
-            ("integer", "1 1 -1\n1 1 3", ErrorCode::ParseError),
+            ("integer", "1 1 -1\n1 1 3", ErrorCode::ValidationError),
             ("integer", "1 1 0.25\n1 1 3", ErrorCode::ParseError),
-            ("real", "1 1 1.0\n1 1 3", ErrorCode::UnsupportedFormat),
+            ("real", "1 1 1.0\n1 1 3", ErrorCode::ParseError),
         ] {
             fs::write(
                 &input,
@@ -101,6 +101,6 @@ mod single_cell {
             "%%MatrixMarket matrix coordinate pattern general\n1 1 2\n1 1\n1 1\n",
         )
         .unwrap();
-        assert_eq!(reader.read_mtx_counts().unwrap().view().data(), [2]);
+        assert_eq!(reader.read_mtx_counts().unwrap().values(), [2]);
     }
 }
