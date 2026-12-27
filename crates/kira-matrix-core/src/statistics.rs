@@ -54,7 +54,8 @@ pub struct Moments {
 pub struct Running {
     stored: u64,
     nonzero: u64,
-    mean: f64,
+    origin: f64,
+    mean_offset: f64,
     m2: f64,
     min: f64,
     max: f64,
@@ -65,13 +66,16 @@ impl Running {
         self.stored += 1;
         self.nonzero += u64::from(value != 0.0);
         if self.stored == 1 {
-            self.mean = value;
+            self.origin = value;
             self.min = value;
             self.max = value;
         } else {
-            let delta = value - self.mean;
-            self.mean += delta / self.stored as f64;
-            self.m2 += delta * (value - self.mean);
+            // Keep the fractional part of the mean when large values differ
+            // by only a few units in the last place.
+            let shifted = value - self.origin;
+            let delta = shifted - self.mean_offset;
+            self.mean_offset += delta / self.stored as f64;
+            self.m2 += delta * (shifted - self.mean_offset);
             self.min = self.min.min(value);
             self.max = self.max.max(value);
         }
@@ -91,13 +95,18 @@ impl Running {
             return Ok(result);
         }
 
-        let zeros = count - self.stored;
+        let zeros = count
+            .checked_sub(self.stored)
+            .ok_or(Error::InvalidStructure(
+                "more recorded values than observations",
+            ))?;
         let weight = self.stored as f64 / count as f64;
-        let mean = self.mean * weight;
+        let stored_mean = self.origin + self.mean_offset;
+        let mean = stored_mean * weight;
         let m2 = if zeros == 0 {
             self.m2
         } else {
-            self.m2 + ((self.mean * weight) * self.mean) * zeros as f64
+            self.m2 + ((stored_mean * weight) * stored_mean) * zeros as f64
         };
         if !mean.is_finite() || !m2.is_finite() {
             return Err(Error::Overflow("statistical moments"));
@@ -123,8 +132,8 @@ impl Running {
 }
 
 impl<T: ExactFloat, I: Index, P: Index> SparseView<'_, T, I, P> {
-    /// Uses Welford updates over stored values followed by a single merge
-    /// with all implicit zeros. Work is linear in nnz and output length.
+    /// Uses shifted Welford updates followed by one merge with implicit zeros.
+    /// Work is linear in nnz and output length.
     pub fn moments(self, axis: Axis, ddof: u64) -> Result<Vec<Moments>, Error> {
         let (length, count) = axis.order(self.shape().rows, self.shape().cols);
         let length = usize::try_from(length).map_err(|_| Error::Overflow("axis length"))?;
