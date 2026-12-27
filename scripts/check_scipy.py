@@ -42,6 +42,17 @@ def main():
                         assert actual.nnz == source.nnz
                         np.testing.assert_array_equal(actual.toarray(), source.toarray())
 
+        # Cover non-native byte order without asking SciPy to normalize it first.
+        for dtype in ("i1", "<i2", ">i2"):
+            bounds = np.iinfo(dtype)
+            signed = np.array([bounds.min, -1, bounds.max], dtype=dtype)
+            np.savez(path, format=np.array(b"csr"), shape=np.array([1, 3]),
+                     data=signed, indices=np.arange(3), indptr=np.array([0, 3]))
+            invoke("convert", "--input", path, "--output", output)
+            widened = sparse.load_npz(output)
+            assert widened.dtype == np.int32
+            np.testing.assert_array_equal(widened.toarray(), signed.reshape(1, 3))
+
         duplicate = sparse.coo_matrix(
             (np.array([count, 3, 0], dtype=np.uint64), ([0, 0, 1], [1, 1, 2])),
             shape=(3, 3),
@@ -67,7 +78,7 @@ def main():
         assert observed.dtype == floating.dtype
         np.testing.assert_array_equal(observed.toarray(), floating.T.toarray())
 
-    print(f"SciPy {scipy.__version__}, NumPy {np.__version__}: 36 format round trips, duplicate handling, and f32 transpose passed")
+    print(f"SciPy {scipy.__version__}, NumPy {np.__version__}: 36 format round trips, narrow signed values, duplicate handling and f32 transpose passed")
 
 
 if __name__ == "__main__":

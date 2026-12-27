@@ -85,7 +85,7 @@ enum Structure {
     Coordinate(Vec<u64>, Vec<u64>),
 }
 
-/// Loads a SciPy sparse matrix or array, preserving its value dtype.
+/// Loads a SciPy sparse matrix or array. Signed bytes and shorts widen to i32.
 /// Noncanonical segments use the supplied duplicate and stored-zero policies.
 pub fn read_npz<R: Read + Seek>(
     mut input: R,
@@ -233,6 +233,14 @@ pub fn read_npz<R: Read + Seek>(
         Kind::Number(DType::U16) => read!(u16, U16),
         Kind::Number(DType::U32) => read!(u32, U32),
         Kind::Number(DType::U64) => read!(u64, U64),
+        Kind::SignedByte | Kind::SignedShort => finish_matrix(
+            shape,
+            structure,
+            npy::read_narrow(member, &header)?,
+            duplicates,
+            zeros,
+        )
+        .map(NpzMatrix::I32),
         Kind::Number(DType::I32) => read!(i32, I32),
         Kind::Number(DType::I64) => read!(i64, I64),
         Kind::Number(DType::F32) => read!(f32, F32),

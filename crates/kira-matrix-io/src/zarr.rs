@@ -148,11 +148,43 @@ pub fn read_sparse(
                 layout,
                 offsets,
                 indices,
-                read_all::<$ty>(&data)?,
+                read_values::<$ty>(&data, 0..data.shape()[0] as usize)?,
             )?))
         };
     }
-    dispatch_dtype!(dtype(&data)?, read)
+    dispatch_dtype!(value_dtype(&data)?, read)
+}
+
+fn value_dtype(array: &ZarrArray) -> Result<DType, ZarrError> {
+    if array.data_type() == &data_type::int8() || array.data_type() == &data_type::int16() {
+        return Ok(DType::I32);
+    }
+    dtype(array)
+}
+
+// Widen signed bytes and shorts only for numerical data. Structural indices
+// retain their separate 32/64-bit validation contract.
+fn read_values<T: ZarrValue + crate::ExactCast>(
+    array: &ZarrArray,
+    range: Range<usize>,
+) -> Result<Vec<T>, ZarrError> {
+    macro_rules! widen {
+        ($ty:ty) => {{
+            return read_vector::<$ty>(array, range)?
+                .into_iter()
+                .map(|v| {
+                    T::from_numeric(crate::Numeric::Integer(i128::from(v))).map_err(ZarrError::from)
+                })
+                .collect();
+        }};
+    }
+    if array.data_type() == &data_type::int8() {
+        widen!(i8);
+    }
+    if array.data_type() == &data_type::int16() {
+        widen!(i16);
+    }
+    read_vector(array, range)
 }
 
 fn dtype(array: &ZarrArray) -> Result<DType, ZarrError> {
@@ -192,7 +224,7 @@ pub fn sum_backed(
                 .sum(axis, block, limits.max_segments)
         };
     }
-    dispatch_dtype!(dtype(&sparse.data)?, sum)
+    dispatch_dtype!(value_dtype(&sparse.data)?, sum)
 }
 
 /// Computes per-axis moments in bounded scans without materializing the matrix.
@@ -212,7 +244,7 @@ pub fn moments_backed(
                 .moments(axis, ddof, block, limits.max_segments)
         };
     }
-    dispatch_dtype!(dtype(&sparse.data)?, moments)
+    dispatch_dtype!(value_dtype(&sparse.data)?, moments)
 }
 
 /// Applies a backed sparse slot to a dense vector.
@@ -231,7 +263,7 @@ pub fn matvec_backed(
                 .matvec(vector, block, limits.max_segments)
         };
     }
-    dispatch_dtype!(dtype(&sparse.data)?, matvec)
+    dispatch_dtype!(value_dtype(&sparse.data)?, matvec)
 }
 
 /// Streams a row-normalized matrix using two bounded scans.
@@ -256,7 +288,7 @@ pub fn normalize_backed(
             )
         };
     }
-    dispatch_dtype!(dtype(&sparse.data)?, normalize)
+    dispatch_dtype!(value_dtype(&sparse.data)?, normalize)
 }
 
 /// Streams a sparse slot or its transpose to Matrix Market.
@@ -273,7 +305,7 @@ pub fn write_market_backed(
             sparse.backing::<$type>().write_market(writer, options)
         };
     }
-    dispatch_dtype!(dtype(&sparse.data)?, write)
+    dispatch_dtype!(value_dtype(&sparse.data)?, write)
 }
 
 /// Reads only compressed segments intersecting a contiguous mathematical slice.
@@ -299,7 +331,7 @@ pub fn slice_backed(
                 .map(TypedSparseMatrix::$kind)
         };
     }
-    dispatch_dtype!(dtype(&sparse.data)?, slice)
+    dispatch_dtype!(value_dtype(&sparse.data)?, slice)
 }
 
 /// Selects mathematical coordinates while scanning only the selected compressed ranges.
@@ -318,7 +350,7 @@ pub fn select_backed(
                 .map(TypedSparseMatrix::$kind)
         };
     }
-    dispatch_dtype!(dtype(&sparse.data)?, select)
+    dispatch_dtype!(value_dtype(&sparse.data)?, select)
 }
 
 /// Groups source rows by ID, retaining a capped sparse accumulator.
@@ -349,7 +381,7 @@ pub fn group_backed(
                 .map(TypedSparseMatrix::$kind)
         };
     }
-    dispatch_sum_dtype!(dtype(&sparse.data)?, group)
+    dispatch_sum_dtype!(value_dtype(&sparse.data)?, group)
 }
 
 /// Applies a backed sparse slot to a dense row-major panel.
@@ -372,7 +404,7 @@ pub fn spmm_backed(
             )
         };
     }
-    dispatch_dtype!(dtype(&sparse.data)?, multiply)
+    dispatch_dtype!(value_dtype(&sparse.data)?, multiply)
 }
 
 /// Streams two same-dtype sparse slots into a joined Matrix Market matrix.
@@ -399,8 +431,8 @@ pub fn concatenate_backed(
     };
     let left = open_sparse(&open(left.0)?, left.1, limits)?;
     let right = open_sparse(&open(right.0)?, right.1, limits)?;
-    let kind = dtype(&left.data)?;
-    if kind != dtype(&right.data)? {
+    let kind = value_dtype(&left.data)?;
+    if kind != value_dtype(&right.data)? {
         return Err(
             Error::InvalidStructure("backed concatenation requires matching dtypes").into(),
         );
@@ -419,14 +451,14 @@ pub fn concatenate_backed(
 }
 
 impl SparseGroup {
-    fn backing<T: ZarrValue>(&self) -> Backing<'_, T> {
+    fn backing<T: ZarrValue + crate::ExactCast>(&self) -> Backing<'_, T> {
         Backing {
             shape: self.shape,
             layout: self.layout,
             stored: self.data.shape()[0] as usize,
             offsets: Box::new(|range| index_range(&self.offsets, range)),
             indices: Box::new(|range| index_range(&self.indices, range)),
-            values: Box::new(|range| read_vector(&self.data, range)),
+            values: Box::new(|range| read_values(&self.data, range)),
         }
     }
 }

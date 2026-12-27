@@ -150,8 +150,10 @@ def check_scg(matrix_bin, peer, root):
         matrix_bin, "aggregate", "--input", mex, "--input-format", "scio-u64",
         "--groups", groups, "--group-count", 1, "--output", matrix,
     )
-    check_mtx(matrix, (1, 3), "integer", {(1, 1): large + 2, (1, 2): 3, (1, 3): 11})
-    check_mtx(out / "counts.mtx", (3, 1), "integer", {(1, 1): large + 2, (2, 1): 3, (3, 1): 11})
+    # Both tools preserve genes on rows and replace the cell axis with groups.
+    expected = {(1, 1): large + 2, (2, 1): 3, (3, 1): 11}
+    for result in (matrix, out / "counts.mtx"):
+        check_mtx(result, (3, 1), "integer", expected)
 
 
 def read_splice_cache(path):
@@ -187,23 +189,39 @@ def read_splice_cache(path):
 
 def check_spliceqc(matrix_bin, peer, root):
     path = root / "splice-input"
-    genes, cells = CORE_GENES, ["cell-z", "cell-a"]
+    genes, cells = CORE_GENES, ["cell-z", "cell-a", "cell-b"]
     counts = {(row, col): 100 + 3 * row + col for row in range(len(genes)) for col in range(len(cells))}
     identifiers = [f"feature-{idx:03d}" for idx in range(len(genes))]
     write_mex(path, identifiers, cells, counts, symbols=genes)
     out = root / "splice-output"
-    invoke(peer, "run", "--input", path, "--out", out, "--threads", 1, "--tsv")
-    version, features, barcodes, sizes, actual, stored_ids = read_splice_cache(out / "expr.bin")
-    require(sorted(features) == sorted(genes) and sorted(barcodes) == sorted(cells),
-            "Splice cache label identities differ")
     expected = {(genes[row], cells[col]): value for (row, col), value in counts.items()}
-    require(actual == expected, "Splice cache values differ by named coordinates")
-    if stored_ids is not None:
-        require(dict(zip(features, stored_ids)) == dict(zip(genes, identifiers)), "Splice cache gene IDs differ")
     observed = invoke(matrix_bin, "sum", "--input-format", "scio-u64", "--input", path, "--axis", "columns")
     expected_sizes = {cell: sum(expected[gene, cell] for gene in genes) for cell in cells}
     require(list(map(int, observed.stdout.splitlines())) == [expected_sizes[cell] for cell in cells],
             "Matrix reader column totals differ")
+    # The fixture has fewer genes than the current CLI's default QC threshold.
+    # Place the count threshold at the median independently verified total.
+    help_text = invoke(peer, "run", "--help").stdout
+    threshold = sorted(expected_sizes.values())[1]
+    extra = ["--min-genes", 0, "--min-counts", threshold] if "--min-genes" in help_text else []
+    invoke(peer, "run", "--input", path, "--out", out, "--threads", 1, "--tsv", *extra)
+    if extra:
+        # Current versions remove their private cache after use. Compare public
+        # cell results by name since the peer sorts the input barcodes.
+        results = rows(out / "cells.tsv")
+        require(len(results) == len(cells), "Splice cell count differs")
+        flags = {row["cell_name"]: row["low_depth"] for row in results}
+        expected_flags = {cell: str(size < threshold).lower() for cell, size in expected_sizes.items()}
+        require(flags == expected_flags, f"Splice depth decisions differ: {flags}")
+        print("Validated public splice depth flags and barcode identities at the count boundary.")
+        if not (out / "expr.bin").exists():
+            return
+    version, features, barcodes, sizes, actual, stored_ids = read_splice_cache(out / "expr.bin")
+    require(sorted(features) == sorted(genes) and sorted(barcodes) == sorted(cells),
+            "Splice cache label identities differ")
+    require(actual == expected, "Splice cache values differ by named coordinates")
+    if stored_ids is not None:
+        require(dict(zip(features, stored_ids)) == dict(zip(genes, identifiers)), "Splice cache gene IDs differ")
     require(list(sizes) == [expected_sizes[cell] for cell in barcodes], "Splice cache library sizes differ")
     print(f"Validated sparse KIRAEXP1 v{version} via peer output. The dense expr.bin adapter uses KIRAMTX.")
 

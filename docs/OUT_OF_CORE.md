@@ -21,7 +21,7 @@ Use `--block-entries` with a canonical sparse AnnData input. The scanner reads o
 - `spmm` scans either sparse layout and retains the dense input and result panels, each capped by `--max-entries`.
 - `matvec` streams the source and retains the dense input and output vectors. Integer matrices accept decimal integer vector entries and use checked i128 products and sums.
 - `convert` and `transpose` stream to Matrix Market in source traversal order. Transposition swaps emitted coordinates.
-- `normalize` streams nonnegative row normalization to Matrix Market in two scans, retaining one total per source row.
+- `normalize` streams normalization over the observation axis in two scans, retaining one total per observation.
 
 ```sh
 kira-matrix sum --input experiment.h5ad --layer counts --block-entries 65536

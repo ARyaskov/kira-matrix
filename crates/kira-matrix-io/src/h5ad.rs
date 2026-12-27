@@ -139,7 +139,7 @@ fn dtype(dataset: &Dataset) -> Result<DType, H5adError> {
         TypeDescriptor::Unsigned(IntSize::U2) => DType::U16,
         TypeDescriptor::Unsigned(IntSize::U4) => DType::U32,
         TypeDescriptor::Unsigned(IntSize::U8) => DType::U64,
-        TypeDescriptor::Integer(IntSize::U4) => DType::I32,
+        TypeDescriptor::Integer(IntSize::U1 | IntSize::U2 | IntSize::U4) => DType::I32,
         TypeDescriptor::Integer(IntSize::U8) => DType::I64,
         TypeDescriptor::Float(FloatSize::U4) => DType::F32,
         TypeDescriptor::Float(FloatSize::U8) => DType::F64,

@@ -11,6 +11,8 @@ const MAX_HEADER: usize = 4096;
 pub(super) enum Kind {
     Number(DType),
     Bytes3,
+    SignedByte,
+    SignedShort,
 }
 
 pub(super) struct Header {
@@ -54,6 +56,8 @@ impl Header {
         let width = match header.kind {
             Kind::Number(dtype) => dtype_size(dtype),
             Kind::Bytes3 => 3,
+            Kind::SignedByte => 1,
+            Kind::SignedShort => 2,
         };
         let bytes = (header.length as u64)
             .checked_mul(width as u64)
@@ -165,6 +169,8 @@ fn parse_header(input: &str) -> Result<Header, NpzError> {
         ("<" | ">", "u2") => Kind::Number(DType::U16),
         ("<" | ">", "u4") => Kind::Number(DType::U32),
         ("<" | ">", "u8") => Kind::Number(DType::U64),
+        ("|" | "<" | ">", "i1") => Kind::SignedByte,
+        ("<" | ">", "i2") => Kind::SignedShort,
         ("<" | ">", "i4") => Kind::Number(DType::I32),
         ("<" | ">", "i8") => Kind::Number(DType::I64),
         ("<" | ">", "f4") => Kind::Number(DType::F32),
@@ -235,6 +241,32 @@ impl NpyValue for bool {
     fn write_value(self, output: &mut impl Write) -> io::Result<()> {
         output.write_all(&[u8::from(self)])
     }
+}
+
+pub(super) fn read_narrow(mut source: impl Read, header: &Header) -> Result<Vec<i32>, NpzError> {
+    let mut values = capacity(header.length)?;
+    for _ in 0..header.length {
+        let value = match header.kind {
+            Kind::SignedByte => {
+                let mut buf = [0];
+                source.read_exact(&mut buf)?;
+                i32::from(i8::from_ne_bytes(buf))
+            }
+            Kind::SignedShort => {
+                let mut buf = [0; 2];
+                source.read_exact(&mut buf)?;
+                i32::from(if header.big_endian {
+                    i16::from_be_bytes(buf)
+                } else {
+                    i16::from_le_bytes(buf)
+                })
+            }
+            _ => return Err(NpzError::Invalid("expected signed byte or short")),
+        };
+        values.push(value);
+    }
+    finish_read(source)?;
+    Ok(values)
 }
 
 pub(super) fn read_data<T: NpyValue>(
