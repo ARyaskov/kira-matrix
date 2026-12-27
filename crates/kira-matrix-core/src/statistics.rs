@@ -159,47 +159,69 @@ impl<T: ExactFloat, I: Index, P: Index> SparseView<'_, T, I, P> {
     /// Scales each nonnegative row to a target sum, preserving empty rows.
     /// Returned f64 results may be rounded by normalization arithmetic.
     pub fn normalize_rows(self, target: f64) -> Result<crate::SparseMatrix<f64, u64>, Error> {
+        self.normalize(Axis::Rows, target)
+    }
+
+    /// Scales each nonnegative row or column to a target sum. Keeps the
+    /// existing layout, index widths and explicit zeros.
+    pub fn normalize_on_axis(
+        self,
+        axis: Axis,
+        target: f64,
+    ) -> Result<crate::SparseMatrix<f64, I, P>, Error> {
+        self.normalize(axis, target)
+    }
+
+    fn normalize<J: Index, Q: Index>(
+        self,
+        axis: Axis,
+        target: f64,
+    ) -> Result<crate::SparseMatrix<f64, J, Q>, Error> {
         if !target.is_finite() || target <= 0.0 {
             return Err(Error::InvalidValue(
                 "normalization target must be finite and positive",
             ));
         }
-        let row_count =
-            usize::try_from(self.shape().rows).map_err(|_| Error::Overflow("row count"))?;
-        let mut sums = filled(row_count, 0.0_f64)?;
-        for (row, _, value) in self.entries() {
+        let (length, _) = axis.order(self.shape().rows, self.shape().cols);
+        let length = usize::try_from(length).map_err(|_| Error::Overflow("normalization axis"))?;
+        let mut sums = filled(length, 0.0_f64)?;
+        for (row, col, value) in self.entries() {
             let value = value.exact_f64()?;
             if value < 0.0 {
                 return Err(Error::InvalidValue(
                     "normalization requires nonnegative values",
                 ));
             }
-            let sum = &mut sums[row as usize];
+            let (label, _) = axis.order(row, col);
+            let sum = &mut sums[label as usize];
             *sum = sum.add(value)?;
         }
-        let mut transformed = crate::capacity(self.nnz())?;
-        for (row, col, value) in self.entries() {
-            let value = value.exact_f64()?;
-            let total = sums[row as usize];
-            let normalized = if total == 0.0 {
+        self.map_coordinates(crate::ZeroPolicy::Keep, |row, col, value| {
+            let (label, _) = axis.order(row, col);
+            let total = sums[label as usize];
+            Ok(if total == 0.0 {
                 0.0
             } else {
                 (value / total) * target
-            };
-            transformed.push((row, col, normalized));
-        }
-        crate::CooMatrix::new(self.shape(), transformed)?.compress(
-            self.layout(),
-            crate::DuplicatePolicy::Reject,
-            crate::ZeroPolicy::Keep,
-        )
+            })
+        })
     }
-}
 
-impl<T: ExactFloat, I: Index, P: Index> SparseView<'_, T, I, P> {
     /// Computes KIRA's native smoothed TF-IDF, with observations on rows.
     /// Formula: scale * (x / row_sum) * (1 + ln((1 + rows) / (1 + df))).
     pub fn tfidf(self, scale: f64) -> Result<crate::SparseMatrix<f64, u64>, Error> {
+        self.tfidf_with_indices(scale)
+    }
+
+    /// Computes native TF-IDF and keeps the input index and offset widths.
+    pub fn tfidf_compact(self, scale: f64) -> Result<crate::SparseMatrix<f64, I, P>, Error> {
+        self.tfidf_with_indices(scale)
+    }
+
+    fn tfidf_with_indices<J: Index, Q: Index>(
+        self,
+        scale: f64,
+    ) -> Result<crate::SparseMatrix<f64, J, Q>, Error> {
         if !scale.is_finite() || scale <= 0.0 {
             return Err(Error::InvalidValue(
                 "TF-IDF scale must be finite and positive",
@@ -218,22 +240,51 @@ impl<T: ExactFloat, I: Index, P: Index> SparseView<'_, T, I, P> {
             sums[row as usize] = sums[row as usize].add(value)?;
             frequencies[col as usize] += u64::from(value > 0.0);
         }
-        let mut entries = crate::capacity(self.nnz())?;
-        for (row, col, value) in self.entries() {
-            let value = value.exact_f64()?;
-            if value == 0.0 {
-                continue;
+        let mut idf = crate::capacity(cols)?;
+        idf.extend(
+            frequencies
+                .into_iter()
+                .map(|df| 1.0 + ((1.0 + shape.rows as f64) / (1.0 + df as f64)).ln()),
+        );
+        self.map_coordinates(crate::ZeroPolicy::Drop, |row, col, value| {
+            Ok(if value == 0.0 {
+                0.0
+            } else {
+                (value / sums[row as usize]) * idf[col as usize] * scale
+            })
+        })
+    }
+
+    fn map_coordinates<J: Index, Q: Index>(
+        self,
+        zeros: crate::ZeroPolicy,
+        mut transform: impl FnMut(u64, u64, f64) -> Result<f64, Error>,
+    ) -> Result<crate::SparseMatrix<f64, J, Q>, Error> {
+        let mut offsets = crate::capacity(self.indptr().len())?;
+        let retained = if zeros == crate::ZeroPolicy::Keep {
+            self.nnz()
+        } else {
+            self.count_nonzero()
+        };
+        let mut indices = crate::capacity(retained)?;
+        let mut values = crate::capacity(retained)?;
+        offsets.push(Q::default());
+        for major in 0..self.indptr().len() - 1 {
+            let (source_indices, source_values) = self.segment(major).expect("validated segment");
+            for (&minor, &value) in source_indices.iter().zip(source_values) {
+                let (row, col) = self.layout().order(major as u64, minor.to_u64());
+                let mapped = transform(row, col, value.exact_f64()?)?;
+                if !mapped.is_finite() {
+                    return Err(Error::Overflow("sparse normalization result"));
+                }
+                if zeros == crate::ZeroPolicy::Keep || mapped != 0.0 {
+                    indices.push(J::from_u64(minor.to_u64())?);
+                    values.push(mapped);
+                }
             }
-            let idf =
-                1.0 + ((1.0 + shape.rows as f64) / (1.0 + frequencies[col as usize] as f64)).ln();
-            let value = (value / sums[row as usize]) * idf * scale;
-            entries.push((row, col, value));
+            offsets.push(Q::from_u64(values.len() as u64)?);
         }
-        crate::CooMatrix::new(shape, entries)?.compress(
-            self.layout(),
-            crate::DuplicatePolicy::Reject,
-            crate::ZeroPolicy::Drop,
-        )
+        crate::SparseMatrix::new(self.shape(), self.layout(), offsets, indices, values)
     }
 }
 
