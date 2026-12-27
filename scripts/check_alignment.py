@@ -283,6 +283,9 @@ def check_transform_layers(directory, suffix):
     )
     data = ad.AnnData(sparse.csr_matrix([[1, 3]], dtype=np.int32))
     data.layers["counts"] = data.X.copy()
+    data.var["measurement_state"] = ["counts", "counts"]
+    data.var["measurement_unit"] = ["umi", "umi"]
+
     data.obsm["X_pca"] = np.array([[9.0, 8.0]])
     data.uns["annotation"] = "preserve"
     write = data.write_h5ad if suffix == ".h5ad" else data.write_zarr
@@ -308,6 +311,37 @@ def check_transform_layers(directory, suffix):
     assert history["replaced_existing_slot"] is False
     assert history["dependent_results_may_be_stale"] is False
     assert "target_sum=10000" in history["parameters"]
+    assert history["source_measurement"] == {"state": "counts", "unit": None}
+    assert history["target_measurement"] == {"state": "normalized", "unit": None}
+
+    def assert_state(path, layer, intended, *args, succeeds=True):
+        command = [sys.argv[1], "sum", "--input", path, "--layer", layer,
+                   "--input-state", intended, *args]
+        run = subprocess.run(command, capture_output=True)
+        assert (run.returncode == 0) == succeeds, run
+        if not succeeds:
+            assert b"selected AnnData slot" in run.stderr, run
+        return run.stdout
+
+    # Integer-looking normalized data must not be accepted as counts.
+    assert_state(normalized, "kira_normalized", "counts", succeeds=False)
+    assert float(assert_state(normalized, "kira_normalized", "normalized")) == 10000
+    assert int(assert_state(normalized, "X", "counts", "--measurement-unit", "umi")) == 4
+    assert_state(normalized, "X", "counts", "--measurement-unit", "read", succeeds=False)
+    if suffix == ".h5ad":
+        assert_state(normalized, "kira_normalized", "counts", "--input-format", "scio-f64", succeeds=False)
+
+    copied = directory / ("normalized-copy" + suffix)
+    subprocess.run([sys.argv[1], "convert", "--input", normalized, "--layer", "kira_normalized",
+                    "--output-layer", "frozen", "--output", copied], check=True)
+    assert_state(copied, "frozen", "counts", succeeds=False)
+    assert float(assert_state(copied, "frozen", "normalized")) == 10000
+    joined = directory / ("normalized-joined" + suffix)
+    subprocess.run([sys.argv[1], "vstack", "--input", normalized, "--right", normalized,
+                    "--layer", "kira_normalized", "--input-state", "normalized",
+                    "--output", joined], check=True, capture_output=True)
+    assert float(assert_state(joined, "X", "normalized")) == 20000
+    assert_state(joined, "X", "counts", succeeds=False)
 
     failed = subprocess.run([*command, "--output", collision, "--output-layer", "counts"],
                             capture_output=True)

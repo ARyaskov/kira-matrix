@@ -638,10 +638,24 @@ pub(crate) fn prepare_concatenation(
         options,
         limits.max_segments,
     )?;
-    options.measurement.verify(
+    let schema = [0, 1].map(|side| {
+        crate::anndata::slot_measurement(
+            source_paths[side],
+            crate::anndata::AnnDataFormat::Zarr,
+            source_slots[side],
+        )
+    });
+    let [left_schema, right_schema] = schema;
+    axes.measurement = options.measurement.verify(
         &axes,
         [left.shape.cols, right.shape.cols],
+        [left_schema?, right_schema?],
         |side, aliases| {
+            if matches!(source_slots[side], MatrixSlot::Layer(_))
+                && matches!(aliases[0], "measurement_state" | "measurement_unit")
+            {
+                return Ok(None);
+            }
             variable_field(
                 source_paths[side],
                 source_slots[side],
@@ -787,6 +801,19 @@ pub fn layers(path: &Path) -> Result<Vec<String>, ZarrError> {
     }
     names.sort_unstable();
     Ok(names)
+}
+
+pub(crate) fn history_location(path: &Path) -> Result<(bool, bool), ZarrError> {
+    if !path.join("uns").exists() {
+        return Ok((false, false));
+    }
+    let uns = Group::open(open(path)?, "/uns")?;
+    let indexed = uns
+        .attributes()
+        .get("encoding-version")
+        .and_then(Json::as_str)
+        == Some("0.2.0");
+    Ok((indexed, path.join("uns/kira_layer_history").exists()))
 }
 
 /// Reports whether this joined dataset declares a missing-fill coverage mask.

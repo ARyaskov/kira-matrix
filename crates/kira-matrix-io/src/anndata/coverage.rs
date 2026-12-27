@@ -11,9 +11,31 @@ pub(super) fn logical_child<'a>(
     key: &str,
     path: &str,
 ) -> Result<Option<&'a InputNode>, TransferError> {
+    let name = physical_child_name(node, key, path)?;
+    let children = select::group(node, path)?;
+    Ok(name.and_then(|name| children.get(&name)))
+}
+
+pub(super) fn take_logical_child(
+    node: &mut InputNode,
+    key: &str,
+    path: &str,
+) -> Result<Option<InputNode>, TransferError> {
+    let name = physical_child_name(node, key, path)?;
+    let super::stream::InputKind::Group(children) = &mut node.kind else {
+        return Err(format!("{path}: expected a group").into());
+    };
+    Ok(name.and_then(|name| children.remove(&name)))
+}
+
+fn physical_child_name(
+    node: &InputNode,
+    key: &str,
+    path: &str,
+) -> Result<Option<String>, TransferError> {
     let children = select::group(node, path)?;
     match select::encoding(node) {
-        ("dict", "0.1.0") | ("", "") => Ok(children.get(key)),
+        ("dict", "0.1.0") | ("", "") => Ok(children.contains_key(key).then(|| key.to_owned())),
         ("dict", "0.2.0") => {
             let names = select::indexed_names(node, "dict:keys", "keys", path)?;
             let mut seen = HashSet::with_capacity(names.len());
@@ -22,11 +44,12 @@ pub(super) fn logical_child<'a>(
                 if !seen.insert(name) {
                     return Err(format!("{path}: duplicate indexed metadata key").into());
                 }
-                let entry = children
-                    .get(&format!("item_{index}"))
-                    .ok_or_else(|| format!("{path}: indexed metadata entry is absent"))?;
+                let physical = format!("item_{index}");
+                if !children.contains_key(&physical) {
+                    return Err(format!("{path}: indexed metadata entry is absent").into());
+                }
                 if name == key {
-                    found = Some(entry);
+                    found = Some(physical);
                 }
             }
             let expected = names.len() + usize::from(children.contains_key("keys"));

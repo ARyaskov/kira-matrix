@@ -598,6 +598,8 @@ pub struct Input {
     #[arg(long)]
     pub observation_ids: Option<PathBuf>,
     #[arg(skip)]
+    pub slot_state: std::sync::OnceLock<String>,
+    #[arg(skip)]
     pub source_unit: std::sync::OnceLock<Unit>,
     #[arg(skip)]
     pub sample_input: std::sync::OnceLock<bool>,

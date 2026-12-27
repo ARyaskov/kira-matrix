@@ -20,7 +20,7 @@ def check(binary, root, suffix):
         sparse.csr_matrix(np.array([[5, 0, 7], [0, 11, 3]], dtype=np.int32)),
         obs=pd.DataFrame(index=["b", "a"]),
         var=pd.DataFrame({"gene_ids": ["G2", "G1", "G3"], "symbol": ["X", "X", "Z"],
-                          "feature_types": ["Gene Expression"] * 3}, index=["X", "X.1", "Z"]),
+                          "measurement_unit": ["umi"] * 3, "feature_types": ["Gene Expression"] * 3}, index=["X", "X.1", "Z"]),
     )
     path = root / ("input." + suffix)
     (data.write_h5ad if suffix == "h5ad" else data.write_zarr)(path)
@@ -46,13 +46,24 @@ def check(binary, root, suffix):
     copy = json.loads(manifest.read_text())
     assert copy["output_axes"]["features_sha256"] == ordered([b"X", b"X.1", b"Z"])
     assert copy["output_axes"]["features_sha256"] == copy["axes"]["features_sha256"]
+    raw_path = root / ("raw." + suffix)
+    raw_result = root / ("raw-out." + suffix)
+    raw_manifest = root / ("raw-" + suffix + ".json")
+    subset = data[:, :1].copy()
+    subset.raw = data
+    (subset.write_h5ad if suffix == "h5ad" else subset.write_zarr)(raw_path)
+    subprocess.run([binary, "scale", "--input", raw_path, "--output", raw_result,
+                    "--layer", "raw/X", "--overwrite-slot", "--factor", "2",
+                    "--gene-id-column", "gene_ids", "--provenance", raw_manifest], check=True)
+    record = json.loads(raw_manifest.read_text())
+    assert record["output_axes"]["features_sha256"] == ordered([b"G2", b"G1", b"G3"])
     meta = root / "meta.tsv"
     meta.write_text("barcode\tsample_id\na\tA\nb\tB\n")
     labels = root / "expected.txt"
     for peer in ["kira-scg", "kira-count"]:
         output = root / f"{suffix}-{peer}"
         args = [binary, "pseudobulk", "--input", path, "--bundle", peer, "--output", output,
-                "--input-state", "counts", "--measurement-unit", "umi", "--metadata", meta,
+                "--input-state", "counts", "--metadata", meta,
                 "--gene-id-column", "gene_ids", "--gene-symbol-column", "symbol",
                 "--feature-ids", labels, "--block-entries", "1"]
         labels.write_text("G1\nG2\nG3\n")
@@ -60,6 +71,7 @@ def check(binary, root, suffix):
         assert bad.returncode and b"ordered feature IDs differ" in bad.stderr and not output.exists(), bad
         labels.write_text("G2\nG1\nG3\n")
         subprocess.run(args, check=True)
+        assert json.loads((output / "metadata.json").read_text())["source_unit"] == "umi"
         if peer == "kira-scg":
             assert (output / "genes.tsv").read_text().splitlines()[1:] == [
                 f"{key}\t{symbol}\tGene Expression" for key, symbol in zip(["G2", "G1", "G3"], "XXZ")

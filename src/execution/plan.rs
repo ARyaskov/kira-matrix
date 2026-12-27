@@ -646,6 +646,16 @@ fn validate_declaration(cli: &Cli) -> CliResult {
     }
     Ok(())
 }
+pub(super) fn unit_name(unit: Unit) -> &'static str {
+    match unit {
+        Unit::Umi => "umi",
+        Unit::Read => "read",
+        Unit::Molecule => "molecule",
+        Unit::WeightedCount => "weighted-count",
+        Unit::Indicator => "indicator",
+    }
+}
+
 pub(super) fn effective_state(cli: &Cli) -> Option<Scale> {
     match &cli.command {
         Command::Vstack(s) | Command::Hstack(s) => s.left_state.or(cli.input_state),
@@ -657,7 +667,7 @@ pub(super) fn validator(state: Option<Scale>) -> kira_matrix::MeasurementValidat
     use kira_matrix::MeasurementValidator as V;
     match state {
         Some(Scale::Counts) => V::Counts,
-        Some(Scale::FractionalCounts) => V::Fractional,
+        Some(Scale::FractionalCounts | Scale::Normalized | Scale::LogTransformed) => V::Fractional,
         Some(Scale::Binary) => V::Binary,
         _ => V::Finite,
     }

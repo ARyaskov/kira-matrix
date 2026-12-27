@@ -266,6 +266,7 @@ fn joined_tree(
         coverage,
         fill,
         zero_imputed_inputs,
+        measurement,
         ..
     } = axes;
     let fill_name = match fill {
@@ -361,6 +362,22 @@ fn joined_tree(
     };
 
     let empty_mapping = || group(encoding("dict", "0.1.0"), []);
+    let mut uns = vec![("kira_concat", coverage_table)];
+    if let Some(measurement) = measurement {
+        let record = serde_json::to_vec(&json!({
+            "schema": "kira.layer-transform/2",
+            "operation": "join",
+            "target_slot": "X",
+            "target_measurement": {"state": measurement.state, "unit": measurement.unit},
+        }))?;
+        uns.push((
+            "kira_layer_history",
+            group(
+                encoding("dict", "0.1.0"),
+                [("record_0", array(ArrayData::U8(record)))],
+            ),
+        ));
+    }
     Ok(group(
         encoding("anndata", "0.1.0"),
         [
@@ -378,10 +395,7 @@ fn joined_tree(
                     mask.map(|node| ("kira_observed", node)),
                 ),
             ),
-            (
-                "uns",
-                group(encoding("dict", "0.1.0"), [("kira_concat", coverage_table)]),
-            ),
+            ("uns", group(encoding("dict", "0.1.0"), uns)),
         ],
     ))
 }

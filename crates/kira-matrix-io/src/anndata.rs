@@ -11,6 +11,7 @@ pub(crate) mod coverage;
 #[cfg(feature = "hdf5")]
 mod hdf5;
 mod joined;
+mod measurement;
 mod portable;
 mod select;
 mod spool;
@@ -25,6 +26,7 @@ pub use joined::{
     JoinedMetadata, JoinedWriteOptions, MetadataMergePolicy, MissingExport, write_backed_join,
     write_concatenated,
 };
+pub use measurement::{SlotMeasurement, slot_measurement};
 pub use select::{AxisSelection, SelectionLimits, UnsPolicy};
 pub use spool::ScratchOptions;
 
@@ -35,8 +37,14 @@ pub(crate) fn encode_layer_history(
 ) -> Result<Option<Vec<u8>>, serde_json::Error> {
     edit.transform
         .map(|transform| {
+            let target = if transform.operation=="copy" { SlotMeasurement {
+                state: transform.source_state.map(str::to_owned),
+                unit: transform.source_unit.map(str::to_owned),
+            }} else {SlotMeasurement::for_operation(transform.operation)};
             serde_json::to_vec(&serde_json::json!({
-                "schema": "kira.layer-transform/1",
+                "schema": "kira.layer-transform/2",
+                "source_measurement": {"state": transform.source_state, "unit": transform.source_unit},
+                "target_measurement": {"state": target.state, "unit": target.unit},
                 "operation": transform.operation,
                 "parameters": transform.parameters,
                 "source_slot": edit.source.hdf5_lookup_path(),

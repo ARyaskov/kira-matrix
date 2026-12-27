@@ -577,10 +577,24 @@ pub(crate) fn prepare_concatenation(
         options,
         limits.max_segments,
     )?;
-    options.measurement.verify(
+    let schema = [0, 1].map(|side| {
+        crate::anndata::slot_measurement(
+            source_paths[side],
+            crate::anndata::AnnDataFormat::H5ad,
+            source_slots[side],
+        )
+    });
+    let [left_schema, right_schema] = schema;
+    axes.measurement = options.measurement.verify(
         &axes,
         [left.info.shape.cols, right.info.shape.cols],
+        [left_schema?, right_schema?],
         |side, aliases| {
+            if matches!(source_slots[side], MatrixSlot::Layer(_))
+                && matches!(aliases[0], "measurement_state" | "measurement_unit")
+            {
+                return Ok(None);
+            }
             variable_field(
                 source_paths[side],
                 source_slots[side],
@@ -795,6 +809,20 @@ fn indexes(dataset: Dataset) -> Result<Vec<u64>, H5adError> {
             "sparse offsets and indexes require 32-bit or 64-bit integers",
         )),
     }
+}
+
+pub(crate) fn history_location(path: &Path) -> Result<(bool, bool), H5adError> {
+    let file = File::open(path)?;
+    if !file.link_exists("uns") {
+        return Ok((false, false));
+    }
+    let uns = file.group("uns")?;
+    let indexed = uns
+        .attr_names()?
+        .iter()
+        .any(|name| name == "encoding-version")
+        && string_attribute(&uns, "encoding-version")? == "0.2.0";
+    Ok((indexed, uns.link_exists("kira_layer_history")))
 }
 
 /// Reports whether this joined dataset declares a missing-fill coverage mask.

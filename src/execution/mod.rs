@@ -135,11 +135,24 @@ fn dispatch(cli: &Cli, plan: &ExecutionPlan, stdout: &mut impl Write) -> CliResu
         }
     }
     #[cfg(any(feature = "hdf5", feature = "zarr"))]
-    if let Some(state) = plan.measurement.state
-        && matches!(format, InputFormat::H5ad | InputFormat::Zarr)
-        && !annotated::validates_during_scan(cli)
+    if matches!(format, InputFormat::H5ad | InputFormat::Zarr)
+        && (plan.measurement.state.is_some()
+            || cli
+                .command
+                .output()
+                .is_some_and(|o| o.output_layer.is_some()))
     {
-        annotated::validate_slot(plan, &input.input, input.layer.as_deref(), state)?;
+        annotated::validate_measurement_metadata(
+            cli,
+            &input.input,
+            input.layer.as_deref(),
+            format,
+        )?;
+        if let Some(state) = plan.measurement.state
+            && (plan.resources.block.is_none() || !annotated::validates_during_scan(cli))
+        {
+            annotated::validate_slot(plan, &input.input, input.layer.as_deref(), state)?;
+        }
     }
     #[cfg(feature = "kira")]
     let custom_columns = plan.source.custom_columns;
@@ -603,6 +616,17 @@ fn dispatch(cli: &Cli, plan: &ExecutionPlan, stdout: &mut impl Write) -> CliResu
             } else {
                 reader
             };
+            #[cfg(feature = "hdf5")]
+            if reader.detected_format()?
+                == kira_matrix::integration::kira_scio::DetectedFormat::H5ad
+            {
+                annotated::validate_measurement_metadata(
+                    cli,
+                    &input.input,
+                    input.layer.as_deref(),
+                    InputFormat::H5ad,
+                )?;
+            }
             use kira_matrix::integration::kira_scio::ExpressionScale as S;
             let reader = match (plan.measurement.state, plan.measurement.unit) {
                 (Some(Scale::Counts), Some(Unit::Umi)) => reader.with_expression_scale(S::RawUmi),

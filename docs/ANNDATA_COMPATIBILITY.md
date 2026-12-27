@@ -15,6 +15,14 @@ overwrite or export a separate numerical matrix.
 Value-changing writes append a versioned record to
 `uns/kira_layer_history`. Records are UTF-8 JSON stored as standard AnnData
 `uint8` arrays and can be decoded with `json.loads(record.tobytes())`.
+Version two records contain source and target measurement declarations
+alongside the operation and its parameters. Read the selected slot's record
+before interpreting its stored values. For example, normalization may produce
+integer-looking values even though the slot contains normalized abundance.
+Legacy variable-level measurement metadata applies to `X` and `raw/X`.
+Kira-defined normalized and log-transformed states describe nonnegative
+measurements derived from counts. Signed, centered data use the standardized
+state when that describes the applied transformation.
 Explicit replacements flag that copied dependent analyses may be stale.
 Recompute dependent embeddings, graphs or statistics from the new values.
 Other annotations remain available in the resulting object.

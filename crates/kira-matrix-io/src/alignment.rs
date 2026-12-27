@@ -22,16 +22,51 @@ pub struct JoinMeasurement<'a> {
     pub allow_unverified: bool,
 }
 
+enum FieldValues {
+    Constant(String),
+    Column(Vec<String>),
+}
+
+impl FieldValues {
+    fn get(&self, position: usize) -> &str {
+        match self {
+            Self::Constant(value) => value,
+            Self::Column(values) => &values[position],
+        }
+    }
+
+    fn valid(&self, len: u64, valid: impl Fn(&str) -> bool) -> bool {
+        match self {
+            Self::Constant(value) => valid(value),
+            Self::Column(values) => {
+                values.len() as u64 == len && values.iter().all(|value| valid(value))
+            }
+        }
+    }
+
+    fn uniform(&self) -> Option<&str> {
+        match self {
+            Self::Constant(value) => Some(value),
+            Self::Column(values) => values
+                .first()
+                .filter(|first| values.iter().all(|value| value == *first))
+                .map(String::as_str),
+        }
+    }
+}
+
 impl JoinMeasurement<'_> {
     pub(crate) fn verify<E>(
         self,
         axes: &ConcatenationAxes,
         column_counts: [u64; 2],
+        schema: [Option<crate::anndata::SlotMeasurement>; 2],
         read: impl Fn(usize, &[&str]) -> Result<Option<Vec<String>>, E>,
-    ) -> Result<(), crate::BackedError>
+    ) -> Result<Option<crate::anndata::SlotMeasurement>, crate::BackedError>
     where
         E: Into<crate::BackedError>,
     {
+        let mut output = crate::anndata::SlotMeasurement::default();
         for (aliases, assertion, require_stored) in [
             (
                 &["feature_types", "feature_type"][..],
@@ -56,10 +91,6 @@ impl JoinMeasurement<'_> {
                 false,
             ),
         ] {
-            let columns = [
-                read(0, aliases).map_err(Into::into)?,
-                read(1, aliases).map_err(Into::into)?,
-            ];
             let field = aliases[0];
             let canonical = |value: String| {
                 if field == "measurement_unit" && value == "reads" {
@@ -68,18 +99,33 @@ impl JoinMeasurement<'_> {
                     value
                 }
             };
-            let columns = columns.map(|column| {
-                column.map(|values| values.into_iter().map(canonical).collect::<Vec<_>>())
-            });
+            let values = |side: usize| -> Result<Option<FieldValues>, crate::BackedError> {
+                if let Some(record) = &schema[side] {
+                    let override_value = match field {
+                        "measurement_state" => Some(record.state.as_ref()),
+                        "measurement_unit" => Some(record.unit.as_ref()),
+                        _ => None,
+                    };
+                    if let Some(value) = override_value {
+                        return Ok(
+                            value.map(|value| FieldValues::Constant(canonical(value.clone())))
+                        );
+                    }
+                }
+                Ok(read(side, aliases)
+                    .map_err(Into::into)?
+                    .map(|values| FieldValues::Column(values.into_iter().map(canonical).collect())))
+            };
+            let columns = [values(0)?, values(1)?];
             let assertion = assertion.map(|value| canonical(value.to_owned()));
             for (side, values) in columns.iter().enumerate() {
                 if let Some(values) = values {
-                    if values.len() as u64 != column_counts[side]
-                        || values.iter().any(|value| {
-                            value.trim().is_empty()
-                                || assertion.as_ref().is_some_and(|expected| expected != value)
-                        })
-                    {
+                    if !values.valid(column_counts[side], |value| {
+                        !value.trim().is_empty()
+                            && assertion
+                                .as_deref()
+                                .is_none_or(|expected| expected == value)
+                    }) {
                         return Err(format!(
                             "invalid or incompatible {field} metadata on join input {}",
                             side + 1
@@ -91,22 +137,42 @@ impl JoinMeasurement<'_> {
                 }
             }
 
-            // Horizontal joins stack different variable axes. Per-feature
-            // equality is required only where the two inputs share a feature.
-            if axes.axis != Axis::Rows {
-                continue;
-            }
-            match columns {
-                [Some(left), Some(right)] => axes.check_shared_values(field, &left, &right)?,
-                [Some(_), None] | [None, Some(_)]
-                    if !self.allow_unverified && field != "gene_ids" =>
+            if matches!(field, "measurement_state" | "measurement_unit") {
+                let [left, right] = columns
+                    .each_ref()
+                    .map(|values| values.as_ref().and_then(FieldValues::uniform));
+                if let (Some(left), Some(right)) = (left, right)
+                    && left != right
                 {
-                    return Err(format!("only one input provides {field} metadata").into());
+                    return Err(format!("incompatible {field} on selected slots").into());
                 }
-                _ => {}
+                let common = assertion.clone().or_else(|| match (left, right) {
+                    (Some(left), Some(right)) if left == right => Some(left.to_owned()),
+                    _ => None,
+                });
+                if field == "measurement_state" {
+                    output.state = common;
+                } else {
+                    output.unit = common;
+                }
+            }
+            // Horizontal joins stack different feature keys.
+            if axes.axis == Axis::Rows {
+                match columns {
+                    [Some(left), Some(right)] => axes.check_shared_values(field, &left, &right)?,
+                    [Some(_), None] | [None, Some(_)]
+                        if !self.allow_unverified && assertion.is_none() && field != "gene_ids" =>
+                    {
+                        return Err(format!("only one input provides {field} metadata").into());
+                    }
+                    _ => {}
+                }
             }
         }
-        Ok(())
+        Ok(
+            (output.state.is_some() || output.unit.is_some() || schema.iter().any(Option::is_some))
+                .then_some(output),
+        )
     }
 }
 
@@ -255,6 +321,7 @@ pub struct ConcatenationAxes {
     /// Each flag records explicit zero imputation of that source's existing coverage.
     pub(crate) zero_imputed_inputs: [bool; 2],
     pub(crate) composed_inputs: [bool; 2],
+    pub(crate) measurement: Option<crate::anndata::SlotMeasurement>,
     pub(crate) shared_positions: Option<[Vec<Option<u64>>; 2]>,
 }
 
@@ -282,24 +349,24 @@ impl ConcatenationAxes {
     fn check_shared_values(
         &self,
         field: &str,
-        left: &[String],
-        right: &[String],
+        left: &FieldValues,
+        right: &FieldValues,
     ) -> Result<(), crate::BackedError> {
         let mismatch = if let Some([left_map, right_map]) = &self.shared_positions {
             let mut expected = vec![None; self.shared.len()];
-            for (source, position) in left.iter().zip(left_map) {
+            for (source, position) in left_map.iter().enumerate() {
                 if let Some(position) = position {
-                    expected[*position as usize] = Some(source);
+                    expected[*position as usize] = Some(left.get(source));
                 }
             }
-            right.iter().zip(right_map).find_map(|(source, position)| {
+            right_map.iter().enumerate().find_map(|(source, position)| {
                 let position = position.as_ref().copied()? as usize;
                 expected[position]
-                    .filter(|prior| *prior != source)
+                    .filter(|prior| *prior != right.get(source))
                     .map(|_| position)
             })
         } else {
-            left.iter().zip(right).position(|(lhs, rhs)| lhs != rhs)
+            (0..self.shared.len()).find(|&index| left.get(index) != right.get(index))
         };
         if let Some(position) = mismatch {
             return Err(format!(
@@ -390,6 +457,7 @@ impl ConcatenationAxes {
                 fill: options.fill,
                 zero_imputed_inputs: [false; 2],
                 composed_inputs: [false; 2],
+                measurement: None,
                 shared_positions: alignment
                     .as_ref()
                     .map(|a| [a.left.clone(), a.right.clone()]),

@@ -11,17 +11,25 @@ pub(super) fn save<T: CliValue, I: kira_matrix::Index>(
 pub(super) fn save_derived<T: CliValue, I: kira_matrix::Index>(
     output: &Output,
     matrix: SparseView<'_, T, I>,
-    max_segments: usize,
+    cli: &Cli,
     operation: &'static str,
     parameters: &str,
 ) -> CliResult {
+    let state = plan::effective_state(cli).map(Scale::label);
     save_with_transform(
         output,
         matrix,
-        max_segments,
+        cli.max_segments,
         Some(kira_matrix::LayerTransform {
             operation,
             parameters,
+            source_state: state
+                .as_deref()
+                .or(output.source.slot_state.get().map(String::as_str)),
+            source_unit: cli
+                .measurement_unit
+                .or(output.source.source_unit.get().copied())
+                .map(plan::unit_name),
         }),
     )
 }
@@ -125,6 +133,19 @@ fn save_anndata<T: CliValue, I: kira_matrix::Index>(
     } else {
         source
     };
+    let transform = transform.or_else(|| {
+        (source != target).then(|| kira_matrix::LayerTransform {
+            operation: "copy",
+            parameters: "",
+            source_state: output.source.slot_state.get().map(String::as_str),
+            source_unit: output
+                .source
+                .source_unit
+                .get()
+                .copied()
+                .map(plan::unit_name),
+        })
+    });
     let edit = SparseEdit {
         source,
         target,

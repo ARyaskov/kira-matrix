@@ -313,7 +313,7 @@ fn result_axes(cli: &Cli, plan: &ExecutionPlan, path: &Path) -> Result<Json, Box
         );
     }
     #[cfg(any(feature = "hdf5", feature = "zarr"))]
-    if let Some((features, observations)) = annotated::output_axes(path, cli.max_segments)? {
+    if let Some((features, observations)) = annotated::output_axes(path, cli)? {
         return Ok(
             json!({"features_sha256":ordered(&features),"observations_sha256":ordered(&observations)}),
         );

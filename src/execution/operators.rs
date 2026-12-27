@@ -81,14 +81,14 @@ where
         Command::Scale { output, factor } => save_derived(
             output,
             matrix.scale(*factor)?.view(),
-            cli.max_segments,
+            cli,
             "scale",
             &format!("factor={factor}"),
         )?,
         Command::Clip { output, min, max } => save_derived(
             output,
             matrix.clip(*min, *max)?.view(),
-            cli.max_segments,
+            cli,
             "clip",
             &format!("min={min}; max={max}"),
         )?,
@@ -97,7 +97,7 @@ where
             save_derived(
                 output,
                 plan.execute(matrix)?.view(),
-                cli.max_segments,
+                cli,
                 "transform",
                 &format!("{:?}", plan.operations()),
             )?;
@@ -134,7 +134,7 @@ where
                 .view()
                 .eliminate_zeros()?
                 .view(),
-            cli.max_segments,
+            cli,
             "binarize",
             "",
         )?,
@@ -189,7 +189,7 @@ where
                 matrix
                     .normalize_on_axis(observations.into(), *target_sum)?
                     .view(),
-                cli.max_segments,
+                cli,
                 "normalize",
                 &format!(
                     "target_sum={target_sum}; observations={}",
@@ -215,7 +215,7 @@ where
             save_derived(
                 output,
                 kira_matrix::observations_as_rows(result.view(), observations.into()),
-                cli.max_segments,
+                cli,
                 "tfidf",
                 &format!(
                     "scale={scale}; profile={:?}; observations={}; idf_sha256={}",
@@ -364,16 +364,8 @@ where
                 writeln!(stdout)?;
             }
         }
-        Command::Log1p(output) => save_derived(
-            output,
-            matrix.log1p()?.view(),
-            cli.max_segments,
-            "log1p",
-            "",
-        )?,
-        Command::Sqrt(output) => {
-            save_derived(output, matrix.sqrt()?.view(), cli.max_segments, "sqrt", "")?
-        }
+        Command::Log1p(output) => save_derived(output, matrix.log1p()?.view(), cli, "log1p", "")?,
+        Command::Sqrt(output) => save_derived(output, matrix.sqrt()?.view(), cli, "sqrt", "")?,
         Command::Pseudobulk { output, .. } | Command::Aggregate { output, .. } => {
             check_axis_length(shape, observations, cli.max_segments)?;
             let design = grouping::resolve(
@@ -420,7 +412,7 @@ where
             save_derived(
                 &binary.output,
                 result.view(),
-                cli.max_segments,
+                cli,
                 operation,
                 &format!("right={}", binary.right.display()),
             )?;

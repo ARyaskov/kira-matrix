@@ -69,6 +69,111 @@ pub(super) fn check_missing_coverage(cli: &Cli, format: InputFormat) -> CliResul
     Ok(())
 }
 
+/// Resolve recorded slot metadata before a user assertion can authorize a
+/// domain-sensitive operation. Legacy var metadata belongs to X or raw/X.
+pub(super) fn validate_measurement_metadata(
+    cli: &Cli,
+    source: &Path,
+    layer: Option<&str>,
+    format: InputFormat,
+) -> CliResult {
+    use kira_matrix::anndata::{AnnDataFormat, slot_measurement};
+    let state = plan::effective_state(cli).map(Scale::label);
+    let unit = cli.measurement_unit.map(plan::unit_name);
+    let (state, unit) = (state.as_deref(), unit);
+    let input = cli.command.input();
+    let remember = |key: &str, value: &str| -> CliResult {
+        if key == "measurement_state" {
+            let _ = input.slot_state.set(value.to_owned());
+        } else {
+            let origin = match value {
+                "umi" => Unit::Umi,
+                "read" | "reads" => Unit::Read,
+                "molecule" => Unit::Molecule,
+                "weighted-count" => Unit::WeightedCount,
+                "indicator" => Unit::Indicator,
+                _ => return Ok(()),
+            };
+            let _ = input.source_unit.set(origin);
+        }
+        Ok(())
+    };
+    let storage = match format {
+        InputFormat::H5ad => AnnDataFormat::H5ad,
+        InputFormat::Zarr => AnnDataFormat::Zarr,
+        _ => return Ok(()),
+    };
+    let slot = anndata_slot(layer);
+    if let Some(recorded) = slot_measurement(source, storage, slot).map_err(backed_error)? {
+        if let Some(v) = recorded.state.as_deref() {
+            remember("measurement_state", v)?;
+        }
+        if let Some(v) = recorded.unit.as_deref() {
+            remember("measurement_unit", v)?;
+        }
+        if state
+            .zip(recorded.state.as_deref())
+            .is_some_and(|(wanted, stored)| wanted != stored)
+        {
+            return Err("declared state differs from the selected AnnData slot".into());
+        }
+        if unit
+            .zip(recorded.unit.as_deref())
+            .is_some_and(|(wanted, stored)| wanted != stored)
+        {
+            return Err("declared unit differs from the selected AnnData slot".into());
+        }
+        return Ok(());
+    }
+    if matches!(slot, kira_matrix::MatrixSlot::Layer(_)) {
+        return Ok(());
+    }
+    for (key, declaration) in [("measurement_state", state), ("measurement_unit", unit)] {
+        let values = match format {
+            #[cfg(feature = "hdf5")]
+            InputFormat::H5ad => {
+                kira_matrix::h5ad::variable_field(source, slot, cli.max_segments, &[key])
+                    .map_err(Box::new)?
+            }
+            #[cfg(feature = "zarr")]
+            InputFormat::Zarr => {
+                kira_matrix::zarr::variable_field(source, slot, cli.max_segments, &[key])
+                    .map_err(zarr_error)?
+            }
+            _ => return Ok(()),
+        };
+        if let Some(values) = &values
+            && let Some(first) = values.first()
+        {
+            if values.iter().all(|v| v == first) {
+                remember(key, first)?;
+            } else if matches!(
+                cli.command,
+                Command::Pseudobulk {
+                    bundle: Some(_),
+                    ..
+                } | Command::FitPca { .. }
+                    | Command::FitLsi { .. }
+                    | Command::Project(_)
+            ) {
+                return Err(format!("inconsistent {key} across features").into());
+            }
+        }
+        let Some(declaration) = declaration else {
+            continue;
+        };
+        if values.is_some_and(|values| {
+            values.iter().any(|value| {
+                value != declaration
+                    && !(key == "measurement_unit" && value == "reads" && declaration == "read")
+            })
+        }) {
+            return Err(format!("declared {key} differs from the selected AnnData slot").into());
+        }
+    }
+    Ok(())
+}
+
 /// Check the selected slot even when the output is a direct container copy.
 pub(super) fn validate_slot(
     plan: &ExecutionPlan,
@@ -114,7 +219,7 @@ macro_rules! access_backend {
         }};
     }
 type OutputAxes = (Vec<String>, Vec<String>);
-pub(super) fn output_axes(path: &Path, limit: usize) -> Result<Option<OutputAxes>, Box<dyn Error>> {
+pub(super) fn output_axes(path: &Path, cli: &Cli) -> Result<Option<OutputAxes>, Box<dyn Error>> {
     let backend = match path.extension().and_then(|v| v.to_str()) {
         #[cfg(feature = "hdf5")]
         Some("h5ad") => Backend::H5ad,
@@ -122,18 +227,23 @@ pub(super) fn output_axes(path: &Path, limit: usize) -> Result<Option<OutputAxes
         Some("zarr") => Backend::Zarr,
         _ => return Ok(None),
     };
-    let labels = |axis| {
-        access_backend!(
-            backend,
-            axis_labels,
-            path,
-            kira_matrix::MatrixSlot::X,
-            axis,
-            limit
+    let input = cli.command.input();
+    let (slot, column) = if matches!(cli.command, Command::Vstack(_) | Command::Hstack(_)) {
+        (kira_matrix::MatrixSlot::X, None)
+    } else {
+        (
+            anndata_slot(input.layer.as_deref()),
+            input.gene_id_column.as_deref(),
         )
-        .map_err(backed_error)
     };
-    Ok(Some((labels(Axis::Columns)?, labels(Axis::Rows)?)))
+    let labels = |axis, key| {
+        access_backend!(backend, axis_keys, path, slot, axis, key, cli.max_segments)
+            .map_err(backed_error)
+    };
+    Ok(Some((
+        labels(Axis::Columns, column)?,
+        labels(Axis::Rows, None)?,
+    )))
 }
 
 pub(super) fn resolve_axes(cli: &Cli, backend: Backend, plan: &ExecutionPlan) -> CliResult {
@@ -650,13 +760,7 @@ fn concatenate_backed(
     } else {
         Axis::Columns
     };
-    let unit = cli.measurement_unit.map(|unit| match unit {
-        Unit::Umi => "umi",
-        Unit::Read => "read",
-        Unit::Molecule => "molecule",
-        Unit::WeightedCount => "weighted-count",
-        Unit::Indicator => "indicator",
-    });
+    let unit = cli.measurement_unit.map(plan::unit_name);
     let state = plan::effective_state(cli).map(Scale::label);
     let options = kira_matrix::ConcatenateOptions {
         measurement: kira_matrix::JoinMeasurement {

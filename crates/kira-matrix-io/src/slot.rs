@@ -43,6 +43,8 @@ impl<'a> MatrixSlot<'a> {
 pub struct LayerTransform<'a> {
     pub operation: &'a str,
     pub parameters: &'a str,
+    pub source_state: Option<&'a str>,
+    pub source_unit: Option<&'a str>,
 }
 /// A sparse replacement policy for an axis-preserving AnnData copy.
 #[derive(Clone, Copy)]

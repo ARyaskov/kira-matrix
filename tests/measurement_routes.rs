@@ -123,3 +123,31 @@ fn byte_budget_charges_operands_scratch_and_axis_buffers_before_publication() {
     );
     assert!(String::from_utf8_lossy(&error.stderr).contains("worker scratch"));
 }
+
+#[test]
+fn normalized_count_transforms_are_nonnegative_but_standardized_values_can_be_signed() {
+    let folder = tempfile::tempdir().unwrap();
+    let input = folder.path().join("values.mtx");
+    for (value, nonnegative) in [("-0.5", false), ("2.5", true)] {
+        fs::write(
+            &input,
+            format!("%%MatrixMarket matrix coordinate real general\n1 1 1\n1 1 {value}\n"),
+        )
+        .unwrap();
+        for (state, accepted) in [
+            ("normalized", nonnegative),
+            ("log-transformed", nonnegative),
+            ("standardized", true),
+        ] {
+            for flags in [Vec::new(), vec!["--stream-order", "csr"]] {
+                let run = Command::new(env!("CARGO_BIN_EXE_kira-matrix"))
+                    .args(["sum", "--input-state", state, "--input"])
+                    .arg(&input)
+                    .args(flags)
+                    .output()
+                    .unwrap();
+                assert_eq!(run.status.success(), accepted, "{run:?}");
+            }
+        }
+    }
+}
