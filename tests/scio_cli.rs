@@ -68,7 +68,7 @@ fn preserve_missing_separately_from_measured_zeros() {
     let mask = data.missing().unwrap().view();
     assert!(mask.get(1, 1).unwrap());
     assert!(!mask.get(0, 0).unwrap());
-    assert_eq!(data.primary().matrix.view().get(1, 0).unwrap(), 2.0);
+    assert_eq!(data.primary().matrix().view().get(1, 0).unwrap(), 2.0);
 }
 #[test]
 fn exact_counts_do_not_pass_through_float() {

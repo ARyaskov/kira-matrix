@@ -13,9 +13,9 @@ fn integral_values_and_a_layer_name_do_not_establish_count_units() {
         layer: Some("layers/counts".to_owned()),
         ..LayerSource::default()
     };
-    let layer = MatrixLayer::from_source(matrix, LayerProvenance::unknown(source.clone()));
-    assert_eq!(layer.state, MatrixState::General);
-    let provenance = layer.provenance.unwrap();
+    let layer = MatrixLayer::from_source(matrix, LayerProvenance::unknown(source.clone())).unwrap();
+    assert_eq!(layer.state(), MatrixState::General);
+    let provenance = layer.provenance().unwrap();
     assert_eq!(provenance.source(), &source);
     assert_eq!(provenance.source_unit(), MeasurementUnit::Unknown);
     assert_eq!(provenance.scale_evidence(), ScaleEvidence::Unspecified);

@@ -127,11 +127,7 @@ pub fn masked_table(
         ZeroPolicy::Drop,
     )?;
     AnnotatedMatrix::new(
-        MatrixLayer {
-            matrix,
-            state: MatrixState::General,
-            provenance: None,
-        },
+        MatrixLayer::new(matrix, MatrixState::General, None)?,
         AxisMetadata::new(cells, Default::default())?,
         AxisMetadata::new(features, Default::default())?,
         Some(mask),

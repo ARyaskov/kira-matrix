@@ -2,9 +2,13 @@ use std::collections::{BTreeMap, HashSet};
 
 use crate::{Error, Index, SparseMatrix, Value};
 
+mod layer;
 mod provenance;
 mod typed;
-pub use provenance::{LayerProvenance, LayerSource, MeasurementUnit, ScaleEvidence};
+pub use layer::MatrixLayer;
+pub use provenance::{
+    LayerOperation, LayerProvenance, LayerSource, MeasurementUnit, ScaleEvidence,
+};
 pub use typed::TypedMatrixLayer;
 
 /// A typed metadata field. Missing annotations are represented by None.
@@ -116,38 +120,6 @@ pub enum MatrixState {
     General,
 }
 
-pub struct MatrixLayer<T, I = u64, P = u64> {
-    pub matrix: SparseMatrix<T, I, P>,
-    pub state: MatrixState,
-    pub provenance: Option<LayerProvenance>,
-}
-
-impl<T, I, P> MatrixLayer<T, I, P> {
-    /// Sets the layer state from the explicit source declaration.
-    pub fn from_source(matrix: SparseMatrix<T, I, P>, provenance: LayerProvenance) -> Self {
-        Self {
-            state: provenance.source_state(),
-            matrix,
-            provenance: Some(provenance),
-        }
-    }
-}
-
-impl<T: Value, I: Index, P: Index> MatrixLayer<T, I, P> {
-    fn select(
-        &self,
-        obs: &[u64],
-        var: &[u64],
-        max_entries: usize,
-    ) -> Result<MatrixLayer<T>, Error> {
-        Ok(MatrixLayer {
-            matrix: self.matrix.view().select(obs, var, max_entries)?,
-            state: self.state,
-            provenance: self.provenance.clone(),
-        })
-    }
-}
-
 /// A mathematical observations-by-variables matrix and independent layers.
 /// Missing coordinates may be recorded separately from numerical zeros.
 pub struct AnnotatedMatrix<T, I = u64, P = u64> {
@@ -165,7 +137,7 @@ impl<T: Value, I: Index, P: Index> AnnotatedMatrix<T, I, P> {
         var: AxisMetadata,
         missing: Option<SparseMatrix<bool, I, P>>,
     ) -> Result<Self, Error> {
-        let shape = primary.matrix.view().shape();
+        let shape = primary.matrix().view().shape();
         let metadata_shape = crate::Shape::new(obs.ids.len() as u64, var.ids.len() as u64);
         if shape != metadata_shape {
             return Err(Error::ShapeMismatch {
@@ -217,7 +189,7 @@ impl<T: Value, I: Index, P: Index> AnnotatedMatrix<T, I, P> {
                 "layer names must be nonempty and unique",
             ));
         }
-        let primary_shape = self.primary.matrix.view().shape();
+        let primary_shape = self.primary.matrix().view().shape();
         let layer = layer.into();
         let layer_shape = layer.shape();
         if primary_shape != layer_shape {

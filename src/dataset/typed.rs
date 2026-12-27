@@ -25,19 +25,19 @@ macro_rules! typed_layers {
 
             pub fn shape(&self) -> Shape {
                 match self {
-                    $(Self::$kind(layer) => layer.matrix.view().shape()),+
+                    $(Self::$kind(layer) => layer.matrix().view().shape()),+
                 }
             }
 
             pub fn state(&self) -> MatrixState {
                 match self {
-                    $(Self::$kind(layer) => layer.state),+
+                    $(Self::$kind(layer) => layer.state()),+
                 }
             }
 
             pub fn provenance(&self) -> Option<&LayerProvenance> {
                 match self {
-                    $(Self::$kind(layer) => layer.provenance.as_ref()),+
+                    $(Self::$kind(layer) => layer.provenance()),+
                 }
             }
 

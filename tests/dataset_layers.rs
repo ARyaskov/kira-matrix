@@ -21,17 +21,21 @@ fn selection_preserves_mixed_layer_types_and_independent_patterns() {
         )
         .unwrap()
     };
-    let primary = MatrixLayer {
-        matrix: matrix(shape, vec![(1, 2, 9_007_199_254_740_993_u64)]),
-        state: MatrixState::Counts,
-        provenance: None,
-    };
+    let primary = MatrixLayer::new(
+        matrix(shape, vec![(1, 2, 9_007_199_254_740_993_u64)]),
+        MatrixState::Counts,
+        None,
+    )
+    .unwrap();
     let mut dataset =
         AnnotatedMatrix::new(primary, axes(&["b", "a"]), axes(&["g3", "g2", "g1"]), None).unwrap();
-    let normalized = |shape| MatrixLayer {
-        matrix: matrix(shape, vec![(0, 0, 0.125_f32), (1, 1, 0.75)]),
-        state: MatrixState::Normalized,
-        provenance: None,
+    let normalized = |shape| {
+        MatrixLayer::new(
+            matrix(shape, vec![(0, 0, 0.125_f32), (1, 1, 0.75)]),
+            MatrixState::Normalized,
+            None,
+        )
+        .unwrap()
     };
     assert!(
         dataset
@@ -49,11 +53,7 @@ fn selection_preserves_mixed_layer_types_and_independent_patterns() {
     dataset
         .insert_layer(
             "detected".to_owned(),
-            MatrixLayer {
-                matrix: matrix(shape, vec![(0, 2, true)]),
-                state: MatrixState::Binary,
-                provenance: None,
-            },
+            MatrixLayer::new(matrix(shape, vec![(0, 2, true)]), MatrixState::Binary, None).unwrap(),
         )
         .unwrap();
 
@@ -61,16 +61,16 @@ fn selection_preserves_mixed_layer_types_and_independent_patterns() {
     assert_eq!(selected.obs().ids(), ["a", "b"]);
     assert_eq!(selected.var().ids(), ["g1", "g3"]);
     assert_eq!(
-        selected.primary().matrix.view().get(0, 0).unwrap(),
+        selected.primary().matrix().view().get(0, 0).unwrap(),
         9_007_199_254_740_993
     );
     let TypedMatrixLayer::F32(normalized) = &selected.layers()["normalized"] else {
         panic!("expected original f32 layer");
     };
-    assert_eq!(normalized.matrix.view().get(1, 1).unwrap(), 0.125);
-    assert_eq!(normalized.matrix.view().nnz(), 1);
+    assert_eq!(normalized.matrix().view().get(1, 1).unwrap(), 0.125);
+    assert_eq!(normalized.matrix().view().nnz(), 1);
     let TypedMatrixLayer::Bool(detected) = &selected.layers()["detected"] else {
         panic!("expected original boolean layer");
     };
-    assert!(detected.matrix.view().get(1, 0).unwrap());
+    assert!(detected.matrix().view().get(1, 0).unwrap());
 }

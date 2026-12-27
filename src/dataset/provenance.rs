@@ -34,13 +34,34 @@ pub struct LayerSource {
     pub gene_symbol_column: Option<String>,
 }
 
+/// Ordered operations applied since the source matrix was read.
+#[derive(Clone, Debug, PartialEq)]
+pub enum LayerOperation {
+    NormalizeRows { target_sum: f64 },
+    Log1p,
+    BinarizeNonzero,
+    AggregateRows { groups: Vec<u64>, group_count: u64 },
+}
+
+impl LayerOperation {
+    fn output_state(&self, input: MatrixState) -> MatrixState {
+        match self {
+            Self::NormalizeRows { .. } => MatrixState::Normalized,
+            Self::Log1p => MatrixState::LogTransformed,
+            Self::BinarizeNonzero => MatrixState::Binary,
+            Self::AggregateRows { .. } => input,
+        }
+    }
+}
+
 /// Source identity and the declaration that establishes its measurement units.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct LayerProvenance {
     source: LayerSource,
     source_state: MatrixState,
     source_unit: MeasurementUnit,
     scale_evidence: ScaleEvidence,
+    history: Vec<LayerOperation>,
 }
 
 impl LayerProvenance {
@@ -51,6 +72,7 @@ impl LayerProvenance {
             source_state: MatrixState::General,
             source_unit: MeasurementUnit::Unknown,
             scale_evidence: ScaleEvidence::Unspecified,
+            history: Vec::new(),
         }
     }
 
@@ -80,6 +102,7 @@ impl LayerProvenance {
             source_state: state,
             source_unit: unit,
             scale_evidence: evidence,
+            history: Vec::new(),
         })
     }
 
@@ -93,6 +116,24 @@ impl LayerProvenance {
 
     pub fn source_unit(&self) -> MeasurementUnit {
         self.source_unit
+    }
+
+    pub fn history(&self) -> &[LayerOperation] {
+        &self.history
+    }
+
+    pub fn current_state(&self) -> MatrixState {
+        self.history
+            .iter()
+            .fold(self.source_state, |input, operation| {
+                operation.output_state(input)
+            })
+    }
+
+    pub(super) fn append(&mut self, operation: LayerOperation) -> Result<(), Error> {
+        self.history.try_reserve(1).map_err(|_| Error::Allocation)?;
+        self.history.push(operation);
+        Ok(())
     }
 
     pub fn scale_evidence(&self) -> ScaleEvidence {
@@ -135,6 +176,7 @@ impl From<&kira_scio::Provenance> for LayerProvenance {
             source_state,
             source_unit,
             scale_evidence: ScaleEvidence::Caller,
+            history: Vec::new(),
         }
     }
 }

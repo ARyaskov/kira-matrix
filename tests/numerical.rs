@@ -205,30 +205,28 @@ fn annotated_selection_reindexes_independent_patterns_and_missing_mask() {
     .unwrap();
     let var = AxisMetadata::new(ids(&["f1", "f2", "f3"]), BTreeMap::new()).unwrap();
     let missing = matrix(2, 3, vec![(1, 0, true)]);
-    let primary = MatrixLayer {
-        matrix: matrix(2, 3, vec![(0, 1, 3_u64)]),
-        state: MatrixState::Counts,
-        provenance: None,
-    };
+    let primary =
+        MatrixLayer::new(matrix(2, 3, vec![(0, 1, 3_u64)]), MatrixState::Counts, None).unwrap();
     let mut dataset = AnnotatedMatrix::new(primary, obs, var, Some(missing)).unwrap();
     dataset
         .insert_layer(
             "corrected".to_owned(),
-            MatrixLayer {
-                matrix: matrix(2, 3, vec![(0, 1, 4_u64), (1, 2, 9)]),
-                state: MatrixState::Counts,
-                provenance: None,
-            },
+            MatrixLayer::new(
+                matrix(2, 3, vec![(0, 1, 4_u64), (1, 2, 9)]),
+                MatrixState::Counts,
+                None,
+            )
+            .unwrap(),
         )
         .unwrap();
     let selected = dataset.select(&[1, 0], &[2, 0], 4).unwrap();
     assert_eq!(selected.obs().ids(), ["s2", "s1"]);
     assert_eq!(selected.var().ids(), ["f3", "f1"]);
-    assert_eq!(selected.primary().matrix.view().nnz(), 0);
+    assert_eq!(selected.primary().matrix().view().nnz(), 0);
     let TypedMatrixLayer::U64(corrected) = &selected.layers()["corrected"] else {
         panic!("integer layer type must survive selection");
     };
-    assert_eq!(corrected.matrix.view().get(0, 0).unwrap(), 9);
+    assert_eq!(corrected.matrix().view().get(0, 0).unwrap(), 9);
     assert!(selected.missing().unwrap().view().get(0, 1).unwrap());
     assert_eq!(
         selected.obs().fields()["sample"],
