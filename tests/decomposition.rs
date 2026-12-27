@@ -307,3 +307,27 @@ fn small_singular_component_must_meet_its_own_residual_tolerance() {
     assert!((result.relative_residuals[1] - result.residual_norms[1] / small).abs() < 1e-12);
     assert!(result.relative_residuals[1] > 1e-3);
 }
+
+#[test]
+fn pca_preserves_subunit_centered_values_at_large_offsets() {
+    let base = 2.0_f64.powi(53);
+    let reference = matrix(Shape::new(2, 1), vec![(0, 0, 1.0), (1, 0, 0.0)]);
+    let shifted = matrix(Shape::new(2, 1), vec![(0, 0, base), (1, 0, base - 1.0)]);
+    let options = SvdOptions {
+        rank: 1,
+        ..SvdOptions::default()
+    };
+    let expected = pca(reference.view(), options).unwrap();
+    for layout in [Layout::Csr, Layout::Csc] {
+        let shifted = shifted.view().to_layout::<u32, u64>(layout).unwrap();
+        let centered = pca(shifted.view(), options).unwrap();
+        assert!((centered.explained_variance[0] - 0.5).abs() < 1e-12);
+        assert!((centered.explained_variance[0] - expected.explained_variance[0]).abs() < 1e-12);
+        let factor = centered.decomposition;
+        assert!(factor.converged);
+        for (&left, observed) in factor.left.iter().zip([0.5, -0.5]) {
+            let reconstructed = left * factor.singular_values[0] * factor.right[0];
+            assert!((reconstructed - observed).abs() < 1e-12);
+        }
+    }
+}

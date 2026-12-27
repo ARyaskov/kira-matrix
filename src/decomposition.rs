@@ -1,6 +1,8 @@
 use nalgebra::{DMatrix, linalg::SVD};
 
-use crate::{Centered, Error, ExactFloat, Index, MatrixOperator, SparseView, filled};
+use crate::{
+    Error, ExactFloat, FeatureCenter, Index, MatrixOperator, SparseView, centering, filled,
+};
 
 #[derive(Debug)]
 pub enum PcaError {
@@ -76,6 +78,8 @@ pub struct TruncatedSvd {
 pub struct PcaResult {
     pub decomposition: TruncatedSvd,
     pub means: Vec<f64>,
+    /// Split feature means used by the centered operator.
+    pub centering: Vec<FeatureCenter>,
     pub explained_variance: Vec<f64>,
 }
 
@@ -89,25 +93,25 @@ pub fn pca<T: ExactFloat, I: Index, P: Index>(
         return Err(Error::InvalidStructure("PCA requires at least two observations").into());
     }
     let cols = usize::try_from(shape.cols).map_err(|_| Error::Overflow("PCA feature count"))?;
-    // Charge retained means, the centered operator's copy and variance output.
     let retained = cols
-        .checked_mul(2)
-        .and_then(|n| n.checked_add(options.rank))
-        .and_then(|n| n.checked_mul(size_of::<f64>()))
+        .checked_mul(size_of::<FeatureCenter>() + size_of::<f64>())
+        .and_then(|bytes| bytes.checked_add(options.rank.checked_mul(size_of::<f64>())?))
         .ok_or(Error::Overflow("PCA memory"))?;
+    let setup = cols
+        .checked_mul(size_of::<FeatureCenter>() + size_of::<u64>() + size_of::<bool>())
+        .ok_or(Error::Overflow("PCA centering setup"))?
+        .max(centering::estimate_fit_bytes(cols)?);
+    if setup > options.memory_bytes {
+        return Err(Error::LimitExceeded("PCA centering setup").into());
+    }
     options.memory_bytes = options
         .memory_bytes
         .checked_sub(retained)
         .ok_or(Error::LimitExceeded("PCA metadata bytes"))?;
-    let mut means = filled(cols, 0.0)?;
-    for (_, col, value) in matrix.entries() {
-        means[col as usize] += value.exact_f64()? / shape.rows as f64;
-    }
-    let mut copied_means = crate::capacity(cols)?;
-    copied_means.extend_from_slice(&means);
-    let centered = Centered::new(matrix, copied_means)?;
+    let centering = centering::fit(matrix)?;
+    let centered = centering::SparseCentered::new(matrix, &centering)?;
     let mut decomposition = truncated_svd(&centered, options)?;
-    decomposition.managed_bytes += retained;
+    decomposition.managed_bytes = (decomposition.managed_bytes + retained).max(setup);
     let mut explained_variance = crate::capacity(options.rank)?;
     let scale = ((shape.rows - 1) as f64).sqrt();
     for &singular in &decomposition.singular_values {
@@ -117,9 +121,12 @@ pub fn pca<T: ExactFloat, I: Index, P: Index>(
         }
         explained_variance.push(variance);
     }
+    let mut means = crate::capacity(cols)?;
+    means.extend(centering.iter().copied().map(FeatureCenter::mean));
     Ok(PcaResult {
         decomposition,
         means,
+        centering,
         explained_variance,
     })
 }

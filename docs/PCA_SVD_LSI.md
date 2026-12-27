@@ -2,7 +2,11 @@
 
 The input is exposed as forward and adjoint panel multiplication. A seeded centered uniform sketch is multiplied by the source and orthogonalized twice per basis column during each power iteration. The solver decomposes the thin projection instead of densifying the sparse input or forming a full covariance matrix. The maintained nalgebra backend solves that subproblem. The projected solver has an explicit iteration limit.
 
-For PCA, feature means are subtracted in the operator. Explained variance is the squared singular value divided by the number of observations minus one. LSI applies native smoothed KIRA TF-IDF and calls the uncentered SVD. AnnData observations are rows. KIRA and scio observations are columns. Supply `--observations rows|columns` for bare Matrix Market and NPZ input to PCA or LSI.
+For PCA, feature means use compensated accumulation. Fully stored features
+keep a separate origin and mean offset so the operator computes small
+centered values accurately even at a large common offset. Other features
+use an implicit correction for the mean, including the effect of their
+implicit zeros. Explained variance is the squared singular value divided by the number of observations minus one. LSI applies native smoothed KIRA TF-IDF and calls the uncentered SVD. AnnData observations are rows. KIRA and scio observations are columns. Supply `--observations rows|columns` for bare Matrix Market and NPZ input to PCA or LSI.
 
 The report includes a combined forward and adjoint residual norm for each component and Frobenius deviation of the Gram matrices from identity. Each right vector is oriented by its largest-magnitude loading. For degenerate singular subspaces, use a projector or principal-angle comparison because an orthonormal rotation is equally valid. On the local analytic tests, the expected values and reconstruction were within 1e-12. Workspace limits charge dense panels, projected solver buffers and wrapper working space, separate from resident sparse inputs and allocator overhead.
 

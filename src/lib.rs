@@ -16,6 +16,8 @@
 mod algebra;
 mod axes;
 pub use axes::{Orientation, observations_as_rows};
+#[cfg(feature = "linalg")]
+mod centering;
 pub mod dataset;
 #[cfg(feature = "linalg")]
 mod decomposition;
@@ -43,6 +45,8 @@ pub use kira_matrix_io::{
 pub use kira_matrix_io::{MatrixSlot, SparseLimits, market};
 
 pub use algebra::{Arithmetic, Elementwise, ProductLimits, elementwise, matvec, spgemm};
+#[cfg(feature = "linalg")]
+pub use centering::FeatureCenter;
 pub use dataset::{AnnotatedMatrix, AxisMetadata, MatrixLayer, MatrixState, MetadataColumn};
 #[cfg(feature = "linalg")]
 pub use decomposition::{PcaError, PcaResult, SvdOptions, TruncatedSvd, pca, truncated_svd};
