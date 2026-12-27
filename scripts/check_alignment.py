@@ -464,6 +464,34 @@ def check_join_measurement_schema(directory, suffix):
         assert output.read_bytes() == before
 
 
+def check_missing_float_annotations(directory, suffix):
+    left, right, output = (directory / (name + suffix) for name in ("nan-left", "nan-right", "nan-out"))
+    read = ad.read_h5ad if suffix == ".h5ad" else ad.read_zarr
+
+    def write(path, keys, values):
+        data = ad.AnnData(sparse.csr_matrix([[1, 4, 9]], dtype=np.int32))
+        data.var_names = keys
+        data.var["calibration"] = np.array(values, dtype=np.float32)
+        (data.write_h5ad if suffix == ".h5ad" else data.write_zarr)(path)
+
+    write(left, ["missing", "one-sided", "zero"], [np.nan, np.nan, -0.0])
+    write(right, ["zero", "one-sided", "missing"], [0.0, 2.5, np.nan])
+    command = [sys.argv[1], "vstack", "--input", left, "--right", right, "--join", "inner"]
+    strict = subprocess.run([*command, "--output", output, "--metadata-merge", "require-equal"],
+                            capture_output=True)
+    assert strict.returncode and b"one-sided" in strict.stderr, strict
+    subprocess.run([*command, "--output", output, "--metadata-merge", "allow-missing"],
+                         check=True, capture_output=True)
+    calibrated = read(output).var["calibration"].to_numpy()
+    assert calibrated.dtype == np.float32
+    np.testing.assert_array_equal(calibrated, [np.nan, 2.5, -0.0])
+    assert np.signbit(calibrated[2])
+    write(right, ["zero", "one-sided", "missing"], [4.0, 2.5, np.nan])
+    conflict = subprocess.run([*command, "--output", directory / ("nan-conflict" + suffix),
+                               "--metadata-merge", "allow-missing"], capture_output=True)
+    assert conflict.returncode and b'axis key "zero"' in conflict.stderr, conflict
+
+
 def check_streamed_join(directory, suffix):
     left, right, out = (directory / (name + suffix) for name in ("stream-left", "stream-right", "stream-out"))
     large = 2**53
@@ -498,5 +526,6 @@ if __name__ == "__main__":
             check_native_modalities(Path(tmp), suffix)
             check_joined_metadata(Path(tmp), suffix)
             check_join_measurement_schema(Path(tmp), suffix)
+            check_missing_float_annotations(Path(tmp), suffix)
             check_streamed_join(Path(tmp), suffix)
             print(suffix, "ordered, intersected, union and positional joins passed")

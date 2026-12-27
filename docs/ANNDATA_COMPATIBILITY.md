@@ -30,6 +30,12 @@ The writer copies the full file before changing the selected sparse arrays. It p
 
 The AnnData compatibility fixture includes ordered categoricals, nullable integers and booleans, nested `uns`, dense and structured embeddings, sparse graphs, independent layers and raw variables. It verifies byte-for-byte copying, CSR-to-CSC rewriting, a new layer, raw rewriting, dtype and zero preservation, and unchanged destination bytes after a failed edit.
 
+Floating-point axis annotations use NaN to represent missing values. Joins
+treat two missing values as equal. With compatible missing values permitted,
+a present value fills a missing annotation and two conflicting present values
+still cause an error. The output retains the floating-point width and writes
+a NaN where both inputs are missing.
+
 For local Zarr stores, see [AnnData Zarr compatibility](ZARR_COMPATIBILITY.md). For bounded scans over either format, see [out-of-core operations](OUT_OF_CORE.md).
 
 ## Whole-dataset conversion and axis selection
