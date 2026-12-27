@@ -34,6 +34,15 @@ where
             writeln!(stdout, "rows\t{}", shape.rows)?;
             writeln!(stdout, "columns\t{}", shape.cols)?;
             writeln!(stdout, "orientation\t{orientation}")?;
+            writeln!(
+                stdout,
+                "observations\t{}",
+                match (cli.observations, orientation.observations()) {
+                    (None, None) => "unspecified",
+                    _ if matches!(observations, Direction::Columns) => "columns",
+                    _ => "rows",
+                }
+            )?;
             writeln!(stdout, "layout\t{:?}", matrix.layout())?;
             writeln!(stdout, "dtype\t{:?}", T::DTYPE)?;
             writeln!(stdout, "index_bits\t{}", std::mem::size_of::<I>() * 8)?;

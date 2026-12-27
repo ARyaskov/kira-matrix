@@ -242,3 +242,34 @@ fn mixed_modalities_require_scope_and_have_independent_totals() {
         args.pop();
     }
 }
+
+#[test]
+fn automatic_mex_orientation_needs_both_sidecars() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("matrix.mtx");
+    fs::write(
+        &p,
+        "%%MatrixMarket matrix coordinate integer general\n2 1 2\n1 1 1\n2 1 3\n",
+    )
+    .unwrap();
+    let out = d.path().join("values.mtx");
+    let args = [
+        "normalize",
+        "--target-sum",
+        "100",
+        "--output",
+        out.to_str().unwrap(),
+    ];
+    assert!(String::from_utf8_lossy(&run(&p, &args).stderr).contains("--observations"));
+    fs::write(d.path().join("features.tsv"), "a\tA\nb\tB\n").unwrap();
+    fs::write(d.path().join("barcodes.tsv"), "cell\n").unwrap();
+    for input in [p.as_path(), d.path()] {
+        let result = run(input, &args);
+        assert!(result.status.success(), "{result:?}");
+        assert_eq!(run(&out, &["sum"]).stdout, b"100\n");
+        assert!(
+            String::from_utf8_lossy(&run(input, &["inspect"]).stdout)
+                .contains("observations\tcolumns")
+        );
+    }
+}

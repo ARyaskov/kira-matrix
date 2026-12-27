@@ -19,7 +19,7 @@ pub struct Cli {
     /// Maximum workers for compressed-axis sums and CSR panel products.
     #[arg(long, global = true, default_value = "1")]
     pub threads: std::num::NonZeroUsize,
-    /// Observation axis. Defaults to columns for KIRA and scio, rows otherwise.
+    /// Observation axis. Required for biological operations on unlabelled matrices.
     #[arg(long, global = true, value_enum)]
     pub observations: Option<Direction>,
     /// Maximum records per streamed numerical input, independent of output size.

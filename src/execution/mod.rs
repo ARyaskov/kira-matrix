@@ -94,6 +94,20 @@ pub(super) fn run(cli: &Cli, stdout: &mut impl Write) -> CliResult {
     kira_matrix::check_hardware()?;
     let input = cli.command.input();
     let format = match input.input_format {
+        #[cfg(feature = "kira")]
+        InputFormat::Auto if mex_bundle(&input.input) => {
+            if matches!(
+                cli.command,
+                Command::Normalize { .. }
+                    | Command::Tfidf { .. }
+                    | Command::Pca(_)
+                    | Command::Lsi { .. }
+            ) {
+                InputFormat::ScioF64
+            } else {
+                InputFormat::ScioU64
+            }
+        }
         InputFormat::Auto if input.input.extension().is_some_and(|ext| ext == "mtx") => {
             InputFormat::MatrixMarket
         }
@@ -130,6 +144,12 @@ pub(super) fn run(cli: &Cli, stdout: &mut impl Write) -> CliResult {
         requested => requested,
     };
 
+    if cli.command.needs_observations()
+        && cli.observations.is_none()
+        && matches!(format, InputFormat::MatrixMarket | InputFormat::ScipyNpz)
+    {
+        return Err("ambiguous observation axis: specify --observations rows or columns".into());
+    }
     if let Command::Vstack(stack) | Command::Hstack(stack) = &cli.command {
         if stack.left_state != stack.right_state {
             return Err("incompatible measurement states".into());
@@ -744,4 +764,31 @@ fn execute_expression(
         _ => return Err("expr.bin supports inspect, shape, validate and sum".into()),
     }
     Ok(())
+}
+
+#[cfg(feature = "kira")]
+fn mex_bundle(path: &Path) -> bool {
+    let (dir, prefix) = if path.is_dir() {
+        if !["matrix.mtx", "matrix.mtx.gz"]
+            .iter()
+            .any(|f| path.join(f).is_file())
+        {
+            return false;
+        }
+        (path, "")
+    } else {
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            return false;
+        };
+        let Some(prefix) = name.trim_end_matches(".gz").strip_suffix("matrix.mtx") else {
+            return false;
+        };
+        (path.parent().unwrap_or(Path::new(".")), prefix)
+    };
+    let has = |stem: &str| {
+        ["", ".gz"]
+            .iter()
+            .any(|suffix| dir.join(format!("{prefix}{stem}.tsv{suffix}")).is_file())
+    };
+    has("barcodes") && (has("features") || has("genes"))
 }
