@@ -95,33 +95,6 @@ impl<T: Value, I: Index, P: Index> MatrixLayer<T, I, P> {
         )
     }
 
-    /// Sums observations in supplied group order for count layers.
-    pub fn aggregate_rows(
-        &self,
-        groups: &[u64],
-        group_count: u64,
-    ) -> Result<MatrixLayer<T::Sum>, Error> {
-        self.require_count_state()?;
-        let masked = self.masked()?;
-        let (matrix, missing) = if masked.has_missing() {
-            masked
-                .group_rows(groups, group_count)?
-                .into_masked_matrix()?
-        } else {
-            (self.matrix.view().group_rows(groups, group_count)?, None)
-        };
-        let mut group_ids = crate::capacity(groups.len())?;
-        group_ids.extend_from_slice(groups);
-        self.transformed(
-            matrix,
-            LayerOperation::AggregateRows {
-                groups: group_ids,
-                group_count,
-            },
-            missing.map(Arc::new),
-        )
-    }
-
     fn transformed<U, J, Q>(
         &self,
         matrix: SparseMatrix<U, J, Q>,
@@ -184,7 +157,7 @@ impl<T: ExactCast, I: Index, P: Index> MatrixLayer<T, I, P> {
             .any(|value| !valid_in_state(value.numeric(), state))
         {
             return Err(Error::InvalidValue(match state {
-                MatrixState::Counts => "count layer requires nonnegative integer values",
+                MatrixState::Counts => "count layer requires nonnegative integers that fit u64",
                 MatrixState::FractionalCounts => {
                     "fractional count layer requires nonnegative values"
                 }
@@ -205,6 +178,86 @@ impl<T: ExactCast, I: Index, P: Index> MatrixLayer<T, I, P> {
         provenance: LayerProvenance,
     ) -> Result<Self, Error> {
         Self::new(matrix, provenance.source_state(), Some(provenance))
+    }
+
+    /// Groups declared integer counts in checked u64 arithmetic, regardless of
+    /// whether the source stores the exact integer values in a float dtype.
+    pub fn aggregate_counts_rows(
+        &self,
+        groups: &[u64],
+        group_count: u64,
+    ) -> Result<MatrixLayer<u64>, Error> {
+        if self.state != MatrixState::Counts {
+            return Err(Error::InvalidValue(
+                "operation requires declared integer counts",
+            ));
+        }
+        let masked = self.masked()?;
+        let convert = |value: T| u64::from_numeric(value.numeric());
+        let (matrix, missing) = if masked.has_missing() {
+            masked
+                .group_rows_map(groups, group_count, convert)?
+                .into_masked_matrix()?
+        } else {
+            (
+                self.matrix
+                    .view()
+                    .group_rows_map(groups, group_count, None, convert)?,
+                None,
+            )
+        };
+        self.aggregate_result(matrix, missing, groups, group_count)
+    }
+
+    /// Sums observations in supplied group order for count layers. Integer
+    /// counts are added exactly and the result must fit the widened output
+    /// type. Use `aggregate_counts_rows` to receive u64 directly.
+    pub fn aggregate_rows(
+        &self,
+        groups: &[u64],
+        group_count: u64,
+    ) -> Result<MatrixLayer<T::Sum>, Error>
+    where
+        T::Sum: ExactCast,
+    {
+        self.require_count_state()?;
+        if self.state == MatrixState::Counts && T::Sum::DTYPE != crate::DType::U64 {
+            let exact = self.aggregate_counts_rows(groups, group_count)?;
+            return Ok(MatrixLayer {
+                matrix: exact.matrix.view().cast::<T::Sum>()?,
+                state: exact.state,
+                provenance: exact.provenance,
+                missing: exact.missing,
+            });
+        }
+        let masked = self.masked()?;
+        let (matrix, missing) = if masked.has_missing() {
+            masked
+                .group_rows(groups, group_count)?
+                .into_masked_matrix()?
+        } else {
+            (self.matrix.view().group_rows(groups, group_count)?, None)
+        };
+        self.aggregate_result(matrix, missing, groups, group_count)
+    }
+
+    fn aggregate_result<U>(
+        &self,
+        matrix: SparseMatrix<U, u64>,
+        missing: Option<SparseMatrix<bool, u64>>,
+        groups: &[u64],
+        group_count: u64,
+    ) -> Result<MatrixLayer<U>, Error> {
+        let mut group_ids = crate::capacity(groups.len())?;
+        group_ids.extend_from_slice(groups);
+        self.transformed(
+            matrix,
+            LayerOperation::AggregateRows {
+                groups: group_ids,
+                group_count,
+            },
+            missing.map(Arc::new),
+        )
     }
 
     /// Normalizes each observation to the target sum for count layers.
@@ -243,10 +296,8 @@ impl<T: ExactCast, I: Index, P: Index> MatrixLayer<T, I, P> {
 
 fn valid_in_state(value: Numeric, state: MatrixState) -> bool {
     match (state, value) {
-        (MatrixState::Counts | MatrixState::FractionalCounts, Numeric::Integer(value)) => {
-            value >= 0
-        }
-        (MatrixState::Counts, Numeric::Float(value)) => value >= 0.0 && value.fract() == 0.0,
+        (MatrixState::Counts, value) => u64::from_numeric(value).is_ok(),
+        (MatrixState::FractionalCounts, Numeric::Integer(value)) => value >= 0,
         (MatrixState::FractionalCounts, Numeric::Float(value)) => value >= 0.0,
         (MatrixState::Binary, Numeric::Integer(value)) => matches!(value, 0 | 1),
         (MatrixState::Binary, Numeric::Float(value)) => value == 0.0 || value == 1.0,

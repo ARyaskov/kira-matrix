@@ -253,9 +253,6 @@ impl<T: ExactCast, I: Index, P: Index> AnnotatedMatrix<T, I, P> {
             layers: self.layers,
         })
     }
-}
-
-impl<T: Value, I: Index, P: Index> AnnotatedMatrix<T, I, P> {
     /// Aggregates the primary count layer with caller-provided group identities.
     /// Observation metadata and named layers have no group aggregation rule.
     /// Use each layer's masked view directly to retain per-coordinate coverage.
@@ -263,10 +260,25 @@ impl<T: Value, I: Index, P: Index> AnnotatedMatrix<T, I, P> {
         &self,
         groups: &[u64],
         group_metadata: AxisMetadata,
-    ) -> Result<AnnotatedMatrix<T::Sum>, Error> {
+    ) -> Result<AnnotatedMatrix<T::Sum>, Error>
+    where
+        T::Sum: ExactCast,
+    {
         let primary = self
             .primary
             .aggregate_rows(groups, group_metadata.ids.len() as u64)?;
+        AnnotatedMatrix::new(primary, group_metadata, self.var.clone(), None)
+    }
+
+    /// Aggregates the primary integer-count layer, returning exact u64 totals.
+    pub fn aggregate_primary_counts_rows(
+        &self,
+        groups: &[u64],
+        group_metadata: AxisMetadata,
+    ) -> Result<AnnotatedMatrix<u64>, Error> {
+        let primary = self
+            .primary
+            .aggregate_counts_rows(groups, group_metadata.ids.len() as u64)?;
         AnnotatedMatrix::new(primary, group_metadata, self.var.clone(), None)
     }
 }

@@ -504,19 +504,20 @@ impl<T: Value> Backing<'_, T> {
         )
     }
 
-    pub fn group(
+    pub fn group<U: Value>(
         &self,
         axis: Axis,
         groups: &[u64],
         group_count: u64,
         block: NonZeroUsize,
         max_entries: usize,
-    ) -> Result<SparseMatrix<T::Sum, u64>, BackedError> {
+        convert: impl Fn(T) -> Result<U, Error>,
+    ) -> Result<SparseMatrix<U, u64>, BackedError> {
         let (size, other) = axis.order(self.shape.rows, self.shape.cols);
         if groups.len() as u64 != size || groups.iter().any(|&id| id >= group_count) {
             return Err(Error::InvalidStructure("expected one valid group ID per row").into());
         }
-        let mut sums = HashMap::<(u64, u64), T::Sum>::new();
+        let mut sums = HashMap::<(u64, u64), U>::new();
         self.visit(
             0..self.layout.major_len(self.shape)?,
             block,
@@ -524,13 +525,13 @@ impl<T: Value> Backing<'_, T> {
                 let (major, minor) = axis.order(row, col);
                 let key = axis.order(groups[major as usize], minor);
                 if let Some(sum) = sums.get_mut(&key) {
-                    *sum = sum.add(value.widen())?;
+                    *sum = sum.add(convert(value)?)?;
                 } else if !value.is_zero() {
                     if sums.len() == max_entries {
                         return Err(Error::LimitExceeded("group accumulator entries").into());
                     }
                     sums.try_reserve(1).map_err(|_| Error::Allocation)?;
-                    sums.insert(key, value.widen());
+                    sums.insert(key, convert(value)?);
                 }
                 Ok(())
             },

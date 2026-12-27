@@ -69,9 +69,20 @@ pub fn masked_table(
     delimiter: char,
     max_entries: usize,
 ) -> Result<crate::AnnotatedMatrix<f64, u64>, Error> {
+    masked_table_typed(text, delimiter, max_entries, crate::MatrixState::General)
+}
+
+/// Parses measured tokens directly into the requested dtype.
+/// Integer-count text uses checked u64 parsing before conversion.
+pub fn masked_table_typed<T: crate::ExactCast + std::str::FromStr>(
+    text: &str,
+    delimiter: char,
+    max_entries: usize,
+    state: crate::MatrixState,
+) -> Result<crate::AnnotatedMatrix<T, u64>, Error> {
     use crate::{
         AnnotatedMatrix, AxisMetadata, CooMatrix, DuplicatePolicy, MatrixLayer, MatrixState,
-        ZeroPolicy,
+        Numeric, ZeroPolicy,
     };
     if !matches!(delimiter, '\t' | ',') || text.contains('"') {
         return Err(Error::InvalidStructure("expected plain TSV or CSV"));
@@ -103,10 +114,17 @@ pub fn masked_table(
             if field.is_empty() {
                 missing.push((row, col, true));
             } else {
-                let value = field
-                    .parse::<f64>()
-                    .map_err(|_| Error::InvalidValue("invalid dense measurement"))?;
-                if value != 0.0 {
+                let value = if state == MatrixState::Counts {
+                    let count = field
+                        .parse::<u64>()
+                        .map_err(|_| Error::InvalidValue("invalid integer count token"))?;
+                    T::from_numeric(Numeric::Integer(i128::from(count)))?
+                } else {
+                    field
+                        .parse::<T>()
+                        .map_err(|_| Error::InvalidValue("invalid dense measurement"))?
+                };
+                if !value.is_zero() {
                     values.push((row, col, value));
                 }
             }
@@ -127,7 +145,7 @@ pub fn masked_table(
         ZeroPolicy::Drop,
     )?;
     AnnotatedMatrix::new(
-        MatrixLayer::new(matrix, MatrixState::General, None)?,
+        MatrixLayer::new(matrix, state, None)?,
         AxisMetadata::new(cells, Default::default())?,
         AxisMetadata::new(features, Default::default())?,
         Some(mask),

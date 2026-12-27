@@ -117,19 +117,28 @@ pub(super) fn read(cli: &Cli, backend: Backend, stdout: &mut impl Write) -> CliR
             )?;
             let groups = &design.groups;
             let group_count = design.count;
-            let result = access!(
-                group_backed,
-                &input.input,
-                slot,
-                limits,
-                observations.into(),
-                groups,
-                group_count,
-                kira_matrix::ComputeLimits {
-                    block_entries: block,
-                    max_output_entries: cli.max_entries,
-                },
-            )
+            macro_rules! grouped {
+                ($method:ident) => {
+                    access!(
+                        $method,
+                        &input.input,
+                        slot,
+                        limits,
+                        observations.into(),
+                        groups,
+                        group_count,
+                        kira_matrix::ComputeLimits {
+                            block_entries: block,
+                            max_output_entries: cli.max_entries,
+                        },
+                    )
+                };
+            }
+            let result = if matches!(cli.input_state, Some(Scale::Counts)) {
+                grouped!(group_counts_backed)
+            } else {
+                grouped!(group_backed)
+            }
             .map_err(backed_error)?;
             save_backed_result(output, result, cli.max_segments)?;
             return design.write(stdout);

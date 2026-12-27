@@ -369,3 +369,35 @@ fn pseudobulk_aligns_distinct_donors_and_cell_types_by_barcode() {
         assert!(!run(d.path(), &args).status.success());
     }
 }
+
+#[test]
+fn declared_count_aggregation_is_exact_for_float_inputs() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("in.mtx");
+    let g = d.path().join("ids");
+    let o = d.path().join("out.mtx");
+    fs::write(
+        &p,
+        "%%MatrixMarket matrix coordinate real general\n2 1 2\n1 1 9007199254740992\n2 1 1\n",
+    )
+    .unwrap();
+    fs::write(&g, "0\n0\n").unwrap();
+    let result = run(
+        &p,
+        &[
+            "aggregate",
+            "--observations",
+            "rows",
+            "--input-state",
+            "counts",
+            "--groups",
+            g.to_str().unwrap(),
+            "--group-count",
+            "1",
+            "--output",
+            o.to_str().unwrap(),
+        ],
+    );
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(run(&o, &["sum"]).stdout, b"9007199254740993\n");
+}

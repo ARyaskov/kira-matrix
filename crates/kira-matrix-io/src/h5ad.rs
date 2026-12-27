@@ -316,8 +316,45 @@ pub fn group_backed(
                     group_count,
                     compute.block_entries,
                     compute.max_output_entries,
+                    |v| Ok(kira_matrix_core::Value::widen(v)),
                 )
                 .map(TypedSparseMatrix::$kind)
+        };
+    }
+    dispatch_sum_dtype!(dtype(&sparse.data)?, group)
+}
+
+/// Aggregate declared integer counts without any floating-point additions.
+pub fn group_counts_backed(
+    path: &Path,
+    slot: MatrixSlot<'_>,
+    limits: H5adLimits,
+    axis: Axis,
+    groups: &[u64],
+    group_count: u64,
+    compute: crate::ComputeLimits,
+) -> Result<TypedSparseMatrix, BackedError> {
+    if groups.len() > limits.max_segments || group_count > limits.max_segments as u64 {
+        return Err(Error::LimitExceeded("backed grouping axis length").into());
+    }
+    let sparse = open_sparse(path, slot, limits)?;
+    macro_rules! group {
+        ($type:ty, $kind:ident) => {
+            sparse
+                .backing::<$type>()
+                .group(
+                    axis,
+                    groups,
+                    group_count,
+                    compute.block_entries,
+                    compute.max_output_entries,
+                    |v| {
+                        <u64 as kira_matrix_core::ExactCast>::from_numeric(
+                            kira_matrix_core::ExactCast::numeric(v),
+                        )
+                    },
+                )
+                .map(TypedSparseMatrix::U64)
         };
     }
     dispatch_sum_dtype!(dtype(&sparse.data)?, group)

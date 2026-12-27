@@ -109,3 +109,63 @@ fn state_transitions_record_source_and_parameters_and_reject_reapplication() {
         },]
     );
 }
+
+#[test]
+fn integer_counts_in_float_storage_are_grouped_exactly_or_rejected() {
+    let large = 9_007_199_254_740_992_f64;
+    let counts = MatrixLayer::new(
+        matrix(vec![(0, 0, large), (1, 0, 1.0)]),
+        MatrixState::Counts,
+        None,
+    )
+    .unwrap();
+    let exact = counts.aggregate_counts_rows(&[0, 0], 1).unwrap();
+    assert_eq!(exact.state(), MatrixState::Counts);
+    assert_eq!(
+        exact.matrix().view().get(0, 0).unwrap(),
+        9_007_199_254_740_993
+    );
+    assert!(counts.aggregate_rows(&[0, 0], 1).is_err());
+
+    let masked = counts.with_missing(matrix(vec![(0, 0, true)])).unwrap();
+    let exact = masked.aggregate_counts_rows(&[0, 0], 1).unwrap();
+    assert_eq!(exact.masked().unwrap().get(0, 0).unwrap(), Some(1));
+    assert_eq!(
+        masked
+            .aggregate_rows(&[0, 0], 1)
+            .unwrap()
+            .matrix()
+            .view()
+            .get(0, 0)
+            .unwrap(),
+        1.0
+    );
+
+    let too_wide = MatrixLayer::new(
+        matrix(vec![(0, 0, 18_446_744_073_709_551_616.0_f64)]),
+        MatrixState::Counts,
+        None,
+    );
+    assert!(too_wide.is_err());
+}
+
+#[cfg(feature = "kira")]
+#[test]
+fn masked_table_count_parser_preserves_integer_tokens() {
+    use kira_matrix::integration::masked_table_typed;
+    let text = "gene\tcell-a\tcell-b\nG1\t9007199254740993\t\nG2\t0\t5\n";
+    let table = masked_table_typed::<u64>(text, '\t', 4, MatrixState::Counts).unwrap();
+    let view = table.masked_primary().unwrap();
+    assert_eq!(view.get(0, 0).unwrap(), Some(9_007_199_254_740_993));
+    assert_eq!(view.get(1, 0).unwrap(), None);
+    assert_eq!(view.get(0, 1).unwrap(), Some(0));
+    assert!(masked_table_typed::<f64>(text, '\t', 4, MatrixState::Counts).is_err());
+    let fractional = "gene\tcell-a\tcell-b\nG1\t0.25\t\n";
+    let table =
+        masked_table_typed::<f64>(fractional, '\t', 2, MatrixState::FractionalCounts).unwrap();
+    assert_eq!(
+        table.masked_primary().unwrap().get(0, 0).unwrap(),
+        Some(0.25)
+    );
+    assert!(masked_table_typed::<u64>(fractional, '\t', 2, MatrixState::Counts).is_err());
+}

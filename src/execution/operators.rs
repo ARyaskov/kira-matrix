@@ -243,6 +243,18 @@ where
             )?;
             let groups = &design.groups;
             let group_count = design.count;
+            if matches!(cli.input_state, Some(Scale::Counts)) {
+                let rows = kira_matrix::observations_as_rows(matrix, observations.into());
+                let exact = rows.group_rows_map(groups, group_count, None, |v| {
+                    u64::from_numeric(v.numeric())
+                })?;
+                save(
+                    output,
+                    kira_matrix::observations_as_rows(exact.view(), observations.into()),
+                    cli.max_segments,
+                )?;
+                return design.write(stdout);
+            }
             let grouped = match observations {
                 Direction::Rows => matrix.group_rows(groups, group_count)?,
                 Direction::Columns => matrix.group_columns(groups, group_count)?,

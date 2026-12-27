@@ -175,6 +175,15 @@ impl<'a, T: Value, I: Index, P: Index> MaskedMatrixView<'a, T, I, P> {
         groups: &[u64],
         group_count: u64,
     ) -> Result<GroupedMeasurementSums<T::Sum>, Error> {
+        self.group_rows_map(groups, group_count, |value| Ok(value.widen()))
+    }
+
+    pub(super) fn group_rows_map<U: Value>(
+        &self,
+        groups: &[u64],
+        group_count: u64,
+        convert: impl FnMut(T) -> Result<U, Error>,
+    ) -> Result<GroupedMeasurementSums<U>, Error> {
         let source = self.matrix.shape();
         if groups.len() as u64 != source.rows || groups.iter().any(|&group| group >= group_count) {
             return Err(Error::InvalidStructure(
@@ -190,7 +199,7 @@ impl<'a, T: Value, I: Index, P: Index> MaskedMatrixView<'a, T, I, P> {
         let mask = self.missing.filter(|mask| mask.data().contains(&true));
         let values = self
             .matrix
-            .group_rows_map(groups, group_count, mask, |value| Ok(value.widen()))?;
+            .group_rows_map(groups, group_count, mask, convert)?;
         let missing = if let Some(mask) = mask {
             mask.group_rows(groups, group_count)?
         } else {
