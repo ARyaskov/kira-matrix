@@ -1283,14 +1283,14 @@ where
                 stdout,
                 &result.decomposition,
                 Some(&result.explained_variance),
-                decomposition.vectors,
+                decomposition,
             )?;
         }
         #[cfg(feature = "linalg")]
         Command::Svd(decomposition) => {
             let matrix = oriented(matrix, observations);
             let result = kira_matrix::truncated_svd(&matrix, svd_options(decomposition))?;
-            write_decomposition(stdout, &result, None, decomposition.vectors)?;
+            write_decomposition(stdout, &result, None, decomposition)?;
         }
         #[cfg(feature = "linalg")]
         Command::Lsi {
@@ -1328,7 +1328,7 @@ where
             let tfidf = matrix.tfidf(*scale)?;
             let mut result = kira_matrix::truncated_svd(&tfidf.view(), options)?;
             result.managed_bytes += matrix_bytes;
-            write_decomposition(stdout, &result, None, decomposition.vectors)?;
+            write_decomposition(stdout, &result, None, decomposition)?;
         }
         Command::Log1p(output) => save(output, matrix.log1p()?.view(), cli.max_segments)?,
         Command::Sqrt(output) => save(output, matrix.sqrt()?.view(), cli.max_segments)?,
@@ -1719,8 +1719,12 @@ fn write_decomposition(
     output: &mut impl Write,
     result: &kira_matrix::TruncatedSvd,
     explained_variance: Option<&[f64]>,
-    vectors: bool,
+    options: &Decompose,
 ) -> CliResult {
+    if options.require_convergence && !result.converged {
+        return Err("decomposition did not meet the requested residual tolerance".into());
+    }
+    let vectors = options.vectors;
     writeln!(output, "converged\t{}", result.converged)?;
     writeln!(
         output,

@@ -263,6 +263,9 @@ pub struct Decompose {
     /// Include the left and right vector panels in the report.
     #[arg(long)]
     pub vectors: bool,
+    /// Fail before emitting any vectors if residuals exceed tolerance.
+    #[arg(long)]
+    pub require_convergence: bool,
 }
 
 #[derive(Args)]

@@ -116,3 +116,119 @@ fn tfidf_matches_formula_and_ignores_structural_zero() {
     }
     assert_eq!(normalized.view().indptr(), [0, 2, 3, 3]);
 }
+
+#[test]
+fn narrow_sketch_recovers_a_repeated_leading_subspace_across_seeds() {
+    // Each feature has a unit vector supported on its own pair of rows.
+    // Its entries sum to zero so PCA has the same analytic answer as SVD.
+    let cols = 32_u32;
+    let rows = 2 * cols + 1;
+    let expected = [15.0_f64, 15.0, 14.9];
+    let entries = (0..cols)
+        .flat_map(|col| {
+            let singular = expected
+                .get(col as usize)
+                .copied()
+                .unwrap_or_else(|| 12.0 - f64::from(col) / 4.0);
+            let value = singular / 2.0_f64.sqrt();
+            [(2 * col, col, value), (2 * col + 1, col, -value)]
+        })
+        .collect();
+    let input = matrix(Shape::new(rows.into(), cols.into()), entries);
+    let csc = input.view().to_layout::<u32, u64>(Layout::Csc).unwrap();
+    let sketch = SvdOptions {
+        rank: expected.len(),
+        oversampling: 5,
+        power_iterations: 38,
+        tolerance: 1e-7,
+        ..SvdOptions::default()
+    };
+    for seed in [0, 13, 97] {
+        let options = SvdOptions { seed, ..sketch };
+        for view in [input.view(), csc.view()] {
+            let pca = pca(view, options).unwrap();
+            let result = pca.decomposition;
+            assert!(result.converged, "{:?}", result.residual_norms);
+            assert!(result.orthogonality_error < 1e-10);
+            for (index, singular) in expected.into_iter().enumerate() {
+                assert!((result.singular_values[index] - singular).abs() < 1e-8);
+                assert!(
+                    (pca.explained_variance[index] - singular.powi(2) / f64::from(rows - 1)).abs()
+                        < 1e-8
+                );
+            }
+
+            // The projector onto the leading three feature axes is unique even
+            // when the basis of the repeated leading singular value can rotate.
+            let rank = options.rank;
+            for (i, left) in result.right.chunks_exact(rank).enumerate() {
+                for (j, right) in result.right.chunks_exact(rank).enumerate() {
+                    let observed = left.iter().zip(right).map(|(a, b)| a * b).sum::<f64>();
+                    let expected = f64::from(i == j && i < rank);
+                    assert!((observed - expected).abs() < 1e-7, "projector ({i}, {j})");
+                }
+            }
+        }
+    }
+
+    let unconverged = truncated_svd(
+        &input.view(),
+        SvdOptions {
+            oversampling: 0,
+            power_iterations: 0,
+            ..sketch
+        },
+    )
+    .unwrap();
+    assert!(!unconverged.converged);
+}
+
+#[test]
+fn require_convergence_rejects_cli_output_for_an_inadequate_sketch() {
+    use std::process::Command;
+
+    let scratch = tempfile::tempdir().unwrap();
+    let source = scratch.path().join("input.mtx");
+    std::fs::write(
+        &source,
+        "%%MatrixMarket matrix coordinate real general\n5 4 4\n1 1 8\n2 2 6\n3 3 4\n4 4 2\n",
+    )
+    .unwrap();
+    let invoke = |power_iterations: &str, require: bool| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_kira-matrix"));
+        cmd.arg("svd").arg("--input").arg(&source).args([
+            "--rank",
+            "1",
+            "--oversampling",
+            "0",
+            "--power-iterations",
+            power_iterations,
+        ]);
+        if require {
+            cmd.arg("--require-convergence");
+        }
+        cmd.output().unwrap()
+    };
+    let report = invoke("0", false);
+    assert!(report.status.success());
+    assert!(
+        String::from_utf8(report.stdout)
+            .unwrap()
+            .contains("converged\tfalse")
+    );
+    let rejected = invoke("0", true);
+    assert!(!rejected.status.success());
+    assert!(rejected.stdout.is_empty());
+    assert!(
+        String::from_utf8(rejected.stderr)
+            .unwrap()
+            .contains("residual tolerance")
+    );
+    let accepted = invoke("48", true);
+    assert!(accepted.status.success());
+    assert!(
+        String::from_utf8(accepted.stdout)
+            .unwrap()
+            .contains("converged\ttrue")
+    );
+}
