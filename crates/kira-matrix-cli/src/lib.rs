@@ -225,9 +225,18 @@ pub enum Command {
         #[command(flatten)]
         output: Output,
         #[arg(long)]
-        groups: PathBuf,
+        metadata: PathBuf,
+        /// Group columns from the metadata TSV, in output key order.
+        #[arg(long, value_delimiter = ',', default_value = "sample_id")]
+        group_by: Vec<String>,
+        /// Ordered barcode list for unlabelled matrices only.
         #[arg(long)]
-        group_count: u64,
+        cell_ids: Option<PathBuf>,
+        /// Use sample_id and barcode as a composite key (two TSV columns in cell IDs).
+        #[arg(long)]
+        sample_key: bool,
+        #[arg(skip)]
+        labels: std::cell::OnceCell<Vec<String>>,
     },
     /// Multiply a sparse matrix by a text vector.
     Matvec {

@@ -1,0 +1,121 @@
+//! Join metadata before reducing counts. Group IDs follow lexicographic key order.
+use super::*;
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+pub(super) struct Design {
+    pub groups: Vec<u64>,
+    pub count: u64,
+    table: String,
+}
+impl Design {
+    pub fn write(&self, writer: &mut impl Write) -> CliResult {
+        Ok(writer.write_all(self.table.as_bytes())?)
+    }
+}
+pub(super) fn resolve(cli: &Cli, n: u64) -> Result<Design, Box<dyn Error>> {
+    let Command::Pseudobulk {
+        metadata,
+        group_by,
+        cell_ids,
+        sample_key,
+        labels,
+        ..
+    } = &cli.command
+    else {
+        let Command::Aggregate {
+            groups,
+            group_count,
+            ..
+        } = &cli.command
+        else {
+            return Err("expected a grouping command".into());
+        };
+        if *group_count > cli.max_segments as u64 {
+            return Err("group count exceeds --max-segments".into());
+        }
+        return Ok(Design {
+            groups: read_lines(groups, n)?,
+            count: *group_count,
+            table: String::new(),
+        });
+    };
+    let ordered;
+    let ids = match (labels.get(), cell_ids) {
+        (Some(ids), None) => ids,
+        (None, Some(path)) => {
+            ordered = read_lines::<String>(path, n)?;
+            &ordered
+        }
+        _ => return Err("supply --cell-ids only for an unlabelled matrix".into()),
+    };
+    if ids.len() as u64 != n || ids.iter().any(|id| id.trim().is_empty()) {
+        return Err("invalid observation axis".into());
+    }
+    let mut lines = BufReader::new(File::open(metadata)?).lines();
+    let header = lines.next().ok_or("empty metadata")??;
+    let names: Vec<_> = header.split('\t').collect();
+    if names.iter().collect::<HashSet<_>>().len() != names.len()
+        || group_by.is_empty()
+        || group_by.iter().collect::<HashSet<_>>().len() != group_by.len()
+    {
+        return Err("ambiguous metadata columns".into());
+    }
+    let index = |key: &str| {
+        names
+            .iter()
+            .position(|&s| s == key)
+            .ok_or_else(|| format!("missing metadata column {key}"))
+    };
+    let barcode = index("barcode")?;
+    let sample = sample_key.then(|| index("sample_id")).transpose()?;
+    let columns = group_by
+        .iter()
+        .map(|name| index(name))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut by_id = HashMap::new();
+    let mut counts = BTreeMap::new();
+    for line in lines {
+        let line = line?;
+        let row: Vec<_> = line.split('\t').collect();
+        if row.len() != names.len()
+            || row[barcode].trim().is_empty()
+            || sample.is_some_and(|i| row[i].trim().is_empty())
+            || columns.iter().any(|&i| row[i].trim().is_empty())
+        {
+            return Err("invalid metadata row".into());
+        }
+        let id = match sample {
+            Some(i) => format!("{}\t{}", row[i], row[barcode]),
+            None => row[barcode].to_owned(),
+        };
+        let key = columns
+            .iter()
+            .map(|&i| row[i])
+            .collect::<Vec<_>>()
+            .join("\t");
+        *counts.entry(key.clone()).or_insert(0usize) += 1;
+        if by_id.insert(id, key).is_some() || by_id.len() as u64 > n {
+            return Err("duplicate or extra metadata key".into());
+        }
+    }
+    let mut table = format!("group_id\t{}\tn_cells\n", group_by.join("\t"));
+    let mut lookup = HashMap::new();
+    for (i, (key, count)) in counts.into_iter().enumerate() {
+        table.push_str(&format!("{i}\t{key}\t{count}\n"));
+        lookup.insert(key, i as u64);
+    }
+    let groups = ids
+        .iter()
+        .map(|id| {
+            by_id
+                .remove(id)
+                .map(|key| lookup[&key])
+                .ok_or_else(|| format!("missing or repeated observation {id}"))
+        })
+        .collect::<Result<_, _>>()?;
+    Ok(Design {
+        groups,
+        count: lookup.len() as u64,
+        table,
+    })
+}

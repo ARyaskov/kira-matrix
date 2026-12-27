@@ -304,7 +304,13 @@ fn pseudobulk_requires_compatible_counts_while_aggregate_is_generic() {
         "1",
     ];
     assert!(run(&p, &args).status.success());
+    let cells = d.path().join("cells.tsv");
+    fs::write(&cells, "cell1\n").unwrap();
+    fs::write(&groups, "barcode\tsample_id\ncell1\tA\n").unwrap();
     args[0] = "pseudobulk";
+    args[5] = "--metadata";
+    args[7] = "--cell-ids";
+    args[8] = cells.to_str().unwrap();
     assert!(!run(&p, &args).status.success());
     args.push("--input-state");
     for state in [
@@ -320,4 +326,46 @@ fn pseudobulk_requires_compatible_counts_while_aggregate_is_generic() {
     }
     args.extend(["fractional-counts", "--measurement-unit", "umi"]);
     assert!(!run(&p, &args).status.success());
+}
+
+#[test]
+fn pseudobulk_aligns_distinct_donors_and_cell_types_by_barcode() {
+    let d = tempfile::tempdir().unwrap();
+    fs::write(
+        d.path().join("matrix.mtx"),
+        "%%MatrixMarket matrix coordinate integer general\n1 3 3\n1 1 3\n1 2 100\n1 3 4\n",
+    )
+    .unwrap();
+    fs::write(d.path().join("features.tsv"), "g\tG\n").unwrap();
+    fs::write(d.path().join("barcodes.tsv"), "B\nA\nC\n").unwrap();
+    let m = d.path().join("cells.tsv");
+    let out = d.path().join("out.mtx");
+    let args = [
+        "pseudobulk",
+        "--input-state",
+        "counts",
+        "--metadata",
+        m.to_str().unwrap(),
+        "--group-by",
+        "sample_id,type",
+        "--output",
+        out.to_str().unwrap(),
+    ];
+    let header = "barcode\tsample_id\ttype\n";
+    fs::write(&m, format!("{header}C\td1\tT\nA\td2\tB\nB\td1\tT\n")).unwrap();
+    let result = run(d.path(), &args);
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(
+        result.stdout,
+        b"group_id\tsample_id\ttype\tn_cells\n0\td1\tT\t2\n1\td2\tB\t1\n"
+    );
+    assert_eq!(run(&out, &["sum", "--axis", "columns"]).stdout, b"7\n100\n");
+    for invalid in ["A", "D"] {
+        fs::write(
+            &m,
+            format!("{header}C\td1\tT\nA\td2\tB\n{invalid}\td1\tT\n"),
+        )
+        .unwrap();
+        assert!(!run(d.path(), &args).status.success());
+    }
 }

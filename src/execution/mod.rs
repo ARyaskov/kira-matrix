@@ -85,6 +85,7 @@ macro_rules! with_matrix {
 mod annotated;
 #[cfg(any(feature = "hdf5", feature = "zarr"))]
 use annotated::transfer_anndata;
+mod grouping;
 mod operators;
 use operators::execute;
 mod output;
@@ -538,6 +539,12 @@ pub(super) fn run(cli: &Cli, stdout: &mut impl Write) -> CliResult {
                             validate_values(cli,data.matrix.values())?; let values = kira_matrix::integration::normalize_modalities(scio(&data.matrix)?,types,*target_sum)?;
                             return save(output,values.view(),cli.max_segments);
                         }
+                    }
+                    if let Command::Pseudobulk{labels,..}=&cli.command {
+                        if matches!(cli.observations,Some(Direction::Rows)) || data.metadata.report.synthesized_barcodes!=0 {
+                            return Err("pseudobulk requires real cell barcodes on columns".into());
+                        }
+                        labels.set(data.metadata.barcodes.clone()).map_err(|_|"duplicate axis assignment")?;
                     }
                     let labels = match cli.command {
                         Command::Var(_) if input.symbols => Some(&data.metadata.gene_symbols),

@@ -235,29 +235,20 @@ where
         }
         Command::Log1p(output) => save(output, matrix.log1p()?.view(), cli.max_segments)?,
         Command::Sqrt(output) => save(output, matrix.sqrt()?.view(), cli.max_segments)?,
-        Command::Pseudobulk {
-            output,
-            groups,
-            group_count,
-        }
-        | Command::Aggregate {
-            output,
-            groups,
-            group_count,
-        } => {
+        Command::Pseudobulk { output, .. } | Command::Aggregate { output, .. } => {
             check_axis_length(shape, observations, cli.max_segments)?;
-            if *group_count > cli.max_segments as u64 {
-                return Err("group count exceeds --max-segments".into());
-            }
-            let groups = read_lines::<u64>(
-                groups,
+            let design = grouping::resolve(
+                cli,
                 Axis::from(observations).order(shape.rows, shape.cols).0,
             )?;
+            let groups = &design.groups;
+            let group_count = design.count;
             let grouped = match observations {
-                Direction::Rows => matrix.group_rows(&groups, *group_count)?,
-                Direction::Columns => matrix.group_columns(&groups, *group_count)?,
+                Direction::Rows => matrix.group_rows(groups, group_count)?,
+                Direction::Columns => matrix.group_columns(groups, group_count)?,
             };
             save(output, grouped.view(), cli.max_segments)?;
+            design.write(stdout)?;
         }
         Command::Add(binary) | Command::Subtract(binary) | Command::Multiply(binary) => {
             let op = match cli.command {

@@ -35,6 +35,23 @@ pub(super) fn read(cli: &Cli, backend: Backend, stdout: &mut impl Write) -> CliR
         return Ok(());
     }
     let slot = anndata_slot(input.layer.as_deref());
+    if let Command::Pseudobulk { labels, .. } = &cli.command {
+        if matches!(cli.observations, Some(Direction::Columns)) {
+            return Err("AnnData pseudobulk requires observations on rows".into());
+        }
+        labels
+            .set(
+                access!(
+                    axis_labels,
+                    &input.input,
+                    slot,
+                    Axis::Rows,
+                    cli.max_segments
+                )
+                .map_err(backed_error)?,
+            )
+            .map_err(|_| "duplicate axis assignment")?;
+    }
     if matches!(cli.command, Command::Obs(_) | Command::Var(_)) {
         let axis = if matches!(cli.command, Command::Obs(_)) {
             Axis::Rows
@@ -89,42 +106,33 @@ pub(super) fn read(cli: &Cli, backend: Backend, stdout: &mut impl Write) -> CliR
                 .map_err(backed_error)?;
             return save_backed_result(output, result, cli.max_segments);
         }
-        if let Command::Pseudobulk {
-            output,
-            groups,
-            group_count,
-        }
-        | Command::Aggregate {
-            output,
-            groups,
-            group_count,
-        } = &cli.command
+        if let Command::Pseudobulk { output, .. } | Command::Aggregate { output, .. } = &cli.command
         {
             let shape = access!(sparse_shape, &input.input, slot, limits).map_err(backed_error)?;
             let observations = cli.observations.unwrap_or(Direction::Rows);
             check_axis_length(shape, observations, cli.max_segments)?;
-            if *group_count > cli.max_segments as u64 {
-                return Err("group count exceeds --max-segments".into());
-            }
-            let groups = read_lines::<u64>(
-                groups,
+            let design = grouping::resolve(
+                cli,
                 Axis::from(observations).order(shape.rows, shape.cols).0,
             )?;
+            let groups = &design.groups;
+            let group_count = design.count;
             let result = access!(
                 group_backed,
                 &input.input,
                 slot,
                 limits,
                 observations.into(),
-                &groups,
-                *group_count,
+                groups,
+                group_count,
                 kira_matrix::ComputeLimits {
                     block_entries: block,
                     max_output_entries: cli.max_entries,
                 },
             )
             .map_err(backed_error)?;
-            return save_backed_result(output, result, cli.max_segments);
+            save_backed_result(output, result, cli.max_segments)?;
+            return design.write(stdout);
         }
         if let Command::Spmm {
             right,
