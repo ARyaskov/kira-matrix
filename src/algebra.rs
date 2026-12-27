@@ -1,8 +1,10 @@
 use std::{cmp::Ordering, collections::HashMap};
 
+use kira_matrix_core::support::CompensatedSum;
+
 use crate::{
-    Error, Index, Layout, Shape, SparseMatrix, SparseView, Value, ZeroPolicy, capacity,
-    check_hardware, filled,
+    AccumulationMode, Error, Index, Layout, Shape, SparseMatrix, SparseView, Value, ZeroPolicy,
+    capacity, check_hardware, filled,
 };
 
 /// Checked multiplication and subtraction for arithmetic values.
@@ -176,7 +178,6 @@ where
         return Err(Error::InvalidValue("nonfinite dense input"));
     }
     let rows = usize::try_from(matrix.shape().rows).map_err(|_| Error::Overflow("row count"))?;
-    use kira_matrix_core::support::CompensatedSum;
     let mut output = filled(rows, CompensatedSum::<T::Sum>::default())?;
     for (row, col, value) in matrix.entries() {
         let sum = &mut output[row as usize];
@@ -210,6 +211,24 @@ where
     J: Index,
     Q: Index,
 {
+    spgemm_with_mode(left, right, limits, AccumulationMode::default())
+}
+
+pub fn spgemm_with_mode<T, R, I, P, J, Q>(
+    left: SparseView<'_, T, I, P>,
+    right: SparseView<'_, R, J, Q>,
+    limits: ProductLimits,
+    mode: AccumulationMode,
+) -> Result<SparseMatrix<T::Sum, J>, Error>
+where
+    T: Value,
+    R: Value<Sum = T::Sum>,
+    T::Sum: Arithmetic,
+    I: Index,
+    P: Index,
+    J: Index,
+    Q: Index,
+{
     check_hardware()?;
     if left.shape().cols != right.shape().rows {
         return Err(Error::ShapeMismatch {
@@ -226,7 +245,7 @@ where
     let mut indices = Vec::new();
     let mut values = Vec::new();
     let mut products = 0_u64;
-    let mut candidates = HashMap::<J, T::Sum>::new();
+    let mut candidates = HashMap::<J, CompensatedSum<T::Sum>>::new();
     let mut row_values = Vec::new();
     offsets.push(0);
     for row in 0..left.indptr().len() - 1 {
@@ -249,20 +268,27 @@ where
                 products += 1;
                 let product = a.multiply(b.widen())?;
                 if let Some(sum) = candidates.get_mut(&col) {
-                    *sum = sum.add(product)?;
+                    sum.push_with(product, mode)?;
                 } else {
                     if candidates.len() == limits.row_candidates {
                         return Err(Error::LimitExceeded("row candidates"));
                     }
                     candidates.try_reserve(1).map_err(|_| Error::Allocation)?;
-                    candidates.insert(col, product);
+                    let mut sum = CompensatedSum::default();
+                    sum.push_with(product, mode)?;
+                    candidates.insert(col, sum);
                 }
             }
         }
         row_values
             .try_reserve(candidates.len())
             .map_err(|_| Error::Allocation)?;
-        row_values.extend(candidates.drain().filter(|(_, value)| !value.is_zero()));
+        for (col, sum) in candidates.drain() {
+            let value = sum.finish()?;
+            if !value.is_zero() {
+                row_values.push((col, value));
+            }
+        }
         if row_values.len() > limits.output_entries - values.len() {
             return Err(Error::LimitExceeded("product output entries"));
         }

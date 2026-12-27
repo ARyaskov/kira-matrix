@@ -1,4 +1,6 @@
-use crate::{Axis, Error, Index, SparseView, Value, filled};
+use crate::{
+    AccumulationMode, Axis, Error, Index, SparseView, Value, filled, reductions::CompensatedSum,
+};
 
 /// Converts a stored value to f64 only when exactly representable.
 pub trait ExactFloat: Value {
@@ -186,7 +188,7 @@ impl<T: ExactFloat, I: Index, P: Index> SparseView<'_, T, I, P> {
     /// Scales each nonnegative row to a target sum, preserving empty rows.
     /// Returned f64 results may be rounded by normalization arithmetic.
     pub fn normalize_rows(self, target: f64) -> Result<crate::SparseMatrix<f64, u64>, Error> {
-        self.normalize(Axis::Rows, target)
+        self.normalize(Axis::Rows, target, AccumulationMode::default())
     }
 
     /// Scales each nonnegative row or column to a target sum. Keeps the
@@ -196,13 +198,23 @@ impl<T: ExactFloat, I: Index, P: Index> SparseView<'_, T, I, P> {
         axis: Axis,
         target: f64,
     ) -> Result<crate::SparseMatrix<f64, I, P>, Error> {
-        self.normalize(axis, target)
+        self.normalize_on_axis_with_mode(axis, target, AccumulationMode::default())
+    }
+
+    pub fn normalize_on_axis_with_mode(
+        self,
+        axis: Axis,
+        target: f64,
+        mode: AccumulationMode,
+    ) -> Result<crate::SparseMatrix<f64, I, P>, Error> {
+        self.normalize(axis, target, mode)
     }
 
     fn normalize<J: Index, Q: Index>(
         self,
         axis: Axis,
         target: f64,
+        mode: AccumulationMode,
     ) -> Result<crate::SparseMatrix<f64, J, Q>, Error> {
         if !target.is_finite() || target <= 0.0 {
             return Err(Error::InvalidValue(
@@ -211,7 +223,7 @@ impl<T: ExactFloat, I: Index, P: Index> SparseView<'_, T, I, P> {
         }
         let (length, _) = axis.order(self.shape().rows, self.shape().cols);
         let length = usize::try_from(length).map_err(|_| Error::Overflow("normalization axis"))?;
-        let mut sums = filled(length, 0.0_f64)?;
+        let mut sums = filled(length, CompensatedSum::<f64>::default())?;
         for (row, col, value) in self.entries() {
             let value = value.exact_f64()?;
             if value < 0.0 {
@@ -221,8 +233,12 @@ impl<T: ExactFloat, I: Index, P: Index> SparseView<'_, T, I, P> {
             }
             let (label, _) = axis.order(row, col);
             let sum = &mut sums[label as usize];
-            *sum = sum.add(value)?;
+            sum.push_with(value, mode)?;
         }
+        let sums = sums
+            .into_iter()
+            .map(CompensatedSum::finish)
+            .collect::<Result<Vec<_>, _>>()?;
         self.map_coordinates(crate::ZeroPolicy::Keep, |row, col, value| {
             let (label, _) = axis.order(row, col);
             let total = sums[label as usize];
@@ -237,17 +253,26 @@ impl<T: ExactFloat, I: Index, P: Index> SparseView<'_, T, I, P> {
     /// Computes KIRA's native smoothed TF-IDF, with observations on rows.
     /// Formula: scale * (x / row_sum) * (1 + ln((1 + rows) / (1 + df))).
     pub fn tfidf(self, scale: f64) -> Result<crate::SparseMatrix<f64, u64>, Error> {
-        self.tfidf_with_indices(scale)
+        self.tfidf_with_mode(scale, AccumulationMode::default())
+    }
+
+    pub fn tfidf_with_mode(
+        self,
+        scale: f64,
+        mode: AccumulationMode,
+    ) -> Result<crate::SparseMatrix<f64, u64>, Error> {
+        self.tfidf_with_indices(scale, mode)
     }
 
     /// Computes native TF-IDF and keeps the input index and offset widths.
     pub fn tfidf_compact(self, scale: f64) -> Result<crate::SparseMatrix<f64, I, P>, Error> {
-        self.tfidf_with_indices(scale)
+        self.tfidf_with_indices(scale, AccumulationMode::default())
     }
 
     fn tfidf_with_indices<J: Index, Q: Index>(
         self,
         scale: f64,
+        mode: AccumulationMode,
     ) -> Result<crate::SparseMatrix<f64, J, Q>, Error> {
         if !scale.is_finite() || scale <= 0.0 {
             return Err(Error::InvalidValue(
@@ -257,16 +282,20 @@ impl<T: ExactFloat, I: Index, P: Index> SparseView<'_, T, I, P> {
         let shape = self.shape();
         let rows = usize::try_from(shape.rows).map_err(|_| Error::Overflow("TF-IDF rows"))?;
         let cols = usize::try_from(shape.cols).map_err(|_| Error::Overflow("TF-IDF columns"))?;
-        let mut sums = filled(rows, 0.0_f64)?;
+        let mut sums = filled(rows, CompensatedSum::<f64>::default())?;
         let mut frequencies = filled(cols, 0_u64)?;
         for (row, col, value) in self.entries() {
             let value = value.exact_f64()?;
             if value < 0.0 {
                 return Err(Error::InvalidValue("TF-IDF requires nonnegative values"));
             }
-            sums[row as usize] = sums[row as usize].add(value)?;
+            sums[row as usize].push_with(value, mode)?;
             frequencies[col as usize] += u64::from(value > 0.0);
         }
+        let sums = sums
+            .into_iter()
+            .map(CompensatedSum::finish)
+            .collect::<Result<Vec<_>, _>>()?;
         let mut idf = crate::capacity(cols)?;
         idf.extend(
             frequencies

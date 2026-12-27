@@ -20,8 +20,8 @@ pub use matrix::{
 pub use number::{DType, Index, Value};
 pub use operations::{Axis, concatenate};
 pub use pipeline::{Transform, TransformPlan};
-pub use reductions::WideSum;
-pub use spmm::{spmm, spmm_parallel};
+pub use reductions::{AccumulationMode, WideSum};
+pub use spmm::{spmm, spmm_parallel, spmm_parallel_with_mode, spmm_with_mode};
 pub use statistics::{ExactFloat, Moments};
 
 #[doc(hidden)]

@@ -2,7 +2,10 @@
 
 use std::{collections::HashMap, io::Write, num::NonZeroUsize, ops::Range};
 
-use kira_matrix_core::support::{ReductionVector, WideAccumulator};
+use kira_matrix_core::{
+    AccumulationMode,
+    support::{CompensatedSum, ReductionVector, RowKernel, WideAccumulator},
+};
 
 use crate::{
     Axis, CooMatrix, DuplicatePolicy, Error, ExactCast, Layout, Numeric, Shape, SparseMatrix,
@@ -258,7 +261,7 @@ impl<T: Value> Backing<'_, T> {
         if rows > max_axis {
             return Err(Error::LimitExceeded("backed normalization axis").into());
         }
-        let mut totals = filled(rows, 0.0)?;
+        let mut totals = filled(rows, CompensatedSum::<f64>::default())?;
         let major = self.layout.major_len(self.shape)?;
         self.visit(0..major, block, |row, col, value| {
             let value = value.exact_f64()?;
@@ -268,9 +271,13 @@ impl<T: Value> Backing<'_, T> {
                 );
             }
             let total = &mut totals[axis.order(row, col).0 as usize];
-            *total = Value::add(*total, value)?;
+            total.push(value)?;
             Ok(())
         })?;
+        let totals = totals
+            .into_iter()
+            .map(CompensatedSum::finish)
+            .collect::<Result<Vec<_>, _>>()?;
         writeln!(output, "%%MatrixMarket matrix coordinate real general")?;
         writeln!(
             output,
@@ -556,7 +563,7 @@ impl<T: Value> Backing<'_, T> {
         if groups.len() as u64 != size || groups.iter().any(|&id| id >= group_count) {
             return Err(Error::InvalidStructure("expected one valid group ID per row").into());
         }
-        let mut sums = HashMap::<(u64, u64), U>::new();
+        let mut sums = HashMap::<(u64, u64), CompensatedSum<U>>::new();
         self.visit(
             0..self.layout.major_len(self.shape)?,
             block,
@@ -564,22 +571,26 @@ impl<T: Value> Backing<'_, T> {
                 let (major, minor) = axis.order(row, col);
                 let key = axis.order(groups[major as usize], minor);
                 if let Some(sum) = sums.get_mut(&key) {
-                    *sum = sum.add(convert(value)?)?;
+                    sum.push(convert(value)?)?;
                 } else if !value.is_zero() {
                     if sums.len() == max_entries {
                         return Err(Error::LimitExceeded("group accumulator entries").into());
                     }
                     sums.try_reserve(1).map_err(|_| Error::Allocation)?;
-                    sums.insert(key, convert(value)?);
+                    let mut sum = CompensatedSum::default();
+                    sum.push(convert(value)?)?;
+                    sums.insert(key, sum);
                 }
                 Ok(())
             },
         )?;
         let mut entries = crate::capacity(sums.len())?;
-        entries.extend(
-            sums.into_iter()
-                .filter_map(|((row, col), value)| (!value.is_zero()).then_some((row, col, value))),
-        );
+        for ((row, col), sum) in sums {
+            let value = sum.finish()?;
+            if !value.is_zero() {
+                entries.push((row, col, value));
+            }
+        }
         let (rows, cols) = axis.order(group_count, other);
         Ok(CooMatrix::new(Shape::new(rows, cols), entries)?.compress(
             if axis == Axis::Rows {
@@ -602,7 +613,29 @@ impl<T: Value> Backing<'_, T> {
     where
         T: ExactCast,
     {
-        let kernel = kira_matrix_core::support::RowKernel::new()?;
+        self.spmm_with_mode(
+            right,
+            columns,
+            block,
+            max_entries,
+            AccumulationMode::default(),
+        )
+    }
+
+    /// Compensated products use one extra dense row for CSR and one extra
+    /// output-sized buffer for CSC. Block boundaries preserve addition order.
+    pub fn spmm_with_mode(
+        &self,
+        right: &[f64],
+        columns: usize,
+        block: NonZeroUsize,
+        max_entries: usize,
+        mode: AccumulationMode,
+    ) -> Result<Vec<f64>, BackedError>
+    where
+        T: ExactCast,
+    {
+        let kernel = RowKernel::new()?;
         let length = (self.shape.rows as u128) * (columns as u128);
         if length > max_entries as u128 {
             return Err(Error::LimitExceeded("dense product output entries").into());
@@ -616,25 +649,56 @@ impl<T: Value> Backing<'_, T> {
             return Err(Error::InvalidValue("nonfinite dense input").into());
         }
         let mut output = filled(length as usize, 0.0)?;
-        if columns == 0 {
+        if output.is_empty() {
             return Ok(output);
         }
+        let rolling = self.layout == Layout::Csr && mode != AccumulationMode::Fast;
+        let mut corrections = filled(
+            match (mode, rolling) {
+                (AccumulationMode::Fast, _) => 0,
+                (_, true) => columns,
+                (_, false) => output.len(),
+            },
+            0.0,
+        )?;
+        let mut previous_row: Option<usize> = None;
         self.visit(
             0..self.layout.major_len(self.shape)?,
             block,
             |row, col, value| {
                 let row = row as usize * columns;
                 let col = col as usize * columns;
-                kernel.add_scaled(
+                if rolling && previous_row != Some(row) {
+                    if let Some(previous) = previous_row {
+                        RowKernel::finish_accumulation(
+                            &mut output[previous..previous + columns],
+                            &corrections,
+                        )?;
+                    }
+                    corrections.fill(0.0);
+                    previous_row = Some(row);
+                }
+                let correction_row = if rolling || corrections.is_empty() {
+                    &mut corrections[..]
+                } else {
+                    &mut corrections[row..row + columns]
+                };
+                kernel.accumulate_scaled(
                     &mut output[row..row + columns],
+                    correction_row,
                     &right[col..col + columns],
                     value.exact_f64()?,
-                );
+                )?;
                 Ok(())
             },
         )?;
-        if output.iter().any(|value| !value.is_finite()) {
-            return Err(Error::Overflow("dense product arithmetic").into());
+        if let Some(previous) = previous_row {
+            RowKernel::finish_accumulation(
+                &mut output[previous..previous + columns],
+                &corrections,
+            )?;
+        } else if !rolling {
+            RowKernel::finish_accumulation(&mut output, &corrections)?;
         }
         Ok(output)
     }
@@ -813,5 +877,42 @@ mod tests {
         let mut duplicate = keys;
         duplicate[2] = duplicate[1];
         assert!(make(duplicate).sum(None, block, 10).is_err());
+    }
+}
+
+#[cfg(test)]
+mod accumulation_tests {
+    use super::*;
+
+    #[test]
+    fn backed_products_keep_compensation_between_blocks() {
+        let shape = Shape::new(3, 3);
+        let coordinates = vec![(0_u64, 0, 1e16), (0, 1, 1.0), (0, 2, -1e16), (2, 2, 7.0)];
+        for layout in [Layout::Csr, Layout::Csc] {
+            let matrix = CooMatrix::new(shape, coordinates.clone())
+                .unwrap()
+                .compress(layout, DuplicatePolicy::Reject, ZeroPolicy::Drop)
+                .unwrap();
+            let view = matrix.view();
+            let store = Backing {
+                shape,
+                layout,
+                stored: view.nnz(),
+                offsets: Box::new(|range| Ok(view.indptr()[range].to_vec())),
+                indices: Box::new(|range| Ok(view.indices()[range].to_vec())),
+                values: Box::new(|range| Ok(view.data()[range].to_vec())),
+            };
+            for size in [1, 2, 4] {
+                let block = NonZeroUsize::new(size).unwrap();
+                assert_eq!(
+                    store.spmm(&[1.0, 1.0, 1.0], 1, block, 3).unwrap(),
+                    [1.0, 0.0, 7.0]
+                );
+                let grouped = store
+                    .group(Axis::Columns, &[0, 0, 0], 1, block, 3, Ok)
+                    .unwrap();
+                assert_eq!(grouped.view().get(0, 0).unwrap(), 1.0);
+            }
+        }
     }
 }

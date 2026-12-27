@@ -1,8 +1,8 @@
-use kira_matrix_core::support::Running;
+use kira_matrix_core::support::{CompensatedSum, Running};
 
 use crate::{
-    Axis, CooMatrix, DuplicatePolicy, Error, ExactFloat, Index, Layout, Moments, Shape,
-    SparseMatrix, SparseView, Value, ZeroPolicy,
+    AccumulationMode, Axis, CooMatrix, DuplicatePolicy, Error, ExactFloat, Index, Layout, Moments,
+    Shape, SparseMatrix, SparseView, Value, ZeroPolicy,
 };
 
 /// A sparse matrix with a separate mask where true marks a missing measurement.
@@ -247,19 +247,25 @@ impl<'a, T: Value, I: Index, P: Index> MaskedMatrixView<'a, T, I, P> {
 
     /// Sums every axis segment. An entirely missing or empty segment has no sum.
     pub fn sums(&self, axis: Axis) -> Result<Vec<Option<T::Sum>>, Error> {
+        self.sums_with_mode(axis, AccumulationMode::default())
+    }
+
+    pub fn sums_with_mode(
+        &self,
+        axis: Axis,
+        mode: AccumulationMode,
+    ) -> Result<Vec<Option<T::Sum>>, Error> {
         let counts = self.observed_counts(axis)?;
-        let mut sums = crate::filled(counts.len(), T::Sum::default())?;
+        let mut sums = crate::filled(counts.len(), CompensatedSum::<T::Sum>::default())?;
         self.visit_observed(|row, col, value| {
             let (position, _) = axis.order(row, col);
             let sum = &mut sums[position as usize];
-            *sum = sum.add(value.widen())?;
-            Ok(())
+            sum.push_with(value.widen(), mode)
         })?;
-        Ok(sums
-            .into_iter()
+        sums.into_iter()
             .zip(counts)
-            .map(|(sum, count)| (count != 0).then_some(sum))
-            .collect())
+            .map(|(sum, count)| sum.finish().map(|sum| (count != 0).then_some(sum)))
+            .collect()
     }
 
     /// Fraction of observed positions that have a mathematically nonzero value.
@@ -284,13 +290,32 @@ impl<'a, T: Value, I: Index, P: Index> MaskedMatrixView<'a, T, I, P> {
         groups: &[u64],
         group_count: u64,
     ) -> Result<GroupedMeasurementSums<T::Sum>, Error> {
-        self.group_rows_map(groups, group_count, |value| Ok(value.widen()))
+        self.group_rows_with_mode(groups, group_count, AccumulationMode::default())
+    }
+
+    pub fn group_rows_with_mode(
+        &self,
+        groups: &[u64],
+        group_count: u64,
+        mode: AccumulationMode,
+    ) -> Result<GroupedMeasurementSums<T::Sum>, Error> {
+        self.group_rows_map_with_mode(groups, group_count, mode, |value| Ok(value.widen()))
     }
 
     pub(super) fn group_rows_map<U: Value>(
         &self,
         groups: &[u64],
         group_count: u64,
+        convert: impl FnMut(T) -> Result<U, Error>,
+    ) -> Result<GroupedMeasurementSums<U>, Error> {
+        self.group_rows_map_with_mode(groups, group_count, AccumulationMode::default(), convert)
+    }
+
+    fn group_rows_map_with_mode<U: Value>(
+        &self,
+        groups: &[u64],
+        group_count: u64,
+        mode: AccumulationMode,
         convert: impl FnMut(T) -> Result<U, Error>,
     ) -> Result<GroupedMeasurementSums<U>, Error> {
         let source = self.matrix.shape();
@@ -309,9 +334,9 @@ impl<'a, T: Value, I: Index, P: Index> MaskedMatrixView<'a, T, I, P> {
         }
         let grouped_shape = Shape::new(group_count, source.cols);
         let mask = self.missing.filter(|mask| mask.data().contains(&true));
-        let values = self
-            .matrix
-            .group_rows_map(groups, group_count, mask, convert)?;
+        let values =
+            self.matrix
+                .group_rows_map_with_mode(groups, group_count, mask, mode, convert)?;
         let missing = if let Some(coverage) = self.coverage {
             coverage.missing.view().group_rows(groups, group_count)?
         } else if let Some(mask) = mask {
@@ -413,7 +438,13 @@ impl<T: ExactFloat, I: Index, P: Index> MaskedMatrixView<'_, T, I, P> {
             ));
         }
         let rows = usize::try_from(shape.rows).map_err(|_| Error::Overflow("row count"))?;
-        let mut totals = crate::filled(rows, (0.0_f64, 0.0_f64))?;
+        let mut totals = crate::filled(
+            rows,
+            (
+                CompensatedSum::<f64>::default(),
+                CompensatedSum::<f64>::default(),
+            ),
+        )?;
         self.visit_observed(|row, col, value| {
             let value = value.exact_f64()?;
             if value < 0.0 {
@@ -422,15 +453,19 @@ impl<T: ExactFloat, I: Index, P: Index> MaskedMatrixView<'_, T, I, P> {
                 ));
             }
             let (total, included) = &mut totals[row as usize];
-            *total = total.add(value)?;
+            total.push(value)?;
             if features[col as usize] {
-                *included = included.add(value)?;
+                included.push(value)?;
             }
             Ok(())
         })?;
-        Ok(totals
+        totals
             .into_iter()
-            .map(|(total, included)| (total > 0.0).then(|| included / total))
-            .collect())
+            .map(|(total, included)| {
+                let total = total.finish()?;
+                let included = included.finish()?;
+                Ok((total > 0.0).then(|| included / total))
+            })
+            .collect()
     }
 }

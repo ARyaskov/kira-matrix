@@ -1,8 +1,8 @@
 use std::{collections::HashMap, num::NonZeroUsize, ops::Range};
 
 use crate::{
-    CooMatrix, DuplicatePolicy, Error, Index, Layout, Shape, SparseMatrix, SparseView, Value,
-    ZeroPolicy, capacity, filled, reductions::CompensatedSum,
+    AccumulationMode, CooMatrix, DuplicatePolicy, Error, Index, Layout, Shape, SparseMatrix,
+    SparseView, Value, ZeroPolicy, capacity, filled, reductions::CompensatedSum,
 };
 
 /// A mathematical axis. An axis reduction reports one result per label on
@@ -230,7 +230,16 @@ impl<T: Value, I: Index, P: Index> SparseView<'_, T, I, P> {
         groups: &[u64],
         group_count: u64,
     ) -> Result<SparseMatrix<T::Sum, u64>, Error> {
-        self.group_rows_map(groups, group_count, None, |value| Ok(value.widen()))
+        self.group_rows_with_mode(groups, group_count, AccumulationMode::default())
+    }
+
+    pub fn group_rows_with_mode(
+        self,
+        groups: &[u64],
+        group_count: u64,
+        mode: AccumulationMode,
+    ) -> Result<SparseMatrix<T::Sum, u64>, Error> {
+        self.group_rows_map_with_mode(groups, group_count, None, mode, |value| Ok(value.widen()))
     }
 
     /// Sums transformed measured values by group, merging any missing-value
@@ -240,6 +249,23 @@ impl<T: Value, I: Index, P: Index> SparseView<'_, T, I, P> {
         groups: &[u64],
         group_count: u64,
         missing: Option<SparseView<'_, bool, I, P>>,
+        convert: impl FnMut(T) -> Result<U, Error>,
+    ) -> Result<SparseMatrix<U, u64>, Error> {
+        self.group_rows_map_with_mode(
+            groups,
+            group_count,
+            missing,
+            AccumulationMode::default(),
+            convert,
+        )
+    }
+
+    pub fn group_rows_map_with_mode<U: Value>(
+        self,
+        groups: &[u64],
+        group_count: u64,
+        missing: Option<SparseView<'_, bool, I, P>>,
+        mode: AccumulationMode,
         mut convert: impl FnMut(T) -> Result<U, Error>,
     ) -> Result<SparseMatrix<U, u64>, Error> {
         let aligned = self.align_mask(missing)?;
@@ -252,7 +278,7 @@ impl<T: Value, I: Index, P: Index> SparseView<'_, T, I, P> {
             ));
         }
         if self.layout() == Layout::Csc {
-            return self.group_rows_in_csc(groups, group_count, missing, convert);
+            return self.group_rows_in_csc(groups, group_count, missing, mode, convert);
         }
 
         let group_len = usize::try_from(group_count).map_err(|_| Error::Overflow("group count"))?;
@@ -280,7 +306,7 @@ impl<T: Value, I: Index, P: Index> SparseView<'_, T, I, P> {
         for bounds in group_offsets.windows(2) {
             for &row in &source_rows[bounds[0]..bounds[1]] {
                 self.visit_unmasked_segment(row, missing, |column, value| {
-                    accumulate(&mut sums, column.to_u64(), convert(value)?)
+                    accumulate(&mut sums, column.to_u64(), convert(value)?, mode)
                 })?;
             }
             output.append(&mut sums)?;
@@ -294,7 +320,18 @@ impl<T: Value, I: Index, P: Index> SparseView<'_, T, I, P> {
         groups: &[u64],
         group_count: u64,
     ) -> Result<SparseMatrix<T::Sum, u64>, Error> {
-        let grouped = self.transpose().group_rows(groups, group_count)?;
+        self.group_columns_with_mode(groups, group_count, AccumulationMode::default())
+    }
+
+    pub fn group_columns_with_mode(
+        self,
+        groups: &[u64],
+        group_count: u64,
+        mode: AccumulationMode,
+    ) -> Result<SparseMatrix<T::Sum, u64>, Error> {
+        let grouped = self
+            .transpose()
+            .group_rows_with_mode(groups, group_count, mode)?;
         let shape = grouped.view().shape().transpose();
         let (offsets, indices, values) = grouped.into_parts();
         SparseMatrix::new(shape, Layout::Csc, offsets, indices, values)
@@ -305,6 +342,7 @@ impl<T: Value, I: Index, P: Index> SparseView<'_, T, I, P> {
         groups: &[u64],
         group_count: u64,
         missing: Option<SparseView<'_, bool, I, P>>,
+        mode: AccumulationMode,
         mut convert: impl FnMut(T) -> Result<U, Error>,
     ) -> Result<SparseMatrix<U, u64>, Error> {
         let slots = self.indptr().len();
@@ -312,7 +350,12 @@ impl<T: Value, I: Index, P: Index> SparseView<'_, T, I, P> {
         let mut sums = HashMap::new();
         for column in 0..slots - 1 {
             self.visit_unmasked_segment(column, missing, |row, value| {
-                accumulate(&mut sums, groups[row.to_u64() as usize], convert(value)?)
+                accumulate(
+                    &mut sums,
+                    groups[row.to_u64() as usize],
+                    convert(value)?,
+                    mode,
+                )
             })?;
             output.append(&mut sums)?;
         }
@@ -422,12 +465,19 @@ impl<T: Value, I: Index, P: Index> SparseView<'_, T, I, P> {
     }
 }
 
-fn accumulate<T: Value>(sums: &mut HashMap<u64, T>, index: u64, value: T) -> Result<(), Error> {
+fn accumulate<T: Value>(
+    sums: &mut HashMap<u64, CompensatedSum<T>>,
+    index: u64,
+    value: T,
+    mode: AccumulationMode,
+) -> Result<(), Error> {
     if let Some(sum) = sums.get_mut(&index) {
-        *sum = sum.add(value)?;
+        sum.push_with(value, mode)?;
     } else if !value.is_zero() {
         sums.try_reserve(1).map_err(|_| Error::Allocation)?;
-        sums.insert(index, value);
+        let mut sum = CompensatedSum::default();
+        sum.push_with(value, mode)?;
+        sums.insert(index, sum);
     }
     Ok(())
 }
@@ -451,13 +501,17 @@ impl<T: Value> GroupSegments<T> {
         })
     }
 
-    fn append(&mut self, sums: &mut HashMap<u64, T>) -> Result<(), Error> {
+    fn append(&mut self, sums: &mut HashMap<u64, CompensatedSum<T>>) -> Result<(), Error> {
         self.sorted.clear();
         self.sorted
             .try_reserve(sums.len())
             .map_err(|_| Error::Allocation)?;
-        self.sorted
-            .extend(sums.drain().filter(|(_, value)| !value.is_zero()));
+        for (index, sum) in sums.drain() {
+            let value = sum.finish()?;
+            if !value.is_zero() {
+                self.sorted.push((index, value));
+            }
+        }
         self.sorted.sort_unstable_by_key(|&(index, _)| index);
         self.indices
             .try_reserve(self.sorted.len())

@@ -12,6 +12,22 @@ pub enum WideSum {
     Real(f64),
 }
 
+/// Floating-point summation policy. Integer operations always check overflow.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AccumulationMode {
+    /// Ordinary addition. Dense products can use the SIMD accumulation path.
+    Fast,
+    /// Neumaier compensation for rounded additions.
+    #[default]
+    Compensated,
+    /// Compensated sums with fixed order per output coordinate.
+    ///
+    /// Independent rows can run in parallel without changing the result.
+    /// This mode does not promise equality after permuting mathematical axes
+    /// or with implementations that use fused multiply-add.
+    Reproducible,
+}
+
 /// Neumaier compensation for real input and ordinary checked addition for integers.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CompensatedSum<T> {
@@ -22,6 +38,17 @@ pub struct CompensatedSum<T> {
 impl<T: Value> CompensatedSum<T> {
     pub fn push(&mut self, value: T) -> Result<(), Error> {
         T::accumulate(&mut self.sum, &mut self.correction, value)
+    }
+
+    #[inline]
+    pub fn push_with(&mut self, value: T, mode: AccumulationMode) -> Result<(), Error> {
+        match mode {
+            AccumulationMode::Fast => {
+                self.sum = self.sum.add(value)?;
+                Ok(())
+            }
+            AccumulationMode::Compensated | AccumulationMode::Reproducible => self.push(value),
+        }
     }
 
     pub fn finish(self) -> Result<T, Error> {

@@ -2,9 +2,10 @@
 
 use std::borrow::Cow;
 
+use kira_matrix_core::support::CompensatedSum;
+
 use crate::{
-    Error, ExactFloat, Index, MatrixOperator, Shape, SparseMatrix, SparseView, Value, capacity,
-    filled,
+    Error, ExactFloat, Index, MatrixOperator, Shape, SparseMatrix, SparseView, capacity, filled,
     operator::{panel_shape, validate_output},
 };
 
@@ -162,7 +163,14 @@ impl<'a> TfidfWeights<'a> {
     ) -> Result<Vec<f64>, Error> {
         let rows =
             usize::try_from(matrix.shape().rows).map_err(|_| Error::Overflow("TF-IDF rows"))?;
-        let mut row_sums = filled(rows, 0.0_f64)?;
+        let mut row_sums = filled(rows, CompensatedSum::<f64>::default())?;
+        let mut feature_sums = if let Some(weights) = &feature_weights
+            && profile != TfidfProfile::KiraNative
+        {
+            filled(weights.len(), CompensatedSum::<f64>::default())?
+        } else {
+            Vec::new()
+        };
         for (row, col, value) in matrix.entries() {
             let value = value.exact_f64()?;
             if value < 0.0 {
@@ -170,17 +178,22 @@ impl<'a> TfidfWeights<'a> {
             }
             if profile != TfidfProfile::Signac4 {
                 let total = &mut row_sums[row as usize];
-                *total = total.add(value)?;
+                total.push(value)?;
             }
             if let Some(idf) = &mut feature_weights {
                 let feature = &mut idf[col as usize];
                 match profile {
                     TfidfProfile::KiraNative => *feature += f64::from(value > 0.0),
-                    _ => *feature = feature.add(value)?,
+                    _ => feature_sums[col as usize].push(value)?,
                 }
             }
         }
-        Ok(row_sums)
+        if let Some(idf) = feature_weights {
+            for (weight, sum) in idf.iter_mut().zip(feature_sums) {
+                *weight = sum.finish()?;
+            }
+        }
+        row_sums.into_iter().map(CompensatedSum::finish).collect()
     }
 
     fn weight(&self, row: u64, col: u64, value: f64) -> Result<f64, Error> {
@@ -276,7 +289,10 @@ fn axis_bytes(shape: Shape) -> Result<usize, Error> {
 
 #[cfg(feature = "linalg")]
 pub(crate) fn check_axis_budget(shape: Shape, memory_bytes: usize) -> Result<(), Error> {
-    if axis_bytes(shape)? > memory_bytes {
+    let fit_bytes = axis_bytes(shape)?
+        .checked_mul(3)
+        .ok_or(Error::Overflow("TF-IDF fitting buffers"))?;
+    if fit_bytes > memory_bytes {
         return Err(Error::LimitExceeded("TF-IDF axis buffers"));
     }
     Ok(())

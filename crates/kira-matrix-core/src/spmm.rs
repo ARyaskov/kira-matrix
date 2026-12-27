@@ -1,6 +1,9 @@
 use std::num::NonZeroUsize;
 
-use crate::{Error, ExactFloat, Index, Layout, Shape, SparseView, check_hardware, filled};
+use crate::{
+    AccumulationMode, Error, ExactFloat, Index, Layout, Shape, SparseView, Value, check_hardware,
+    filled,
+};
 
 /// Multiplies CSR by a dense row-major f64 matrix. The output is
 /// row-major and may use at most `max_output_entries` elements.
@@ -13,10 +16,26 @@ pub fn spmm<T: ExactFloat, I: Index, P: Index>(
     right_cols: usize,
     max_output_entries: usize,
 ) -> Result<Vec<f64>, Error> {
+    spmm_with_mode(
+        matrix,
+        right,
+        right_cols,
+        max_output_entries,
+        AccumulationMode::default(),
+    )
+}
+
+pub fn spmm_with_mode<T: ExactFloat, I: Index, P: Index>(
+    matrix: SparseView<'_, T, I, P>,
+    right: &[f64],
+    right_cols: usize,
+    max_output_entries: usize,
+    mode: AccumulationMode,
+) -> Result<Vec<f64>, Error> {
     let kernel = RowKernel::new()?;
     let mut output = spmm_output(matrix, right, right_cols, max_output_entries)?;
     if right_cols != 0 {
-        multiply_rows(matrix, right, right_cols, &kernel, 0, &mut output)?;
+        multiply_rows(matrix, right, right_cols, &kernel, mode, 0, &mut output)?;
     }
     Ok(output)
 }
@@ -30,6 +49,24 @@ pub fn spmm_parallel<T: ExactFloat + Sync, I: Index + Sync, P: Index + Sync>(
     max_output_entries: usize,
     workers: NonZeroUsize,
 ) -> Result<Vec<f64>, Error> {
+    spmm_parallel_with_mode(
+        matrix,
+        right,
+        right_cols,
+        max_output_entries,
+        workers,
+        AccumulationMode::default(),
+    )
+}
+
+pub fn spmm_parallel_with_mode<T: ExactFloat + Sync, I: Index + Sync, P: Index + Sync>(
+    matrix: SparseView<'_, T, I, P>,
+    right: &[f64],
+    right_cols: usize,
+    max_output_entries: usize,
+    workers: NonZeroUsize,
+    mode: AccumulationMode,
+) -> Result<Vec<f64>, Error> {
     let kernel = RowKernel::new()?;
     let mut output = spmm_output(matrix, right, right_cols, max_output_entries)?;
     if right_cols != 0 {
@@ -39,7 +76,7 @@ pub fn spmm_parallel<T: ExactFloat + Sync, I: Index + Sync, P: Index + Sync>(
             matrix.indptr(),
             65_536,
             workers,
-            |start, output| multiply_rows(matrix, right, right_cols, &kernel, start, output),
+            |start, output| multiply_rows(matrix, right, right_cols, &kernel, mode, start, output),
         )?;
     }
     Ok(output)
@@ -80,22 +117,28 @@ fn multiply_rows<T: ExactFloat, I: Index, P: Index>(
     right: &[f64],
     right_cols: usize,
     kernel: &RowKernel,
+    mode: AccumulationMode,
     start: usize,
     output: &mut [f64],
 ) -> Result<(), Error> {
+    let mut corrections = if mode == AccumulationMode::Fast || output.is_empty() {
+        Vec::new()
+    } else {
+        filled(right_cols, 0.0)?
+    };
     for (row, segment) in (start..).zip(output.chunks_exact_mut(right_cols)) {
+        corrections.fill(0.0);
         let (cols, values) = matrix.segment(row).expect("validated row");
         for (&col, &value) in cols.iter().zip(values) {
             let offset = col.to_u64() as usize * right_cols;
-            kernel.add_scaled(
+            kernel.accumulate_scaled(
                 segment,
+                &mut corrections,
                 &right[offset..offset + right_cols],
                 value.exact_f64()?,
-            );
+            )?;
         }
-        if segment.iter().any(|value| !value.is_finite()) {
-            return Err(Error::Overflow("dense product arithmetic"));
-        }
+        RowKernel::finish_accumulation(segment, &corrections)?;
     }
     Ok(())
 }
@@ -107,6 +150,41 @@ impl RowKernel {
     pub fn new() -> Result<Self, Error> {
         check_hardware()?;
         Ok(Self(()))
+    }
+
+    /// Uses compensation when provided one correction per output element.
+    /// An empty correction slice selects the SIMD path.
+    pub fn accumulate_scaled(
+        &self,
+        dst: &mut [f64],
+        corrections: &mut [f64],
+        src: &[f64],
+        scale: f64,
+    ) -> Result<(), Error> {
+        if corrections.is_empty() {
+            self.add_scaled(dst, src, scale);
+        } else {
+            assert_eq!(dst.len(), corrections.len());
+            assert_eq!(dst.len(), src.len());
+            for ((sum, correction), &value) in dst.iter_mut().zip(corrections).zip(src) {
+                f64::accumulate(sum, correction, value * scale)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn finish_accumulation(dst: &mut [f64], corrections: &[f64]) -> Result<(), Error> {
+        if corrections.is_empty() {
+            if dst.iter().any(|value| !value.is_finite()) {
+                return Err(Error::Overflow("dense product arithmetic"));
+            }
+        } else {
+            assert_eq!(dst.len(), corrections.len());
+            for (sum, &correction) in dst.iter_mut().zip(corrections) {
+                *sum = sum.add(correction)?;
+            }
+        }
+        Ok(())
     }
 
     pub fn add_scaled(&self, dst: &mut [f64], src: &[f64], scale: f64) {
