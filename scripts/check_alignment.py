@@ -12,6 +12,8 @@ import pandas as pd
 from scipy import sparse
 from scipy.io import mmread
 
+from anndata_coverage import observed_mask
+
 
 def exercise(directory, suffix):
     left, right = (directory / (name + suffix) for name in ("left", "right"))
@@ -92,9 +94,14 @@ def check_annotated_result(directory, suffix, left, right):
     bundle = directory / f"{suffix[1:]}.mtxbundle"
     base = [sys.argv[1], "vstack", "--input", left, "--right", right,
             "--join", "outer", "--fill-policy", "missing", "--block-entries", "1"]
-    result = subprocess.run([*base, "--max-entries", "5", "--output", out], capture_output=True)
+    result = subprocess.run([*base, "--output", out], capture_output=True)
+    assert result.returncode != 0 and b"--missing-export" in result.stderr
+    assert not out.exists()
+    compact = [*base, "--missing-export", "compact"]
+    result = subprocess.run([*compact, "--max-entries", "5", "--output", out], capture_output=True)
     assert result.returncode != 0 and not out.exists(), result.stderr
-    subprocess.run([*base, "--output", out], check=True)
+    result = subprocess.run([*compact, "--output", out], capture_output=True, check=True)
+    assert b"unavailable measurements" in result.stderr
     data = (ad.read_h5ad if suffix == ".h5ad" else ad.read_zarr)(out)
     np.testing.assert_array_equal(data.X.toarray(), expected)
     assert data.X.dtype == np.int32, data.X.dtype
@@ -116,6 +123,33 @@ def check_annotated_result(directory, suffix, left, right):
     assert metadata["fill_policy"] == "missing" and metadata["stacked_axis"] == "obs"
     np.testing.assert_array_equal(metadata["left"], [True, True, True, False])
     np.testing.assert_array_equal(metadata["right"], [True, True, False, True])
+    expected_mask = [[True, True, True, False], [True, True, False, True]]
+    np.testing.assert_array_equal(observed_mask(data), expected_mask)
+    assert "kira_observed" not in data.layers
+
+    masked = directory / f"joined-mask{suffix}"
+    mask_command = [*base, "--output", masked, "--missing-export", "mask-layer"]
+    reject = subprocess.run([*mask_command, "--missing-mask-bytes", "7"], capture_output=True)
+    assert reject.returncode != 0 and b"--missing-mask-bytes" in reject.stderr
+    assert not masked.exists()
+    subprocess.run([*mask_command, "--missing-mask-bytes", "8"], check=True)
+    with_mask = (ad.read_h5ad if suffix == ".h5ad" else ad.read_zarr)(masked)
+    assert with_mask.layers["kira_observed"].dtype == np.bool_
+    np.testing.assert_array_equal(with_mask.layers["kira_observed"], expected_mask)
+
+    hleft, hright, hout = (directory / (name + suffix) for name in ("hleft", "hright", "hjoined"))
+    for source, target in ((left, hleft), (right, hright)):
+        transposed = (ad.read_h5ad if suffix == ".h5ad" else ad.read_zarr)(source).T
+        # The transposition fixture needs only the assay and axis IDs.
+        transposed = ad.AnnData(transposed.X, obs=transposed.obs, var=transposed.var)
+        (transposed.write_h5ad if suffix == ".h5ad" else transposed.write_zarr)(target)
+    subprocess.run([sys.argv[1], "hstack", "--input", hleft, "--right", hright,
+                    "--join", "outer", "--fill-policy", "missing", "--missing-export", "mask-layer",
+                    "--output", hout, "--block-entries", "1"], check=True)
+    transposed = (ad.read_h5ad if suffix == ".h5ad" else ad.read_zarr)(hout)
+    np.testing.assert_array_equal(transposed.X.toarray(), np.array(expected).T)
+    np.testing.assert_array_equal(observed_mask(transposed), np.array(expected_mask).T)
+    np.testing.assert_array_equal(transposed.layers["kira_observed"], np.array(expected_mask).T)
 
     sum_command = [sys.argv[1], "sum", "--input", out]
     unknown = subprocess.run(sum_command, capture_output=True)

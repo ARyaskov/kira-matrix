@@ -63,9 +63,16 @@ The coverage flags record the presence of every shared key in each input.
 For AnnData, they appear at `uns/kira_concat/left` and
 `uns/kira_concat/right` in shared-axis order. When the recorded fill policy
 is `missing`, a false flag for the relevant input means every value for
-that key from that input is unavailable. Standard AnnData readers can access
-these flags as metadata. Algorithms must apply the flags before treating
-implicit zeros as measured quantities. Numerical CLI commands reject a joined
+that key from that input is unavailable. A missing-fill AnnData export requires `--missing-export compact` or
+`--missing-export mask-layer`. Compact mode keeps the flags. Mask-layer
+mode also writes a boolean layer named `kira_observed` in bounded tiles.
+The uncompressed layer is capped by `--missing-mask-bytes`, with a default
+of 64 MiB. Both modes warn because readers still expose placeholders in
+`X`. Apply the observed mask before interpreting zeros and before calculating
+statistics. The Python function in `scripts/anndata_coverage.py` and the R
+function in `scripts/anndata_coverage.R` reconstruct a bounded dense mask
+from the compact metadata. The R function returns observations by variables
+and needs a transpose for assays stored as variables by observations. Numerical CLI commands reject a joined
 AnnData input with a missing-fill policy unless the caller explicitly passes
 `--treat-unmeasured-as-zero`. Annotated axis selection rejects these inputs
 while reindexing of the coverage metadata is unsupported.

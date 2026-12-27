@@ -441,6 +441,12 @@ pub enum MetadataMergePolicy {
     DropExplicitly,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum MissingExport {
+    Compact,
+    MaskLayer,
+}
+
 #[derive(Args)]
 pub struct Stack {
     #[command(flatten)]
@@ -456,6 +462,12 @@ pub struct Stack {
     /// Resolve obs and var metadata for a joined AnnData output.
     #[arg(long, value_enum)]
     pub metadata_merge: Option<MetadataMergePolicy>,
+    /// Explicit treatment of missing-fill AnnData output.
+    #[arg(long, value_enum, requires = "fill_policy")]
+    pub missing_export: Option<MissingExport>,
+    /// Maximum uncompressed bytes in the boolean mask layer.
+    #[arg(long, requires = "missing_export")]
+    pub missing_mask_bytes: Option<std::num::NonZeroUsize>,
     /// Use a text column on the shared axis from both inputs.
     #[arg(long, conflicts_with_all = ["left_join_key", "right_join_key"])]
     pub join_key: Option<String>,

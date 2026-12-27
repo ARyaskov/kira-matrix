@@ -11,7 +11,7 @@ use super::{
     AnnDataFormat, ArrayData, Attrs, TransferError, WriteOptions, check_write_options,
     publish_staged,
     select::projection::memory,
-    stream::{InputKind, InputNode},
+    stream::{Dtype, InputArray, InputKind, InputNode},
     transfer, with_codec_pool,
 };
 
@@ -27,6 +27,18 @@ pub struct JoinedMetadata<'a> {
     pub policy: MetadataMergePolicy,
 }
 
+/// Output representation for a missing-fill join.
+#[derive(Clone, Copy, Debug, Default)]
+pub enum MissingExport {
+    /// Require an explicit choice for a missing-fill join.
+    #[default]
+    Reject,
+    /// Keep only the source coverage vectors. The consumer must apply them.
+    Compact,
+    /// Also store the boolean layer `kira_observed` using bounded tiles.
+    MaskLayer { max_bytes: usize },
+}
+
 /// Writes a newly joined sparse matrix, both axis identities and compact
 /// per-input shared-axis coverage. Analysis artifacts of the source files are
 /// omitted because they describe a different set of observations or variables.
@@ -37,6 +49,7 @@ pub fn write_concatenated(
     axes: ConcatenationAxes,
     options: WriteOptions,
     metadata: JoinedMetadata<'_>,
+    missing_export: MissingExport,
 ) -> Result<(), TransferError> {
     let (source_path, source_format) = source;
     let (destination_path, destination_format) = destination;
@@ -49,7 +62,7 @@ pub fn write_concatenated(
             &axes,
             options.block_entries.get(),
         )?;
-        let root = joined_tree(matrix, axes, fields)?;
+        let root = joined_tree(matrix, axes, fields, missing_export)?;
         publish_staged(
             source_path,
             source_format,
@@ -64,6 +77,7 @@ fn joined_tree(
     matrix: TypedSparseMatrix,
     axes: ConcatenationAxes,
     fields: [BTreeMap<String, InputNode>; 2],
+    missing_export: MissingExport,
 ) -> Result<InputNode, TransferError> {
     let ConcatenationAxes {
         axis,
@@ -75,7 +89,7 @@ fn joined_tree(
         fill,
         ..
     } = axes;
-    let fill = match fill {
+    let fill_name = match fill {
         FillPolicy::Reject => "reject",
         FillPolicy::Zero => "zero",
         FillPolicy::Missing => "missing",
@@ -91,13 +105,54 @@ fn joined_tree(
     {
         return Err("invalid joined axis or coverage length".into());
     }
+    let mask = match (fill, missing_export) {
+        (FillPolicy::Missing, MissingExport::Reject) => {
+            return Err(
+                "missing-fill AnnData output requires --missing-export compact or mask-layer"
+                    .into(),
+            );
+        }
+        (FillPolicy::Missing, MissingExport::Compact) => None,
+        (FillPolicy::Missing, MissingExport::MaskLayer { max_bytes }) => {
+            if stacked_len
+                .checked_mul(coverage_len)
+                .is_none_or(|n| n > max_bytes)
+            {
+                return Err("AnnData observed mask layer exceeds --missing-mask-bytes".into());
+            }
+            let shape = if axis == Axis::Rows {
+                [stacked_len, coverage_len]
+            } else {
+                [coverage_len, stacked_len]
+            };
+            Some(InputNode {
+                attrs: encoding("array", "0.2.0"),
+                kind: InputKind::Array(Box::new(ObservedMask {
+                    axis,
+                    shape,
+                    left_len,
+                    coverage: [left.clone(), right.clone()],
+                })),
+            })
+        }
+        (_, MissingExport::Reject) => None,
+        _ => return Err("missing export mode requires missing fill".into()),
+    };
     let coverage_table = group(
         encoding("dict", "0.1.0"),
         [
             ("left", array(ArrayData::Bool(left))),
             ("right", array(ArrayData::Bool(right))),
             ("stacked_axis", text_scalar(stacked_axis)),
-            ("fill_policy", text_scalar(fill)),
+            ("fill_policy", text_scalar(fill_name)),
+            (
+                "missing_export",
+                text_scalar(match missing_export {
+                    MissingExport::Reject => "not_applicable",
+                    MissingExport::Compact => "compact",
+                    MissingExport::MaskLayer { .. } => "mask_layer",
+                }),
+            ),
         ],
     );
     let source_ids = (0..stacked_len)
@@ -163,13 +218,58 @@ fn joined_tree(
             ("varm", empty_mapping()),
             ("obsp", empty_mapping()),
             ("varp", empty_mapping()),
-            ("layers", empty_mapping()),
+            (
+                "layers",
+                group(
+                    encoding("dict", "0.1.0"),
+                    mask.map(|node| ("kira_observed", node)),
+                ),
+            ),
             (
                 "uns",
                 group(encoding("dict", "0.1.0"), [("kira_concat", coverage_table)]),
             ),
         ],
     ))
+}
+
+struct ObservedMask {
+    axis: Axis,
+    shape: [usize; 2],
+    left_len: usize,
+    coverage: [Vec<bool>; 2],
+}
+
+impl InputArray for ObservedMask {
+    fn shape(&self) -> &[usize] {
+        &self.shape
+    }
+
+    fn dtype(&self) -> Dtype {
+        Dtype::Bool
+    }
+
+    fn read(&self, ranges: &[std::ops::Range<usize>]) -> Result<ArrayData, TransferError> {
+        let [rows, cols] = ranges else {
+            return Err("observed mask requires a two-dimensional block".into());
+        };
+        let count = rows
+            .len()
+            .checked_mul(cols.len())
+            .ok_or("observed mask block overflow")?;
+        let mut values = crate::capacity(count)?;
+        for row in rows.clone() {
+            for col in cols.clone() {
+                let (stacked, shared) = if self.axis == Axis::Rows {
+                    (row, col)
+                } else {
+                    (col, row)
+                };
+                values.push(self.coverage[usize::from(stacked >= self.left_len)][shared]);
+            }
+        }
+        Ok(ArrayData::Bool(values))
+    }
 }
 
 fn encoding(name: &str, version: &str) -> Attrs {

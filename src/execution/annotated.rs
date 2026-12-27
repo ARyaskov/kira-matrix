@@ -519,6 +519,7 @@ fn concatenate_backed(
         kira_matrix::BackedError,
     >,
 ) -> CliResult {
+    use kira_matrix::anndata::MissingExport as AnnDataMissingExport;
     use kira_matrix::anndata::{
         self, AnnDataFormat, JoinedMetadata, MetadataMergePolicy, WriteOptions,
     };
@@ -585,6 +586,32 @@ fn concatenate_backed(
     if binary.metadata_merge.is_some() && !matches!(extension, Some("h5ad" | "zarr")) {
         return Err("--metadata-merge requires AnnData output".into());
     }
+    if binary.missing_export.is_some() && !matches!(extension, Some("h5ad" | "zarr")) {
+        return Err("--missing-export requires AnnData output".into());
+    }
+    let missing_export = match binary.missing_export {
+        None if options.fill == kira_matrix::FillPolicy::Missing
+            && matches!(extension, Some("h5ad" | "zarr")) =>
+        {
+            return Err(
+                "missing-fill AnnData output requires --missing-export compact or mask-layer"
+                    .into(),
+            );
+        }
+        None => AnnDataMissingExport::Reject,
+        Some(_) if options.fill != kira_matrix::FillPolicy::Missing => {
+            return Err("--missing-export requires --fill-policy missing".into());
+        }
+        Some(MissingExport::Compact) if binary.missing_mask_bytes.is_some() => {
+            return Err("--missing-mask-bytes requires --missing-export mask-layer".into());
+        }
+        Some(MissingExport::Compact) => AnnDataMissingExport::Compact,
+        Some(MissingExport::MaskLayer) => AnnDataMissingExport::MaskLayer {
+            max_bytes: binary
+                .missing_mask_bytes
+                .map_or(64 * 1024 * 1024, |size| size.get()),
+        },
+    };
     match extension {
         Some("mtx") => {
             if options.fill == kira_matrix::FillPolicy::Missing {
@@ -655,8 +682,15 @@ fn concatenate_backed(
                         CliMetadataPolicy::DropExplicitly => MetadataMergePolicy::DropExplicitly,
                     },
                 },
+                missing_export,
             )
-            .map_err(backed_error)
+            .map_err(backed_error)?;
+            if options.fill == kira_matrix::FillPolicy::Missing {
+                eprintln!(
+                    "warning: joined X contains implicit zero placeholders for unavailable measurements; apply the observed mask before analysis"
+                );
+            }
+            Ok(())
         }
         _ => Err("backed concatenation requires .mtx, .mtxbundle, .h5ad or .zarr output".into()),
     }
