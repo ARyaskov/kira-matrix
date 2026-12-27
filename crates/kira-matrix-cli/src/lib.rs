@@ -16,6 +16,11 @@ pub fn parse(version: &'static str) -> Cli {
     about = "Typed sparse numerical matrix operations for the KIRA ecosystem"
 )]
 pub struct Cli {
+    /// Declare the source measurement scale for scientific operations.
+    #[arg(long, global = true, value_enum)]
+    pub input_state: Option<Scale>,
+    #[arg(long, global = true, value_enum, requires = "input_state")]
+    pub measurement_unit: Option<Unit>,
     /// Maximum workers for compressed-axis sums and CSR panel products.
     #[arg(long, global = true, default_value = "1")]
     pub threads: std::num::NonZeroUsize,
@@ -206,8 +211,17 @@ pub enum Command {
     /// Apply square root to stored values.
     Sqrt(Output),
     /// Sum observations by zero-based group ID.
-    #[command(visible_aliases = ["groupby", "pseudobulk"])]
+    #[command(visible_alias = "groupby")]
     Aggregate {
+        #[command(flatten)]
+        output: Output,
+        #[arg(long)]
+        groups: PathBuf,
+        #[arg(long)]
+        group_count: u64,
+    },
+    /// Sum declared molecular or fractional counts by sample.
+    Pseudobulk {
         #[command(flatten)]
         output: Output,
         #[arg(long)]
@@ -285,6 +299,15 @@ pub enum JoinMode {
     Inner,
     Outer,
     Positional,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum Unit {
+    Umi,
+    Read,
+    Molecule,
+    WeightedCount,
+    Indicator,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -484,6 +507,7 @@ impl Command {
                 | Self::Tfidf { .. }
                 | Self::Lsi { .. }
                 | Self::Aggregate { .. }
+                | Self::Pseudobulk { .. }
         )
     }
 
@@ -526,6 +550,7 @@ impl Command {
             | Self::Log1p(output)
             | Self::Sqrt(output)
             | Self::Aggregate { output, .. }
+            | Self::Pseudobulk { output, .. }
             | Self::Add(Binary { output, .. })
             | Self::Subtract(Binary { output, .. })
             | Self::Multiply(Binary { output, .. })
@@ -567,6 +592,7 @@ impl Command {
             | Self::Log1p(output)
             | Self::Sqrt(output)
             | Self::Aggregate { output, .. }
+            | Self::Pseudobulk { output, .. }
             | Self::Add(Binary { output, .. })
             | Self::Subtract(Binary { output, .. })
             | Self::Multiply(Binary { output, .. })

@@ -92,6 +92,7 @@ use output::*;
 
 pub(super) fn run(cli: &Cli, stdout: &mut impl Write) -> CliResult {
     kira_matrix::check_hardware()?;
+    validate_declaration(cli)?;
     let input = cli.command.input();
     let format = match input.input_format {
         #[cfg(feature = "kira")]
@@ -196,6 +197,7 @@ pub(super) fn run(cli: &Cli, stdout: &mut impl Write) -> CliResult {
                     | Command::Slice { .. }
                     | Command::Select { .. }
                     | Command::Aggregate { .. }
+                    | Command::Pseudobulk { .. }
                     | Command::Vstack(_)
                     | Command::Hstack(_)
                     | Command::Spmm { .. }
@@ -533,7 +535,7 @@ pub(super) fn run(cli: &Cli, stdout: &mut impl Write) -> CliResult {
                             return Err("mixed modalities require --feature-type NAME, all or separate (normalize only)".into());
                         }
                         if selection==Some("separate") && let Command::Normalize{output,target_sum}=&cli.command {
-                            let values = kira_matrix::integration::normalize_modalities(scio(&data.matrix)?,types,*target_sum)?;
+                            validate_values(cli,data.matrix.values())?; let values = kira_matrix::integration::normalize_modalities(scio(&data.matrix)?,types,*target_sum)?;
                             return save(output,values.view(),cli.max_segments);
                         }
                     }
@@ -791,4 +793,48 @@ fn mex_bundle(path: &Path) -> bool {
             .any(|suffix| dir.join(format!("{prefix}{stem}.tsv{suffix}")).is_file())
     };
     has("barcodes") && (has("features") || has("genes"))
+}
+
+fn validate_declaration(cli: &Cli) -> CliResult {
+    let state = cli.input_state;
+    if matches!(
+        cli.command,
+        Command::Normalize { .. }
+            | Command::Pseudobulk { .. }
+            | Command::Tfidf { .. }
+            | Command::Lsi { .. }
+    ) && !matches!(state, Some(Scale::Counts | Scale::FractionalCounts))
+    {
+        return Err("requires --input-state counts or fractional-counts".into());
+    }
+    if matches!(cli.command, Command::Log1p(_))
+        && !matches!(
+            state,
+            Some(Scale::Counts | Scale::FractionalCounts | Scale::Normalized)
+        )
+    {
+        return Err("log1p requires --input-state counts, fractional-counts or normalized".into());
+    }
+    if let Some(unit) = cli.measurement_unit {
+        let expected = match unit {
+            Unit::Indicator => Scale::Binary,
+            Unit::WeightedCount => Scale::FractionalCounts,
+            _ => Scale::Counts,
+        };
+        if state != Some(expected) {
+            return Err("measurement unit conflicts with input state".into());
+        }
+    }
+    Ok(())
+}
+fn validate_values<T: ExactCast>(cli: &Cli, values: &[T]) -> CliResult {
+    if let Some(scale @ (Scale::Counts | Scale::FractionalCounts | Scale::Binary)) = cli.input_state
+    {
+        for &value in values {
+            value
+                .numeric()
+                .validate_count(scale == Scale::FractionalCounts, scale == Scale::Binary)?;
+        }
+    }
+    Ok(())
 }

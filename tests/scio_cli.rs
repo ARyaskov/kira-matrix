@@ -181,6 +181,8 @@ fn observation_axis_follows_source_and_can_be_overridden() {
     ] {
         let mut args = vec![
             "normalize",
+            "--input-state",
+            "counts",
             "--input-format",
             format,
             "--target-sum",
@@ -221,6 +223,8 @@ fn mixed_modalities_require_scope_and_have_independent_totals() {
     let out = d.path().join("normalized.mtx");
     let mut args = vec![
         "normalize",
+        "--input-state",
+        "counts",
         "--input-format",
         "scio-u64",
         "--target-sum",
@@ -255,6 +259,8 @@ fn automatic_mex_orientation_needs_both_sidecars() {
     let out = d.path().join("values.mtx");
     let args = [
         "normalize",
+        "--input-state",
+        "counts",
         "--target-sum",
         "100",
         "--output",
@@ -272,4 +278,46 @@ fn automatic_mex_orientation_needs_both_sidecars() {
                 .contains("observations\tcolumns")
         );
     }
+}
+
+#[test]
+fn pseudobulk_requires_compatible_counts_while_aggregate_is_generic() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("input.mtx");
+    fs::write(
+        &p,
+        "%%MatrixMarket matrix coordinate real general\n1 1 1\n1 1 0.5\n",
+    )
+    .unwrap();
+    let groups = d.path().join("groups");
+    fs::write(&groups, "0\n").unwrap();
+    let out = d.path().join("out.mtx");
+    let mut args = vec![
+        "aggregate",
+        "--observations",
+        "rows",
+        "--output",
+        out.to_str().unwrap(),
+        "--groups",
+        groups.to_str().unwrap(),
+        "--group-count",
+        "1",
+    ];
+    assert!(run(&p, &args).status.success());
+    args[0] = "pseudobulk";
+    assert!(!run(&p, &args).status.success());
+    args.push("--input-state");
+    for state in [
+        "normalized",
+        "log-transformed",
+        "counts",
+        "fractional-counts",
+    ] {
+        args.push(state);
+        let r = run(&p, &args);
+        assert_eq!(r.status.success(), state == "fractional-counts", "{r:?}");
+        args.pop();
+    }
+    args.extend(["fractional-counts", "--measurement-unit", "umi"]);
+    assert!(!run(&p, &args).status.success());
 }

@@ -54,6 +54,20 @@ pub(super) fn read(cli: &Cli, backend: Backend, stdout: &mut impl Write) -> CliR
         return Ok(());
     }
     if let Some(block) = backed_block(cli) {
+        if let Some(scale @ (Scale::Counts | Scale::FractionalCounts | Scale::Binary)) =
+            cli.input_state
+        {
+            access!(
+                validate_counts_backed,
+                &input.input,
+                slot,
+                limits,
+                block,
+                scale == Scale::FractionalCounts,
+                scale == Scale::Binary
+            )
+            .map_err(backed_error)?;
+        }
         if let Command::Vstack(binary) | Command::Hstack(binary) = &cli.command {
             return concatenate_backed(cli, binary, block, |writer, options| {
                 access!(
@@ -75,7 +89,12 @@ pub(super) fn read(cli: &Cli, backend: Backend, stdout: &mut impl Write) -> CliR
                 .map_err(backed_error)?;
             return save_backed_result(output, result, cli.max_segments);
         }
-        if let Command::Aggregate {
+        if let Command::Pseudobulk {
+            output,
+            groups,
+            group_count,
+        }
+        | Command::Aggregate {
             output,
             groups,
             group_count,

@@ -620,3 +620,23 @@ pub fn axis_labels(
     };
     Ok(labels)
 }
+
+pub fn validate_counts_backed(
+    path: &Path,
+    slot: MatrixSlot<'_>,
+    limits: H5adLimits,
+
+    block: NonZeroUsize,
+    fractional: bool,
+    binary: bool,
+) -> Result<(), BackedError> {
+    let sparse = open_sparse(path, slot, limits)?;
+    macro_rules! sum {
+        ($type:ty, $kind:ident) => {
+            sparse
+                .backing::<$type>()
+                .validate_counts(block, fractional, binary)
+        };
+    }
+    dispatch_dtype!(dtype(&sparse.data)?, sum)
+}

@@ -128,6 +128,7 @@ fn cli_keeps_integer_output_exact_and_does_not_replace_output_after_failure() {
     assert!(actual.contains("1 2 9007199254740995\n"));
 
     let fail = invoke("log1p")
+        .args(["--input-state", "counts"])
         .arg("--output")
         .arg(&output)
         .output()

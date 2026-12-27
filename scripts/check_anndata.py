@@ -66,7 +66,7 @@ def assert_backed(invoke, source, expected, directory):
     observed = invoke("matvec", "--input", source, "--layer", "raw/X", "--block-entries", "1", "--vector", vector)
     assert list(map(int, observed.splitlines())) == [13, -4]
     normalized = directory / "backed-normalized.mtx"
-    invoke("normalize", "--input", source, "--layer", "raw/X", "--block-entries", "1",
+    invoke("normalize","--input-state","counts", "--input", source, "--layer", "raw/X", "--block-entries", "1",
            "--target-sum", "12", "--output", normalized)
     result = mmread(normalized, spmatrix=True).tocsr()
     assert result.nnz == expected.raw.X.nnz

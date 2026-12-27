@@ -82,7 +82,7 @@ def check_scanpy(cli, directory):
 
     normalized_file = directory / "normalized.h5ad"
     normalized = sc.pp.normalize_total(dataset, use="layers.counts", target_sum=10_000, out=True).normalized
-    cli.run("normalize", *slot, "--target-sum", "10000", "--output-layer", "kira_normalized", "--output", normalized_file)
+    cli.run("normalize","--input-state","counts", *slot, "--target-sum", "10000", "--output-layer", "kira_normalized", "--output", normalized_file)
     observed = ad.read_h5ad(normalized_file)
     pd.testing.assert_frame_equal(observed.obs, dataset.obs)
     pd.testing.assert_frame_equal(observed.var, dataset.var)

@@ -17,6 +17,26 @@ const CONVERSION: Error =
     Error::InvalidValue("value cannot be represented exactly in the target dtype");
 
 impl Numeric {
+    /// Check measurement semantics without rounding integers through f64.
+    pub fn validate_count(self, fractional: bool, binary: bool) -> Result<(), Error> {
+        let valid = match self {
+            Self::Integer(v) => v >= 0 && (!binary || v <= 1),
+            Self::Float(v) => {
+                v.is_finite()
+                    && v >= 0.0
+                    && (fractional || v.fract() == 0.0)
+                    && (!binary || v == 0.0 || v == 1.0)
+            }
+        };
+        if valid {
+            Ok(())
+        } else {
+            Err(Error::InvalidValue(
+                "value conflicts with declared measurement state",
+            ))
+        }
+    }
+
     fn to_integer(self) -> Result<i128, Error> {
         match self {
             Self::Integer(value) => Ok(value),

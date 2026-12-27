@@ -12,6 +12,7 @@ where
     I: kira_matrix::Index + Sync,
     T::Sum: Send,
 {
+    validate_values(cli, matrix.data())?;
     let shape = matrix.shape();
     let observations = cli
         .observations
@@ -234,7 +235,12 @@ where
         }
         Command::Log1p(output) => save(output, matrix.log1p()?.view(), cli.max_segments)?,
         Command::Sqrt(output) => save(output, matrix.sqrt()?.view(), cli.max_segments)?,
-        Command::Aggregate {
+        Command::Pseudobulk {
+            output,
+            groups,
+            group_count,
+        }
+        | Command::Aggregate {
             output,
             groups,
             group_count,

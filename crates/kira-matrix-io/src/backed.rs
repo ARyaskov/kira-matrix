@@ -29,6 +29,19 @@ pub(crate) struct Backing<'a, T> {
 }
 
 impl<T: Value> Backing<'_, T> {
+    pub fn validate_counts(
+        &self,
+        block: NonZeroUsize,
+        fractional: bool,
+        binary: bool,
+    ) -> Result<(), BackedError>
+    where
+        T: ExactCast,
+    {
+        self.visit(0..self.layout.major_len(self.shape)?, block, |_, _, v| {
+            Ok(v.numeric().validate_count(fractional, binary)?)
+        })
+    }
     fn visit(
         &self,
         majors: Range<usize>,
