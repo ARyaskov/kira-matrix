@@ -401,3 +401,32 @@ fn declared_count_aggregation_is_exact_for_float_inputs() {
     assert!(result.status.success(), "{result:?}");
     assert_eq!(run(&o, &["sum"]).stdout, b"9007199254740993\n");
 }
+
+#[test]
+fn strict_validation_sees_duplicates_hidden_by_zero_elision() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["matrix.mtx", "matrix.mtx.gz"] {
+        let p = dir.path().join(name);
+        for (row, valid) in [(1, false), (2, true)] {
+            let matrix = format!(
+                "%%MatrixMarket matrix coordinate integer general\n2 1 2\n1 1 0\n{row} 1 5\n"
+            );
+            if name.ends_with(".gz") {
+                let mut gzip = flate2::write::GzEncoder::new(
+                    fs::File::create(&p).unwrap(),
+                    flate2::Compression::fast(),
+                );
+                gzip.write_all(matrix.as_bytes()).unwrap();
+                gzip.finish().unwrap();
+            } else {
+                fs::write(&p, matrix).unwrap();
+            }
+            let check = run(&p, &["validate", "--input-format", "scio-u64"]);
+            assert_eq!(check.status.success(), valid, "{check:?}");
+            if !valid {
+                assert!(String::from_utf8_lossy(&check.stderr).contains("duplicate"));
+            }
+        }
+    }
+}

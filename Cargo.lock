@@ -779,6 +779,7 @@ dependencies = [
 name = "kira-matrix"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "kira-matrix-cli",
  "kira-matrix-core",
  "kira-matrix-io",

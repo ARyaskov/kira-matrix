@@ -523,6 +523,24 @@ pub(super) fn run(cli: &Cli, stdout: &mut impl Write) -> CliResult {
                     {
                         return Err("duplicate coordinates in single-cell input".into());
                     }
+                    let report=&data.metadata.report;
+                    if cli.command.reject_duplicates() {
+                        if !report.duplicate_gene_ids.is_empty() || !report.duplicate_barcodes.is_empty(){
+                            return Err("duplicate feature ID or barcode in single-cell input".into());
+                        }
+                        if data.metadata.format=="mtx10x" && report.explicit_zeros>0{
+                            check_raw_coordinates(&data.metadata.provenance.source_path,cli.max_entries)?;
+                        }
+                    }
+                    if matches!(cli.command, Command::Inspect(_)){
+                        for (label,n) in [
+                          ("duplicate_gene_ids",report.duplicate_gene_ids.len()),
+                          ("duplicate_barcodes",report.duplicate_barcodes.len()),
+                          ("merged_duplicates",report.merged_duplicates),
+                          ("missing_values",report.missing_values),
+                          ("precision_losses",report.precision_loss_count),
+                          ("explicit_zeros",report.explicit_zeros)]{writeln!(stdout,"{label}\t{n}")?;}
+                    }
                     let types = data.metadata.feature_types.as_deref();
                     if selection.is_some() && (types.is_none() || data.matrix.n_genes()==0) {
                         return Err("missing or unmatched feature type".into());
@@ -841,6 +859,43 @@ fn validate_values<T: ExactCast>(cli: &Cli, values: &[T]) -> CliResult {
             value
                 .numeric()
                 .validate_count(scale == Scale::FractionalCounts, scale == Scale::Binary)?;
+        }
+    }
+    Ok(())
+}
+
+/// scio removes explicit zeros before duplicate consolidation. Only rescan
+/// strict MEX inputs where that step can hide a repeated coordinate.
+#[cfg(feature = "kira")]
+fn check_raw_coordinates(path: &Path, limit: usize) -> CliResult {
+    let mut reader = BufReader::new(File::open(path)?);
+    let text: Box<dyn BufRead> = if reader.fill_buf()?.starts_with(&[0x1f, 0x8b]) {
+        Box::new(BufReader::new(flate2::bufread::MultiGzDecoder::new(reader)))
+    } else {
+        Box::new(reader)
+    };
+    let mut dimensions = true;
+    let mut coordinates = std::collections::HashSet::new();
+    for line in text.lines() {
+        let line = line?;
+        let data = line.trim_start_matches('\u{feff}').trim();
+        if data.is_empty() || data.starts_with('%') {
+            continue;
+        }
+        if dimensions {
+            dimensions = false;
+            continue;
+        }
+        if coordinates.len() >= limit {
+            return Err("raw coordinate limit exceeded".into());
+        }
+        let mut fields = data.split_whitespace();
+        let mut index = || -> Result<u64, Box<dyn Error>> {
+            Ok(fields.next().ok_or("missing coordinate")?.parse()?)
+        };
+        coordinates.try_reserve(1)?;
+        if !coordinates.insert((index()?, index()?)) {
+            return Err("duplicate raw Matrix Market coordinate".into());
         }
     }
     Ok(())

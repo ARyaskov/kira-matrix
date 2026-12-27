@@ -18,13 +18,14 @@ codegen-units = 1
 
 [features]
 default = ["kira", "linalg", "npz"]
-kira = ["dep:kira-scio", "dep:kira-shared-sc-cache"]
+kira = ["dep:flate2", "dep:kira-scio", "dep:kira-shared-sc-cache"]
 hdf5 = ["kira", "kira-scio/h5ad", "kira-scio/tenx-h5", "kira-matrix-io/hdf5"]
 linalg = ["dep:nalgebra", "kira-matrix-cli/linalg"]
 npz = ["kira-matrix-io/npz"]
 zarr = ["kira-matrix-io/zarr"]
 
 [dependencies]
+flate2 = { version = "1.1.11", optional = true }
 kira-matrix-core = { path = "crates/kira-matrix-core", version = "0.1.0" }
 kira-matrix-io = { path = "crates/kira-matrix-io", version = "0.1.0" }
 kira-matrix-cli = { path = "crates/kira-matrix-cli", version = "0.1.0" }
