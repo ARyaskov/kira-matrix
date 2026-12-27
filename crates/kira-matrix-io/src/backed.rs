@@ -2,7 +2,7 @@
 
 use std::{collections::HashMap, io::Write, num::NonZeroUsize, ops::Range};
 
-use kira_matrix_core::support::ReductionVector;
+use kira_matrix_core::support::{ReductionVector, WideAccumulator};
 
 use crate::{
     Axis, CooMatrix, DuplicatePolicy, Error, ExactCast, Layout, Numeric, Shape, SparseMatrix,
@@ -141,7 +141,7 @@ impl<T: Value> Backing<'_, T> {
         T: ExactCast,
     {
         let major = self.layout.major_len(self.shape)?;
-        let zero = StreamSum::zero(T::DTYPE);
+        let zero = WideAccumulator::zero(T::DTYPE);
         if let Some(axis) = axis {
             let (length, _) = axis.order(self.shape.rows, self.shape.cols);
             let length =
@@ -152,15 +152,21 @@ impl<T: Value> Backing<'_, T> {
             let mut sums = filled(length, zero)?;
             self.visit(0..major, block, |row, col, value| {
                 let (index, _) = axis.order(row, col);
-                Ok(sums[index as usize].add_value(value.numeric())?)
+                Ok(sums[index as usize].push(value.numeric())?)
             })?;
-            Ok(BackedSums::Axis(sums))
+            Ok(BackedSums::Axis(
+                sums.into_iter()
+                    .map(WideAccumulator::finish)
+                    .collect::<Result<_, _>>()?,
+            ))
         } else {
             let mut sum = zero;
-            self.visit(0..major, block, |_, _, value| {
-                Ok(sum.add_value(value.numeric())?)
-            })?;
-            Ok(BackedSums::Total(sum))
+            self.visit(
+                0..major,
+                block,
+                |_, _, value| Ok(sum.push(value.numeric())?),
+            )?;
+            Ok(BackedSums::Total(sum.finish()?))
         }
     }
 
@@ -215,11 +221,14 @@ impl<T: Value> Backing<'_, T> {
         }
         let major = self.layout.major_len(self.shape)?;
         let vector = ReductionVector::new(T::DTYPE, vector)?;
-        let mut output = filled(rows, StreamSum::zero(T::DTYPE))?;
+        let mut output = filled(rows, WideAccumulator::zero(T::DTYPE))?;
         self.visit(0..major, block, |row, col, value| {
-            Ok(output[row as usize].add_value(vector.product(col as usize, value.numeric())?)?)
+            Ok(output[row as usize].push(vector.product(col as usize, value.numeric())?)?)
         })?;
-        Ok(output)
+        Ok(output
+            .into_iter()
+            .map(WideAccumulator::finish)
+            .collect::<Result<_, _>>()?)
     }
 
     pub fn normalize_rows(

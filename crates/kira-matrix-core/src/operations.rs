@@ -2,7 +2,7 @@ use std::{collections::HashMap, num::NonZeroUsize, ops::Range};
 
 use crate::{
     CooMatrix, DuplicatePolicy, Error, Index, Layout, Shape, SparseMatrix, SparseView, Value,
-    ZeroPolicy, capacity, filled,
+    ZeroPolicy, capacity, filled, reductions::CompensatedSum,
 };
 
 /// A mathematical axis. An axis reduction reports one result per label on
@@ -25,22 +25,24 @@ impl Axis {
 impl<T: Value, I: Index, P: Index> SparseView<'_, T, I, P> {
     /// Accumulates at widened precision and checks overflow.
     pub fn sum(self) -> Result<T::Sum, Error> {
-        self.data()
-            .iter()
-            .try_fold(T::Sum::default(), |sum, &value| sum.add(value.widen()))
+        let mut sum = CompensatedSum::<T::Sum>::default();
+        for &value in self.data() {
+            sum.push(value.widen())?;
+        }
+        sum.finish()
     }
 
     pub fn sums(self, axis: Axis) -> Result<Vec<T::Sum>, Error> {
         let (len, _) = axis.order(self.shape().rows, self.shape().cols);
         let mut sums = filled(
             usize::try_from(len).map_err(|_| Error::Overflow("axis length"))?,
-            T::Sum::default(),
+            CompensatedSum::<T::Sum>::default(),
         )?;
         for (row, col, value) in self.entries() {
             let (index, _) = axis.order(row, col);
-            sums[index as usize] = sums[index as usize].add(value.widen())?;
+            sums[index as usize].push(value.widen())?;
         }
-        Ok(sums)
+        sums.into_iter().map(CompensatedSum::finish).collect()
     }
 
     /// Sums independent compressed rows or columns using at most `workers`
@@ -63,9 +65,11 @@ impl<T: Value, I: Index, P: Index> SparseView<'_, T, I, P> {
         crate::parallel::for_each_chunk_mut(&mut sums, 1, workers, |start, output| {
             for (major, sum) in (start..).zip(output) {
                 let (_, segment) = self.segment(major).expect("validated segment");
-                *sum = segment
-                    .iter()
-                    .try_fold(T::Sum::default(), |sum, &value| sum.add(value.widen()))?;
+                let mut accumulator = CompensatedSum::<T::Sum>::default();
+                for &value in segment {
+                    accumulator.push(value.widen())?;
+                }
+                *sum = accumulator.finish()?;
             }
             Ok(())
         })?;

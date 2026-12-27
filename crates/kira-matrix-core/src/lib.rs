@@ -27,7 +27,9 @@ pub use statistics::{ExactFloat, Moments};
 #[doc(hidden)]
 pub mod support {
     pub use crate::{
-        operations::selection_positions, reductions::ReductionVector, spmm::RowKernel,
+        operations::selection_positions,
+        reductions::{CompensatedSum, ReductionVector, WideAccumulator},
+        spmm::RowKernel,
         statistics::Running,
     };
 }

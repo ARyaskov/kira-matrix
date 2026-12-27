@@ -475,7 +475,7 @@ pub fn stream_matrix_market_sum(
             Ok(StreamSum::Integer(total))
         }
         Field::Real => {
-            let mut total = 0.0_f64;
+            let mut total = kira_matrix_core::support::CompensatedSum::<f64>::default();
             visit_entries(
                 &mut lines,
                 coordinates,
@@ -487,11 +487,11 @@ pub fn stream_matrix_market_sum(
                     if !value.is_finite() {
                         return Err(Error::InvalidValue("nonfinite coordinate value").into());
                     }
-                    total = total.add(value)?;
+                    total.push(value)?;
                     Ok(())
                 },
             )?;
-            Ok(StreamSum::Real(total))
+            Ok(StreamSum::Real(total.finish()?))
         }
         Field::Pattern => {
             visit_entries(

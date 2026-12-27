@@ -147,12 +147,13 @@ where
         return Err(Error::InvalidValue("nonfinite dense input"));
     }
     let rows = usize::try_from(matrix.shape().rows).map_err(|_| Error::Overflow("row count"))?;
-    let mut output = filled(rows, T::Sum::default())?;
+    use kira_matrix_core::support::CompensatedSum;
+    let mut output = filled(rows, CompensatedSum::<T::Sum>::default())?;
     for (row, col, value) in matrix.entries() {
         let sum = &mut output[row as usize];
-        *sum = sum.add(value.widen().multiply(input[col as usize])?)?;
+        sum.push(value.widen().multiply(input[col as usize])?)?;
     }
-    Ok(output)
+    output.into_iter().map(CompensatedSum::finish).collect()
 }
 
 /// Limits for sparse matrix multiplication. Entry limits bound logical

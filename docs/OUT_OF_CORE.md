@@ -103,4 +103,8 @@ The CLI uses checked signed 128-bit integers for integer sums and
 matrix-vector products in either execution mode. The input element type
 restricts stored values. It does not constrain the sign of the integer
 vector or limit an integer result to 64 bits. Both execution modes use
-64-bit floating-point accumulation for real matrices.
+64-bit Neumaier compensated accumulation for real sums and dot products.
+Block size and worker count preserve the order of terms in each accumulator
+for a fixed stored layout. Converting between CSR and CSC can change the
+order of a total reduction, so compensation does not guarantee bitwise
+identical results across layouts for arbitrary real values.

@@ -55,6 +55,13 @@ pub trait Value: sealed::Sealed + Copy + Default + PartialEq {
         self == Self::default()
     }
     fn add(self, other: Self) -> Result<Self, Error>;
+
+    #[doc(hidden)]
+    fn accumulate(sum: &mut Self, _correction: &mut Self, value: Self) -> Result<(), Error> {
+        *sum = sum.add(value)?;
+        Ok(())
+    }
+
     fn widen(self) -> Self::Sum;
 }
 
@@ -97,6 +104,18 @@ macro_rules! float_value {
                     .then_some(sum)
                     .ok_or(Error::Overflow("floating-point addition"))
             }
+            fn accumulate(sum: &mut Self, correction: &mut Self, value: Self) -> Result<(), Error> {
+                let next = sum.add(value)?;
+                let lost = if sum.abs() >= value.abs() {
+                    (*sum - next) + value
+                } else {
+                    (value - next) + *sum
+                };
+                *correction = correction.add(lost)?;
+                *sum = next;
+                Ok(())
+            }
+
             fn widen(self) -> Self::Sum {
                 self.into()
             }

@@ -12,26 +12,56 @@ pub enum WideSum {
     Real(f64),
 }
 
-impl WideSum {
+/// Neumaier compensation for real input and ordinary checked addition for integers.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CompensatedSum<T> {
+    sum: T,
+    correction: T,
+}
+
+impl<T: Value> CompensatedSum<T> {
+    pub fn push(&mut self, value: T) -> Result<(), Error> {
+        T::accumulate(&mut self.sum, &mut self.correction, value)
+    }
+
+    pub fn finish(self) -> Result<T, Error> {
+        self.sum.add(self.correction)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum WideAccumulator {
+    Integer(i128),
+    Real(CompensatedSum<f64>),
+}
+
+impl WideAccumulator {
     pub fn zero(dtype: DType) -> Self {
         if matches!(dtype, DType::F32 | DType::F64) {
-            Self::Real(0.0)
+            Self::Real(CompensatedSum::default())
         } else {
             Self::Integer(0)
         }
     }
 
-    pub fn add_value(&mut self, value: Numeric) -> Result<(), Error> {
+    pub fn push(&mut self, value: Numeric) -> Result<(), Error> {
         match (self, value) {
             (Self::Integer(sum), Numeric::Integer(value)) => {
                 *sum = sum
                     .checked_add(value)
                     .ok_or(Error::Overflow("integer sum"))?;
+                Ok(())
             }
-            (Self::Real(sum), Numeric::Float(value)) => *sum = Value::add(*sum, value)?,
-            _ => return Err(Error::InvalidStructure("inconsistent reduction dtype")),
+            (Self::Real(sum), Numeric::Float(value)) => sum.push(value),
+            _ => Err(Error::InvalidStructure("inconsistent reduction dtype")),
         }
-        Ok(())
+    }
+
+    pub fn finish(self) -> Result<WideSum, Error> {
+        match self {
+            Self::Integer(value) => Ok(WideSum::Integer(value)),
+            Self::Real(value) => Ok(WideSum::Real(value.finish()?)),
+        }
     }
 }
 
@@ -89,11 +119,11 @@ impl ReductionVector {
 impl<T: ExactCast, I: Index, P: Index> SparseView<'_, T, I, P> {
     /// Sums integer input in checked i128 and real input in f64.
     pub fn sum_wide(self) -> Result<WideSum, Error> {
-        let mut sum = WideSum::zero(T::DTYPE);
+        let mut sum = WideAccumulator::zero(T::DTYPE);
         for &value in self.data() {
-            sum.add_value(value.numeric())?;
+            sum.push(value.numeric())?;
         }
-        Ok(sum)
+        sum.finish()
     }
 
     /// Sums across the opposite axis with the same accumulator as backed reductions.
@@ -109,7 +139,7 @@ impl<T: ExactCast, I: Index, P: Index> SparseView<'_, T, I, P> {
     {
         let (count, _) = axis.order(self.shape().rows, self.shape().cols);
         let count = usize::try_from(count).map_err(|_| Error::Overflow("reduction axis"))?;
-        let mut sums = filled(count, WideSum::zero(T::DTYPE))?;
+        let mut sums = filled(count, WideAccumulator::zero(T::DTYPE))?;
         if matches!(
             (self.layout(), axis),
             (Layout::Csr, Axis::Rows) | (Layout::Csc, Axis::Columns)
@@ -118,7 +148,7 @@ impl<T: ExactCast, I: Index, P: Index> SparseView<'_, T, I, P> {
                 for (major, sum) in (start..).zip(output) {
                     let (_, values) = self.segment(major).expect("validated segment");
                     for &value in values {
-                        sum.add_value(value.numeric())?;
+                        sum.push(value.numeric())?;
                     }
                 }
                 Ok(())
@@ -126,10 +156,10 @@ impl<T: ExactCast, I: Index, P: Index> SparseView<'_, T, I, P> {
         } else {
             for (row, col, value) in self.entries() {
                 let (target, _) = axis.order(row, col);
-                sums[target as usize].add_value(value.numeric())?;
+                sums[target as usize].push(value.numeric())?;
             }
         }
-        Ok(sums)
+        sums.into_iter().map(WideAccumulator::finish).collect()
     }
 
     /// Multiplies with checked i128 integer products (including signed vector
@@ -144,10 +174,10 @@ impl<T: ExactCast, I: Index, P: Index> SparseView<'_, T, I, P> {
         }
         let rows = usize::try_from(shape.rows).map_err(|_| Error::Overflow("row count"))?;
         let vector = ReductionVector::new(T::DTYPE, input)?;
-        let mut output = filled(rows, WideSum::zero(T::DTYPE))?;
+        let mut output = filled(rows, WideAccumulator::zero(T::DTYPE))?;
         for (row, col, value) in self.entries() {
-            output[row as usize].add_value(vector.product(col as usize, value.numeric())?)?;
+            output[row as usize].push(vector.product(col as usize, value.numeric())?)?;
         }
-        Ok(output)
+        output.into_iter().map(WideAccumulator::finish).collect()
     }
 }
