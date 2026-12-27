@@ -47,7 +47,9 @@ pub use kira_matrix_io::{
 };
 pub use kira_matrix_io::{MatrixSlot, SparseLimits, market};
 
-pub use algebra::{Arithmetic, Elementwise, ProductLimits, elementwise, matvec, spgemm};
+pub use algebra::{
+    Arithmetic, Elementwise, ProductLimits, elementwise, elementwise_limited, matvec, spgemm,
+};
 #[cfg(feature = "linalg")]
 pub use centering::FeatureCenter;
 pub use dataset::{AnnotatedMatrix, AxisMetadata, MatrixLayer, MatrixState, MetadataColumn};

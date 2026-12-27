@@ -12,6 +12,9 @@ where
     I: kira_matrix::Index + Sync,
     T::Sum: Send,
 {
+    if matrix.nnz() > cli.max_entries {
+        return Err("eager input exceeds --max-entries".into());
+    }
     validate_values(cli, matrix.data())?;
     let shape = matrix.shape();
     let observations = cli
@@ -276,7 +279,13 @@ where
                 _ => kira_matrix::Elementwise::Multiply,
             };
             let right = read_rhs::<T::Sum>(cli, &binary.right, matrix.layout())?;
-            let result = kira_matrix::elementwise(matrix, right.view(), op, ZeroPolicy::Drop)?;
+            let result = kira_matrix::elementwise_limited(
+                matrix,
+                right.view(),
+                op,
+                ZeroPolicy::Drop,
+                cli.max_entries,
+            )?;
             save(&binary.output, result.view(), cli.max_segments)?;
         }
         Command::Vstack(binary) | Command::Hstack(binary) => {
@@ -287,6 +296,14 @@ where
             };
             let left = as_csr(matrix, cli.max_segments)?;
             let right = read_rhs::<T>(cli, &binary.right, Layout::Csr)?;
+            if left
+                .view()
+                .nnz()
+                .checked_add(right.view().nnz())
+                .is_none_or(|n| n > cli.max_entries)
+            {
+                return Err("concatenation exceeds --max-entries".into());
+            }
             let joined = kira_matrix::concatenate(&[left.view(), right.view()], axis, Layout::Csr)?;
             save(&binary.output, joined.view(), cli.max_segments)?;
         }

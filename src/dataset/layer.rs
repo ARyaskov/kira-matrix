@@ -67,13 +67,15 @@ impl<T: Value, I: Index, P: Index> MatrixLayer<T, I, P> {
         var: &[u64],
         max_entries: usize,
     ) -> Result<MatrixLayer<T>, Error> {
+        let matrix = self.matrix.view().select(obs, var, max_entries)?;
+        let remaining = max_entries - matrix.view().nnz();
         Ok(MatrixLayer {
-            matrix: self.matrix.view().select(obs, var, max_entries)?,
+            matrix,
             state: self.state,
             provenance: self.provenance.clone(),
             missing: self
                 .missing()
-                .map(|mask| mask.view().select(obs, var, max_entries).map(Arc::new))
+                .map(|mask| mask.view().select(obs, var, remaining).map(Arc::new))
                 .transpose()?,
         })
     }

@@ -208,7 +208,7 @@ impl<T: Value, I: Index, P: Index> AnnotatedMatrix<T, I, P> {
         Ok(())
     }
 
-    /// Reindexes the primary matrix, every named layer, labels and the
+    /// Reindexes the primary matrix, every named layer, labels and
     /// each layer's missing-value mask together. Axis identifiers must remain unique.
     pub fn select(
         &self,
@@ -224,8 +224,13 @@ impl<T: Value, I: Index, P: Index> AnnotatedMatrix<T, I, P> {
             var_metadata,
             None,
         )?;
+        let mut remaining = max_entries
+            - dataset.primary.matrix().view().nnz()
+            - dataset.missing().map_or(0, |mask| mask.view().nnz());
         for (name, layer) in &self.layers {
-            dataset.insert_layer(name.clone(), layer.select(obs, var, max_entries)?)?;
+            let selected = layer.select(obs, var, remaining)?;
+            remaining -= selected.stored_entries();
+            dataset.insert_layer(name.clone(), selected)?;
         }
         Ok(dataset)
     }

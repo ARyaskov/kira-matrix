@@ -65,6 +65,26 @@ where
     J: Index,
     Q: Index,
 {
+    elementwise_limited(left, right, op, zeros, usize::MAX)
+}
+
+/// Stop before appending an entry that exceeds the materialization budget.
+pub fn elementwise_limited<T, R, I, P, J, Q>(
+    left: SparseView<'_, T, I, P>,
+    right: SparseView<'_, R, J, Q>,
+    op: Elementwise,
+    zeros: ZeroPolicy,
+    limit: usize,
+) -> Result<SparseMatrix<T::Sum, J>, Error>
+where
+    T: Value,
+    R: Value<Sum = T::Sum>,
+    T::Sum: Arithmetic,
+    I: Index,
+    P: Index,
+    J: Index,
+    Q: Index,
+{
     if left.shape() != right.shape() {
         return Err(Error::ShapeMismatch {
             left: left.shape(),
@@ -73,7 +93,7 @@ where
     }
     if left.layout() != right.layout() {
         let right = right.to_layout::<J, Q>(left.layout())?;
-        return elementwise(left, right.view(), op, zeros);
+        return elementwise_limited(left, right.view(), op, zeros, limit);
     }
 
     let mut offsets = capacity(left.indptr().len())?;
@@ -122,6 +142,9 @@ where
                 Elementwise::Multiply => continue,
             };
             if zeros == ZeroPolicy::Keep || !value.is_zero() {
+                if indices.len() >= limit {
+                    return Err(Error::LimitExceeded("elementwise output entries"));
+                }
                 indices.try_reserve(1).map_err(|_| Error::Allocation)?;
                 values.try_reserve(1).map_err(|_| Error::Allocation)?;
                 indices.push(J::from_u64(key)?);

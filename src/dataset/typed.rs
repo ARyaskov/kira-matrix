@@ -17,6 +17,9 @@ macro_rules! typed_layers {
         )+
 
         impl<I: Index, P: Index> TypedMatrixLayer<I, P> {
+            pub fn stored_entries(&self)->usize{
+                match self {$(Self::$kind(layer)=> layer.matrix().view().nnz()+layer.missing().map_or(0,|mask|mask.view().nnz())),+}
+            }
             pub fn dtype(&self) -> DType {
                 match self {
                     $(Self::$kind(_) => DType::$kind),+
