@@ -875,7 +875,9 @@ dependencies = [
 
 [[package]]
 name = "kira-scio"
-version = "0.4.0"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4712054734cde25c97fee8beb545bf7cdd77bb4357b2a91915e8f6d6c8d6b4e3"
 dependencies = [
  "flate2",
  "hdf5-metno",

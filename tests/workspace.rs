@@ -104,3 +104,54 @@ mod single_cell {
         assert_eq!(reader.read_mtx_counts().unwrap().values(), [2]);
     }
 }
+
+#[test]
+fn workspace_dependencies_are_portable() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .canonicalize()
+        .unwrap();
+    let output = std::process::Command::new(env!("CARGO"))
+        .current_dir(&root)
+        .args(["metadata", "--format-version", "1", "--no-deps", "--locked"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let metadata: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    for package in metadata["packages"].as_array().unwrap() {
+        for dep in package["dependencies"].as_array().unwrap() {
+            if let Some(path) = dep["path"].as_str() {
+                assert!(
+                    std::path::Path::new(path)
+                        .canonicalize()
+                        .unwrap()
+                        .starts_with(&root),
+                    "{dep}"
+                );
+            }
+            if dep["name"] == "kira-scio" {
+                assert!(
+                    dep["source"]
+                        .as_str()
+                        .is_some_and(|s| s.starts_with("registry+"))
+                );
+            }
+        }
+    }
+}
+
+#[cfg(feature = "kira")]
+#[test]
+fn registry_reader_counts_zero_duplicates() {
+    let d = tempfile::tempdir().unwrap();
+    let path = d.path().join("matrix.mtx");
+    std::fs::write(
+        &path,
+        "%%MatrixMarket matrix coordinate integer general\n1 1 2\n1 1 0\n1 1 5\n",
+    )
+    .unwrap();
+    let data = kira_matrix::integration::kira_scio::Reader::new(&path)
+        .read_typed::<u64>()
+        .unwrap();
+    assert_eq!(data.metadata.report.merged_duplicates, 1);
+    assert_eq!(data.matrix.values(), &[5]);
+}
