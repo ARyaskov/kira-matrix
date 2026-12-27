@@ -1306,34 +1306,12 @@ where
             check_axis_length(shape, Direction::Rows, cli.max_segments)?;
             check_axis_length(shape, Direction::Columns, cli.max_segments)?;
             let matrix = oriented(matrix, observations);
-            let mut options = svd_options(decomposition);
-            // Entries and a second triplet or output population can coexist
-            // during construction. Charge a conservative sparse payload.
-            let matrix_bytes = matrix
-                .nnz()
-                .checked_mul(160)
-                .and_then(|entries| {
-                    matrix
-                        .indptr()
-                        .len()
-                        .checked_mul(24)
-                        .and_then(|bytes| entries.checked_add(bytes))
-                })
-                .and_then(|bytes| {
-                    let shape = matrix.shape();
-                    let axes = usize::try_from(shape.rows.checked_add(shape.cols)?)
-                        .ok()?
-                        .checked_mul(8)?;
-                    bytes.checked_add(axes)
-                })
-                .ok_or("LSI intermediate size overflow")?;
-            options.memory_bytes = options
-                .memory_bytes
-                .checked_sub(matrix_bytes)
-                .ok_or("TF-IDF workspace exceeds --memory-bytes")?;
-            let tfidf = kira_matrix::tfidf(matrix, *scale, weighting(*profile))?;
-            let mut result = kira_matrix::truncated_svd(&tfidf.view(), options)?;
-            result.managed_bytes += matrix_bytes;
+            let result = kira_matrix::lsi(
+                matrix,
+                *scale,
+                weighting(*profile),
+                svd_options(decomposition),
+            )?;
             write_decomposition(stdout, &result, None, decomposition)?;
         }
         Command::Log1p(output) => save(output, matrix.log1p()?.view(), cli.max_segments)?,

@@ -216,7 +216,7 @@ impl<O: MatrixOperator> MatrixOperator for Scaled<O> {
     }
 }
 
-fn validate_output(output: &[f64]) -> Result<(), Error> {
+pub(crate) fn validate_output(output: &[f64]) -> Result<(), Error> {
     if output.iter().any(|value| !value.is_finite()) {
         return Err(Error::Overflow("matrix operator"));
     }

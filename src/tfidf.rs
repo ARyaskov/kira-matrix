@@ -1,6 +1,10 @@
 //! Term-frequency and inverse-document-frequency transformations.
 
-use crate::{Error, ExactFloat, Index, SparseMatrix, SparseView, Value, capacity, filled};
+use crate::{
+    Error, ExactFloat, Index, MatrixOperator, Shape, SparseMatrix, SparseView, Value, capacity,
+    filled,
+    operator::{panel_shape, validate_output},
+};
 
 /// Controls the weighting formula for an observations-by-features matrix.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -120,4 +124,86 @@ pub fn tfidf<T: ExactFloat, I: Index, P: Index>(
         indices,
         transformed,
     )
+}
+
+/// A borrowed TF-IDF matrix that retains only the axis totals and weights.
+/// Forward and adjoint products apply the formula to each stored coordinate.
+pub struct TfidfOperator<'a, T, I = u32, P = u64> {
+    matrix: SparseView<'a, T, I, P>,
+    weights: TfidfWeights,
+}
+
+impl<'a, T: ExactFloat, I: Index, P: Index> TfidfOperator<'a, T, I, P> {
+    pub fn new(
+        matrix: SparseView<'a, T, I, P>,
+        scale: f64,
+        profile: TfidfProfile,
+    ) -> Result<Self, Error> {
+        let weights = TfidfWeights::new(matrix, scale, profile)?;
+        Ok(Self { matrix, weights })
+    }
+}
+
+fn axis_bytes(shape: Shape) -> Result<usize, Error> {
+    shape
+        .rows
+        .checked_add(shape.cols)
+        .and_then(|axes| usize::try_from(axes).ok())
+        .and_then(|count| count.checked_mul(size_of::<f64>()))
+        .ok_or(Error::Overflow("TF-IDF axis buffers"))
+}
+
+impl<T: ExactFloat, I: Index, P: Index> MatrixOperator for TfidfOperator<'_, T, I, P> {
+    fn shape(&self) -> Shape {
+        self.matrix.shape()
+    }
+
+    fn workspace_bytes(&self, _width: usize) -> Result<usize, Error> {
+        axis_bytes(self.matrix.shape())
+    }
+
+    fn apply(
+        &self,
+        transpose: bool,
+        width: usize,
+        input: &[f64],
+        output: &mut [f64],
+    ) -> Result<(), Error> {
+        panel_shape(self.shape(), transpose, width, input, output)?;
+        output.fill(0.0);
+        if width == 0 {
+            return Ok(());
+        }
+        let kernel = kira_matrix_core::support::RowKernel::new()?;
+        for (row, col, value) in self.matrix.entries() {
+            let weight = self.weights.weight(row, col, value.exact_f64()?)?;
+            if weight == 0.0 {
+                continue;
+            }
+            let (target, source) = if transpose { (col, row) } else { (row, col) };
+            let source = source as usize * width;
+            let target = target as usize * width;
+            kernel.add_scaled(
+                &mut output[target..target + width],
+                &input[source..source + width],
+                weight,
+            );
+        }
+        validate_output(output)
+    }
+}
+
+/// Computes uncentered SVD of the weighted matrix without allocating its values.
+#[cfg(feature = "linalg")]
+pub fn lsi<T: ExactFloat, I: Index, P: Index>(
+    matrix: SparseView<'_, T, I, P>,
+    scale: f64,
+    profile: TfidfProfile,
+    options: crate::SvdOptions,
+) -> Result<crate::TruncatedSvd, crate::PcaError> {
+    if axis_bytes(matrix.shape())? > options.memory_bytes {
+        return Err(Error::LimitExceeded("TF-IDF axis buffers").into());
+    }
+    let operator = TfidfOperator::new(matrix, scale, profile)?;
+    crate::truncated_svd(&operator, options)
 }

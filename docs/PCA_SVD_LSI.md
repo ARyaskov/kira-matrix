@@ -55,3 +55,9 @@ installed Signac package to compare the CLI outputs with `RunTFIDF.default`.
 The optional `--signac-source` argument selects the corresponding R source
 file from a trusted Signac release when only the Matrix package is installed.
 The script prints the package version or the source digest used by the oracle.
+
+LSI borrows the original sparse arrays and computes weights while applying
+forward and adjoint products. It budgets one `f64` per observation and one
+per feature in addition to the dense SVD workspace. Logarithmic Signac
+weights are evaluated on each sparse pass. The native and Signac 2 profiles
+have no per-entry logarithm.

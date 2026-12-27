@@ -99,3 +99,76 @@ fn profiles_reject_invalid_scale_and_negative_values() {
         ));
     }
 }
+
+#[test]
+fn lazy_tfidf_matches_forward_and_adjoint_products() {
+    use kira_matrix::{MatrixOperator, TfidfOperator};
+
+    let source = input();
+    let csc = source.view().to_layout::<u32, u64>(Layout::Csc).unwrap();
+    for view in [source.view(), csc.view()] {
+        for profile in [
+            TfidfProfile::KiraNative,
+            TfidfProfile::Signac1,
+            TfidfProfile::Signac2,
+            TfidfProfile::Signac3,
+        ] {
+            let explicit = tfidf(view, 10.0, profile).unwrap();
+            let lazy = TfidfOperator::new(view, 10.0, profile).unwrap();
+            assert_eq!(lazy.workspace_bytes(2).unwrap(), (3 + 4) * size_of::<f64>());
+            for (transpose, input, len) in [
+                (false, &[1.0, -3.0, 0.0, 4.0, 2.0, 0.5, -1.0, 5.0][..], 6),
+                (true, &[2.0, 0.5, -3.0, 0.0, 1.0, 8.0][..], 8),
+            ] {
+                let mut actual = vec![f64::NAN; len];
+                let mut expected = vec![0.0; len];
+                lazy.apply(transpose, 2, input, &mut actual).unwrap();
+                explicit
+                    .view()
+                    .apply(transpose, 2, input, &mut expected)
+                    .unwrap();
+                assert_eq!(actual, expected);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "linalg")]
+#[test]
+fn lsi_accounts_for_axis_buffers_and_matches_materialized_decomposition() {
+    use kira_matrix::{PcaError, SvdOptions, lsi, truncated_svd};
+
+    let source = input();
+    let view = source.view();
+    let options = SvdOptions::default();
+    let explicit = tfidf(view, 10.0, TfidfProfile::Signac1).unwrap();
+    let expected = truncated_svd(&explicit.view(), options).unwrap();
+    let axis_bytes = (3 + 4) * size_of::<f64>();
+    let budget = expected.managed_bytes + axis_bytes;
+    let actual = lsi(
+        view,
+        10.0,
+        TfidfProfile::Signac1,
+        SvdOptions {
+            memory_bytes: budget,
+            ..options
+        },
+    )
+    .unwrap();
+    assert_eq!(actual.managed_bytes, budget);
+    assert_eq!(actual.singular_values, expected.singular_values);
+    for memory_bytes in [axis_bytes - 1, budget - 1] {
+        assert!(matches!(
+            lsi(
+                view,
+                10.0,
+                TfidfProfile::Signac1,
+                SvdOptions {
+                    memory_bytes,
+                    ..options
+                }
+            ),
+            Err(PcaError::Matrix(Error::LimitExceeded(_)))
+        ));
+    }
+}

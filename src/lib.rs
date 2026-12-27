@@ -48,3 +48,7 @@ pub use operator::{Centered, MatrixOperator, Scaled};
 
 mod tfidf;
 pub use tfidf::{TfidfProfile, tfidf};
+
+pub use tfidf::TfidfOperator;
+#[cfg(feature = "linalg")]
+pub use tfidf::lsi;
