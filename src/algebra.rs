@@ -50,14 +50,20 @@ pub enum Elementwise {
 
 /// Combines CSR/CSC matrices into the left input's layout. Add and subtract
 /// merge the union of stored coordinates. Multiply intersects them.
-pub fn elementwise<T: Value, I: Index, P: Index>(
+pub fn elementwise<T, R, I, P, J, Q>(
     left: SparseView<'_, T, I, P>,
-    right: SparseView<'_, T, I, P>,
+    right: SparseView<'_, R, J, Q>,
     op: Elementwise,
     zeros: ZeroPolicy,
-) -> Result<SparseMatrix<T::Sum, I>, Error>
+) -> Result<SparseMatrix<T::Sum, J>, Error>
 where
+    T: Value,
+    R: Value<Sum = T::Sum>,
     T::Sum: Arithmetic,
+    I: Index,
+    P: Index,
+    J: Index,
+    Q: Index,
 {
     if left.shape() != right.shape() {
         return Err(Error::ShapeMismatch {
@@ -66,7 +72,7 @@ where
         });
     }
     if left.layout() != right.layout() {
-        let right = right.to_layout::<I, P>(left.layout())?;
+        let right = right.to_layout::<J, Q>(left.layout())?;
         return elementwise(left, right.view(), op, zeros);
     }
 
@@ -79,12 +85,12 @@ where
         let (b_indices, b_values) = right.segment(major).expect("validated segment");
         let mut a = a_indices
             .iter()
-            .copied()
+            .map(|index| index.to_u64())
             .zip(a_values.iter().map(|v| v.widen()))
             .peekable();
         let mut b = b_indices
             .iter()
-            .copied()
+            .map(|index| index.to_u64())
             .zip(b_values.iter().map(|v| v.widen()))
             .peekable();
         while a.peek().is_some() || b.peek().is_some() {
@@ -118,7 +124,7 @@ where
             if zeros == ZeroPolicy::Keep || !value.is_zero() {
                 indices.try_reserve(1).map_err(|_| Error::Allocation)?;
                 values.try_reserve(1).map_err(|_| Error::Allocation)?;
-                indices.push(key);
+                indices.push(J::from_u64(key)?);
                 values.push(value);
             }
         }
@@ -167,13 +173,19 @@ pub struct ProductLimits {
 
 /// Row-expansion sparse matrix multiplication. CSR inputs permit direct row
 /// access without an internal conversion or full symbolic copy of the output.
-pub fn spgemm<T: Value, I: Index, P: Index>(
+pub fn spgemm<T, R, I, P, J, Q>(
     left: SparseView<'_, T, I, P>,
-    right: SparseView<'_, T, I, P>,
+    right: SparseView<'_, R, J, Q>,
     limits: ProductLimits,
-) -> Result<SparseMatrix<T::Sum, I>, Error>
+) -> Result<SparseMatrix<T::Sum, J>, Error>
 where
+    T: Value,
+    R: Value<Sum = T::Sum>,
     T::Sum: Arithmetic,
+    I: Index,
+    P: Index,
+    J: Index,
+    Q: Index,
 {
     check_hardware()?;
     if left.shape().cols != right.shape().rows {
@@ -191,7 +203,7 @@ where
     let mut indices = Vec::new();
     let mut values = Vec::new();
     let mut products = 0_u64;
-    let mut candidates = HashMap::<I, T::Sum>::new();
+    let mut candidates = HashMap::<J, T::Sum>::new();
     let mut row_values = Vec::new();
     offsets.push(0);
     for row in 0..left.indptr().len() - 1 {
@@ -200,6 +212,7 @@ where
             if a.is_zero() {
                 continue;
             }
+            let a = a.widen();
             let (b_indices, b_values) = right
                 .segment(inner.to_u64() as usize)
                 .expect("validated inner dimension");
@@ -211,7 +224,7 @@ where
                     return Err(Error::LimitExceeded("intermediate products"));
                 }
                 products += 1;
-                let product = a.widen().multiply(b.widen())?;
+                let product = a.multiply(b.widen())?;
                 if let Some(sum) = candidates.get_mut(&col) {
                     *sum = sum.add(product)?;
                 } else {

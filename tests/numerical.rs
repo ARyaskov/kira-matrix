@@ -90,7 +90,7 @@ fn sparse_arithmetic_matches_dense_matrix_and_checks_limits() {
             Err(Error::LimitExceeded(_))
         ));
     }
-    let a_csc = a.view().to_layout(Layout::Csc).unwrap();
+    let a_csc = a.view().to_layout::<u32, u64>(Layout::Csc).unwrap();
     assert_eq!(matvec(a.view(), &[4, 5, 6]).unwrap(), [26, 14]);
     assert_eq!(matvec(a_csc.view(), &[4, 5, 6]).unwrap(), [26, 14]);
     let doubled = elementwise(a.view(), a_csc.view(), Elementwise::Add, ZeroPolicy::Drop).unwrap();

@@ -275,9 +275,8 @@ where
                 Command::Subtract(_) => kira_matrix::Elementwise::Subtract,
                 _ => kira_matrix::Elementwise::Multiply,
             };
-            let left = as_csr(matrix.cast::<T::Sum>()?.view(), cli.max_segments)?;
-            let right = read_rhs::<T::Sum>(cli, &binary.right)?;
-            let result = kira_matrix::elementwise(left.view(), right.view(), op, ZeroPolicy::Drop)?;
+            let right = read_rhs::<T::Sum>(cli, &binary.right, matrix.layout())?;
+            let result = kira_matrix::elementwise(matrix, right.view(), op, ZeroPolicy::Drop)?;
             save(&binary.output, result.view(), cli.max_segments)?;
         }
         Command::Vstack(binary) | Command::Hstack(binary) => {
@@ -287,13 +286,13 @@ where
                 Axis::Columns
             };
             let left = as_csr(matrix, cli.max_segments)?;
-            let right = read_rhs::<T>(cli, &binary.right)?;
+            let right = read_rhs::<T>(cli, &binary.right, Layout::Csr)?;
             let joined = kira_matrix::concatenate(&[left.view(), right.view()], axis, Layout::Csr)?;
             save(&binary.output, joined.view(), cli.max_segments)?;
         }
         Command::Spgemm(binary) => {
-            let left = as_csr(matrix.cast::<T::Sum>()?.view(), cli.max_segments)?;
-            let right = read_rhs::<T::Sum>(cli, &binary.right)?;
+            let left = kira_matrix::Csr::new(matrix, cli.max_segments)?;
+            let right = read_rhs::<T::Sum>(cli, &binary.right, Layout::Csr)?;
             let result = kira_matrix::spgemm(
                 left.view(),
                 right.view(),

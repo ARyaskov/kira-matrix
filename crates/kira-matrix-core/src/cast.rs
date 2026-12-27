@@ -8,7 +8,7 @@ pub enum Numeric {
 }
 
 /// Checked dtype conversions for the supported primitive matrix values.
-pub trait ExactCast: ExactFloat {
+pub trait ExactCast: ExactFloat + 'static {
     fn numeric(self) -> Numeric;
     fn from_numeric(value: Numeric) -> Result<Self, Error>;
 }
@@ -127,5 +127,26 @@ impl<T: ExactCast, I: Index, P: Index> SparseView<'_, T, I, P> {
     /// Clips stored values to an interval containing zero.
     pub fn clip(self, min: f64, max: f64) -> Result<SparseMatrix<f64, I, P>, Error> {
         crate::pipeline::apply_single(self, Transform::Clip { min, max })
+    }
+}
+
+impl<T: ExactCast, I: Index, P: Index> SparseMatrix<T, I, P> {
+    /// Converts the values exactly, taking ownership of existing offsets and
+    /// indices. When the scalar type already matches, reuses its buffer too.
+    pub fn cast_into<U: ExactCast>(self) -> Result<SparseMatrix<U, I, P>, Error> {
+        let view = self.view();
+        let (shape, layout) = (view.shape(), view.layout());
+        let (offsets, indices, mut values) = self.into_parts();
+        let owned_values = &mut values as &mut dyn std::any::Any;
+        let converted = if let Some(values) = owned_values.downcast_mut::<Vec<U>>() {
+            std::mem::take(values)
+        } else {
+            let mut converted = crate::capacity(values.len())?;
+            for value in values {
+                converted.push(U::from_numeric(value.numeric())?);
+            }
+            converted
+        };
+        SparseMatrix::new(shape, layout, offsets, indices, converted)
     }
 }

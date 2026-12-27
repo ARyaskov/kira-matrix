@@ -2,8 +2,8 @@ use std::{hint::black_box, time::Instant};
 
 use kira_matrix::dataset::MaskedMatrixView;
 use kira_matrix::{
-    Axis, CooMatrix, DuplicatePolicy, Layout, ProductLimits, Shape, ZeroPolicy, matvec, spgemm,
-    spmm,
+    Axis, CooMatrix, DuplicatePolicy, Elementwise, Layout, ProductLimits, Shape, ZeroPolicy,
+    elementwise, matvec, spgemm, spmm,
 };
 
 fn measure<T>(operation: &str, kernel: impl FnOnce() -> T) -> T {
@@ -60,6 +60,22 @@ fn main() {
         side as usize * (side as usize).min(15)
     );
     assert_eq!(product.view().sum().unwrap(), u64::from(side) * 36 * 36);
+    let rhs_wide = view.cast::<u64>().unwrap();
+    let add_widened = measure("add_native_left", || {
+        elementwise(view, rhs_wide.view(), Elementwise::Add, ZeroPolicy::Drop).unwrap()
+    });
+    let add_precast = measure("add_precast_left", || {
+        let lhs_wide = view.cast::<u64>().unwrap();
+        elementwise(
+            lhs_wide.view(),
+            rhs_wide.view(),
+            Elementwise::Add,
+            ZeroPolicy::Drop,
+        )
+        .unwrap()
+    });
+    assert_eq!(add_widened.view().data(), add_precast.view().data());
+    assert_eq!(add_widened.view().sum().unwrap(), u64::from(side) * 72);
 
     let groups = vec![0_u64; side as usize];
     let benchmark = |label, missing_count| {

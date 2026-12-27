@@ -688,8 +688,10 @@ fn as_csr<T: CliValue, I: kira_matrix::Index>(
 fn read_rhs<T: ExactCast>(
     cli: &Cli,
     path: &Path,
+    layout: Layout,
 ) -> Result<kira_matrix::SparseMatrix<T, u64>, Box<dyn Error>> {
     let options = MarketOptions {
+        layout,
         duplicates: if cli.command.reject_duplicates() {
             DuplicatePolicy::Reject
         } else {
@@ -697,13 +699,13 @@ fn read_rhs<T: ExactCast>(
         },
         max_entries: cli.max_entries,
         max_major_dimension: cli.max_segments,
-        ..MarketOptions::default()
+        zeros: ZeroPolicy::Keep,
     };
     let right = match read_matrix_market(BufReader::new(File::open(path)?), options)? {
-        MarketMatrix::Integer(matrix) => matrix.view().cast::<T>()?,
-        MarketMatrix::Unsigned(matrix) => matrix.view().cast::<T>()?,
-        MarketMatrix::Real(matrix) => matrix.view().cast::<T>()?,
-        MarketMatrix::Pattern(matrix) => matrix.view().cast::<T>()?,
+        MarketMatrix::Integer(matrix) => matrix.cast_into::<T>()?,
+        MarketMatrix::Unsigned(matrix) => matrix.cast_into::<T>()?,
+        MarketMatrix::Real(matrix) => matrix.cast_into::<T>()?,
+        MarketMatrix::Pattern(matrix) => matrix.cast_into::<T>()?,
     };
     Ok(right)
 }
