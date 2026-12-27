@@ -1,0 +1,94 @@
+//! Validate typed single-cell imports and resolve their observation keys.
+use super::*;
+use kira_matrix::integration::{
+    kira_scio::{CanonicalData, Scalar},
+    scio,
+};
+pub(super) fn execute_import<T>(
+    cli: &Cli,
+    data: CanonicalData<T>,
+    stdout: &mut impl Write,
+) -> CliResult
+where
+    T: Scalar + ExactCast + CliValue + Sync,
+    T::Sum: Arithmetic + ExactCast + CliValue + Value<Sum = T::Sum> + std::str::FromStr + Send,
+{
+    let input = cli.command.input();
+    let selection = input.feature_type.as_deref();
+    if cli.command.reject_duplicates() && data.metadata.report.merged_duplicates != 0 {
+        return Err("duplicate coordinates in single-cell input".into());
+    }
+    let report = &data.metadata.report;
+    if cli.command.reject_duplicates() {
+        if !report.duplicate_gene_ids.is_empty() || !report.duplicate_barcodes.is_empty() {
+            return Err("duplicate feature ID or barcode in single-cell input".into());
+        }
+        if data.metadata.format == "mtx10x" && report.explicit_zeros > 0 {
+            check_raw_coordinates(&data.metadata.provenance.source_path, cli.max_entries)?;
+        }
+    }
+    if matches!(cli.command, Command::Inspect(_)) {
+        for (label, n) in [
+            ("duplicate_gene_ids", report.duplicate_gene_ids.len()),
+            ("duplicate_barcodes", report.duplicate_barcodes.len()),
+            ("merged_duplicates", report.merged_duplicates),
+            ("missing_values", report.missing_values),
+            ("precision_losses", report.precision_loss_count),
+            ("explicit_zeros", report.explicit_zeros),
+        ] {
+            writeln!(stdout, "{label}\t{n}")?;
+        }
+    }
+    let types = data.metadata.feature_types.as_deref();
+    if selection.is_some() && (types.is_none() || data.matrix.n_genes() == 0) {
+        return Err("missing or unmatched feature type".into());
+    }
+    if let Some(types) = types {
+        let unique = types.iter().collect::<std::collections::BTreeSet<_>>();
+        if matches!(cli.command, Command::Inspect(_)) {
+            for name in &unique {
+                writeln!(stdout, "feature_type\t{name:?}")?;
+            }
+        }
+        if cli.command.needs_observations() && unique.len() > 1 && selection.is_none() {
+            return Err(
+                "mixed modalities require --feature-type NAME, all or separate (normalize only)"
+                    .into(),
+            );
+        }
+        if selection == Some("separate")
+            && let Command::Normalize { output, target_sum } = &cli.command
+        {
+            validate_values(cli, data.matrix.values())?;
+            let values = kira_matrix::integration::normalize_modalities(
+                scio(&data.matrix)?,
+                types,
+                *target_sum,
+            )?;
+            return save(output, values.view(), cli.max_segments);
+        }
+    }
+    if let Command::Pseudobulk { labels, .. } = &cli.command {
+        if matches!(cli.observations, Some(Direction::Rows))
+            || data.metadata.report.synthesized_barcodes != 0
+        {
+            return Err("pseudobulk requires real cell barcodes on columns".into());
+        }
+        labels
+            .set(data.metadata.barcodes.clone())
+            .map_err(|_| "duplicate axis assignment")?;
+    }
+    let labels = match cli.command {
+        Command::Var(_) if input.symbols => Some(&data.metadata.gene_symbols),
+        Command::Var(_) => Some(&data.metadata.gene_ids),
+        Command::Obs(_) => Some(&data.metadata.barcodes),
+        _ => None,
+    };
+    if let Some(labels) = labels {
+        for label in labels {
+            writeln!(stdout, "{label:?}")?;
+        }
+        return Ok(());
+    }
+    execute(cli, scio(&data.matrix)?, Orientation::GenesByCells, stdout)
+}

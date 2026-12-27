@@ -53,7 +53,12 @@ pub(super) fn check_missing_coverage(cli: &Cli, format: InputFormat) -> CliResul
     Ok(())
 }
 
-pub(super) fn read(cli: &Cli, backend: Backend, stdout: &mut impl Write) -> CliResult {
+pub(super) fn read(
+    cli: &Cli,
+    backend: Backend,
+    plan: &ExecutionPlan,
+    stdout: &mut impl Write,
+) -> CliResult {
     let input = cli.command.input();
     macro_rules! access {
         ($method:ident, $($arg:expr),* $(,)?) => {{
@@ -66,7 +71,7 @@ pub(super) fn read(cli: &Cli, backend: Backend, stdout: &mut impl Write) -> CliR
         }};
     }
     let limits = kira_matrix::SparseLimits {
-        max_entries: if backed_block(cli).is_some() {
+        max_entries: if plan.block.is_some() {
             cli.max_input_entries
         } else {
             cli.max_entries
@@ -115,7 +120,7 @@ pub(super) fn read(cli: &Cli, backend: Backend, stdout: &mut impl Write) -> CliR
         writeln!(stdout, "{}\t{}", shape.rows, shape.cols)?;
         return Ok(());
     }
-    if let Some(block) = backed_block(cli) {
+    if let Some(block) = plan.block {
         if let Some(scale @ (Scale::Counts | Scale::FractionalCounts | Scale::Binary)) =
             cli.input_state
         {
@@ -168,7 +173,7 @@ pub(super) fn read(cli: &Cli, backend: Backend, stdout: &mut impl Write) -> CliR
         if let Command::Pseudobulk { output, .. } | Command::Aggregate { output, .. } = &cli.command
         {
             let shape = access!(sparse_shape, &input.input, slot, limits).map_err(backed_error)?;
-            let observations = cli.observations.unwrap_or(Direction::Rows);
+            let observations = plan.observations;
             check_axis_length(shape, observations, cli.max_segments)?;
             let design = grouping::resolve(
                 cli,
@@ -243,10 +248,7 @@ pub(super) fn read(cli: &Cli, backend: Backend, stdout: &mut impl Write) -> CliR
                     slot,
                     limits,
                     writer,
-                    (
-                        cli.observations.unwrap_or(Direction::Rows).into(),
-                        *target_sum,
-                    ),
+                    (plan.observations.into(), *target_sum,),
                     block,
                     layout,
                 )
@@ -383,13 +385,6 @@ fn save_backed_result(
     max_segments: usize,
 ) -> CliResult {
     with_matrix!(result, matrix => save(output, matrix.view(), max_segments))
-}
-
-fn backed_block(cli: &Cli) -> Option<std::num::NonZeroUsize> {
-    cli.block_entries.or_else(|| {
-        matches!(cli.command, Command::Vstack(_) | Command::Hstack(_))
-            .then(|| std::num::NonZeroUsize::new(65536).unwrap())
-    })
 }
 
 fn concatenate_backed(

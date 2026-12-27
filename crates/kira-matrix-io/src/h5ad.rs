@@ -718,6 +718,33 @@ pub fn axis_keys(
     read_text_key(&group, &key, limit, true)
 }
 
+/// Reads modality labels for the variable axis belonging to the selected slot.
+pub fn feature_types(
+    path: &Path,
+    slot: MatrixSlot<'_>,
+    limit: usize,
+) -> Result<Option<Vec<String>>, H5adError> {
+    let file = File::open(path)?;
+    let var_path = slot.var_path();
+    if !file.link_exists(var_path) {
+        return Ok(None);
+    }
+    let group = file.group(var_path)?;
+    let mut result = None;
+    for name in ["feature_types", "feature_type"] {
+        if group.link_exists(name) {
+            let types = read_text_key(&group, name, limit, true)?;
+            if result.as_ref().is_some_and(|previous| *previous != types) {
+                return Err(
+                    Error::InvalidStructure("conflicting AnnData feature type columns").into(),
+                );
+            }
+            result = Some(types);
+        }
+    }
+    Ok(result)
+}
+
 fn read_text_key(
     group: &Group,
     key: &str,

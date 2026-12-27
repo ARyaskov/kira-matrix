@@ -430,3 +430,67 @@ fn strict_validation_sees_duplicates_hidden_by_zero_elision() {
         }
     }
 }
+
+#[test]
+fn fractional_mex_uses_verified_composite_observation_keys() {
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path();
+    fs::write(
+        dir.join("matrix.mtx"),
+        "%%MatrixMarket matrix coordinate real general\n1 2 2\n1 1 1.25\n1 2 0.5\n",
+    )
+    .unwrap();
+    fs::write(dir.join("features.tsv"), "g\tG\n").unwrap();
+    fs::write(dir.join("barcodes.tsv"), "B\nA\n").unwrap();
+    let design = dir.join("design.tsv");
+    let keys = dir.join("ids.tsv");
+    let out = dir.join("out.mtx");
+    fs::write(&design, "barcode\tsample_id\nA\td1\nB\td2\n").unwrap();
+    let args = [
+        "pseudobulk",
+        "--metadata",
+        design.to_str().unwrap(),
+        "--input-state",
+        "fractional-counts",
+        "--sample-key",
+        "--cell-ids",
+        keys.to_str().unwrap(),
+        "--output",
+        out.to_str().unwrap(),
+    ];
+    fs::write(&keys, "d2\tB\nd1\tA\n").unwrap();
+    let result = run(dir, &args);
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(
+        run(&out, &["sum", "--axis", "columns"]).stdout,
+        b"0.5\n1.25\n"
+    );
+    for invalid in ["d1\tA\nd2\tB\n", "d2\tB\nd1\tC\n", "\tB\nd1\tA\n"] {
+        fs::write(&keys, invalid).unwrap();
+        assert!(!run(dir, &args).status.success());
+    }
+}
+#[test]
+fn fused_operations_share_logarithm_state_checks() {
+    let d = tempfile::tempdir().unwrap();
+    let input = d.path().join("in.mtx");
+    let output = d.path().join("out.mtx");
+    fs::write(
+        &input,
+        "%%MatrixMarket matrix coordinate integer general\n1 1 1\n1 1 2\n",
+    )
+    .unwrap();
+    for command in ["run", "explain"] {
+        let invoke = |state: &str, ops: &str| {
+            let mut args = vec![command, "--operations", ops, "--input-state", state];
+            if command == "run" {
+                args.extend(["--output", output.to_str().unwrap()]);
+            }
+            run(&input, &args)
+        };
+        assert!(!invoke("log-transformed", "log1p").status.success());
+        assert!(!invoke("counts", "log1p,scale:2,log1p").status.success());
+        let result = invoke("counts", "scale:2,log1p");
+        assert!(result.status.success(), "{result:?}");
+    }
+}

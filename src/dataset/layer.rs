@@ -315,10 +315,8 @@ impl<T: ExactCast, I: Index, P: Index> MatrixLayer<T, I, P> {
 fn valid_in_state(value: Numeric, state: MatrixState) -> bool {
     match (state, value) {
         (MatrixState::Counts, value) => u64::from_numeric(value).is_ok(),
-        (MatrixState::FractionalCounts, Numeric::Integer(value)) => value >= 0,
-        (MatrixState::FractionalCounts, Numeric::Float(value)) => value >= 0.0,
-        (MatrixState::Binary, Numeric::Integer(value)) => matches!(value, 0 | 1),
-        (MatrixState::Binary, Numeric::Float(value)) => value == 0.0 || value == 1.0,
+        (MatrixState::FractionalCounts, value) => value.validate_count(true, false).is_ok(),
+        (MatrixState::Binary, value) => value.validate_count(false, true).is_ok(),
         _ => true,
     }
 }

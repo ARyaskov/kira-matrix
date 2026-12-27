@@ -41,7 +41,25 @@ pub(super) fn resolve(cli: &Cli, n: u64) -> Result<Design, Box<dyn Error>> {
     };
     let ordered;
     let ids = match (labels.get(), cell_ids) {
-        (Some(ids), None) => ids,
+        (Some(ids), None) if !sample_key => ids,
+        (Some(ids), Some(path)) if *sample_key => {
+            ordered = read_lines::<String>(path, n)?;
+            if ordered.len() != ids.len()
+                || ordered.iter().zip(ids).any(|(pair, barcode)| {
+                    !pair.split_once('\t').is_some_and(|(sample, id)| {
+                        !sample.trim().is_empty() && id == barcode && !id.contains('\t')
+                    })
+                })
+            {
+                return Err("sample keys must match matrix barcodes in order".into());
+            }
+            &ordered
+        }
+        (_, None) if *sample_key => {
+            return Err(
+                "--sample-key requires ordered sample and barcode pairs in --cell-ids".into(),
+            );
+        }
         (None, Some(path)) => {
             ordered = read_lines::<String>(path, n)?;
             &ordered

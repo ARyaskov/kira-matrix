@@ -167,9 +167,48 @@ def check_transform_layers(directory, suffix):
     assert {record["operation"] for record in records(checked)} == {"normalize", "scale"}
 
 
+def check_native_modalities(directory, suffix):
+    data = ad.AnnData(sparse.csr_matrix([[1, 3]], dtype=np.int32))
+    data.var["feature_types"] = pd.Categorical(["Gene Expression", "Antibody Capture"])
+    source = directory / ("mixed" + suffix)
+    homogeneous = directory / ("rna" + suffix)
+    raw_source = directory / ("raw-mixed" + suffix)
+    out = directory / ("multimodal-normalized" + suffix)
+    out_mtx = directory / ("native-modalities-" + suffix[1:] + ".mtx")
+    read = ad.read_h5ad if suffix == ".h5ad" else ad.read_zarr
+
+    def write(dataset, path):
+        (dataset.write_h5ad if suffix == ".h5ad" else dataset.write_zarr)(path)
+
+    def normalize(path, output, *options, error=None):
+        result = subprocess.run([sys.argv[1], "normalize", "--input", path,
+                                 "--input-state", "counts", "--target-sum", "10000",
+                                 "--output", output, *options], capture_output=True)
+        if error is None:
+            assert result.returncode == 0, result.stderr
+        else:
+            assert result.returncode != 0 and error in result.stderr, result.stderr
+            assert not output.exists()
+
+    write(data, source)
+    normalize(source, out, error=b"mixed AnnData modalities")
+    normalize(source, out, "--feature-type", "Gene Expression", error=b"feature type selection")
+    normalize(source, out, "--feature-type", "all")
+    np.testing.assert_allclose(read(out).layers["kira_normalized"].toarray(), [[2500, 7500]])
+    rna = data[:, :1].copy()
+    write(rna, homogeneous)
+    normalize(homogeneous, out_mtx)
+    np.testing.assert_allclose(mmread(out_mtx, spmatrix=True).toarray(), [[10000]])
+    rna.raw = data
+    write(rna, raw_source)
+    normalize(raw_source, directory / ("raw-mixed-" + suffix[1:] + ".mtx"),
+              "--layer", "raw/X", error=b"mixed AnnData modalities")
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         for suffix in (".h5ad", ".zarr"):
             exercise(Path(tmp), suffix)
             check_transform_layers(Path(tmp), suffix)
+            check_native_modalities(Path(tmp), suffix)
             print(suffix, "ordered, intersected, union and positional joins passed")

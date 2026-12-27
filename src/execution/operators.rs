@@ -17,12 +17,7 @@ where
     }
     validate_values(cli, matrix.data())?;
     let shape = matrix.shape();
-    let observations = cli
-        .observations
-        .unwrap_or_else(|| match orientation.observations() {
-            Some(Axis::Columns) => Direction::Columns,
-            _ => Direction::Rows,
-        });
+    let observations = plan::observations(cli, orientation);
     match &cli.command {
         Command::Inspect(_) => {
             let mathematical = matrix.count_nonzero();
@@ -429,7 +424,7 @@ fn write_optional_value(output: &mut impl Write, value: Option<f64>) -> io::Resu
     }
 }
 
-fn observation_axis_name(axis: Direction) -> &'static str {
+pub(super) fn observation_axis_name(axis: Direction) -> &'static str {
     match axis {
         Direction::Rows => "rows",
         Direction::Columns => "columns",

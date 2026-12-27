@@ -238,7 +238,7 @@ pub enum Command {
         /// Group columns from the metadata TSV, in output key order.
         #[arg(long, value_delimiter = ',', default_value = "sample_id")]
         group_by: Vec<String>,
-        /// Ordered barcode list for unlabelled matrices only.
+        /// Ordered IDs for unlabelled matrices or sample and barcode pairs for --sample-key.
         #[arg(long)]
         cell_ids: Option<PathBuf>,
         /// Use sample_id and barcode as a composite key (two TSV columns in cell IDs).
@@ -500,7 +500,7 @@ pub struct Reduction {
     pub stream_order: Option<Storage>,
 }
 
-#[derive(Clone, Copy, ValueEnum)]
+#[derive(Clone, Copy, Debug, ValueEnum)]
 pub enum InputFormat {
     Auto,
     MatrixMarket,

@@ -40,12 +40,12 @@ kira-matrix convert --input counts.mtx --output counts.npz --storage csc
 kira-matrix sum --input kira-organelle.bin --axis rows
 kira-matrix sum --input ordered.mtx --stream-order csr
 kira-matrix canonicalize --external --input unsorted.mtx --output ordered.mtx
-kira-matrix aggregate --input counts.npz --groups group-ids.txt --group-count 3 --output grouped.npz
+kira-matrix aggregate --input counts.npz --observations rows --groups group-ids.txt --group-count 3 --output grouped.npz
 kira-matrix spgemm --input left.npz --right right.mtx --max-row-candidates 10000 --output product.npz
-kira-matrix run --input counts.npz --operations scale:0.01,log1p --output transformed.npz
-kira-matrix pca --input transformed.npz --rank 10 --memory-bytes 1073741824
+kira-matrix run --input counts.npz --input-state counts --operations scale:0.01,log1p --output transformed.npz
+kira-matrix pca --input transformed.npz --observations rows --rank 10 --memory-bytes 1073741824
 kira-matrix select-layer --input experiment.h5ad --layer counts --output layer.npz
-kira-matrix log1p --input experiment.h5ad --output logged.h5ad --output-layer logged
+kira-matrix log1p --input experiment.h5ad --layer counts --input-state counts --output logged.h5ad --output-layer logged
 kira-matrix sum --input experiment.zarr --layer counts --block-entries 65536
 kira-matrix convert --input experiment.h5ad --output experiment.zarr
 kira-matrix slice --input experiment.h5ad --rows 0:100 --output subset.h5ad
@@ -84,9 +84,22 @@ membership belongs to the caller. The kernel sums the supplied groups.
 
 `Orientation::observations` distinguishes an unspecified numerical axis from
 a known biological role. `observations_as_rows` provides a borrowed view for
-row-oriented kernels regardless of storage. The CLI defaults to rows for
-unannotated numerical inputs and AnnData, and columns for the single-cell
-reader and shared cache. Override with `--observations rows|columns`.
+row-oriented kernels regardless of storage. For biological operations, pass `--observations rows|columns` on bare
+Matrix Market or NPZ files. AnnData defaults to rows. Labelled MEX, single-cell
+readers, count bundles and the shared cache default to columns. Use
+`--input-state counts` or `--input-state fractional-counts` for normalization,
+TF-IDF, LSI and pseudobulk. Log1p also accepts normalized data. A pipeline
+cannot apply log1p twice. Mixed feature types require explicit selection or
+`--feature-type all`. The single-cell reader supports `--feature-type separate`
+for per-modality normalization.
+
+`aggregate` accepts ordered numeric group IDs. For `pseudobulk`, provide a
+metadata TSV with a header containing `barcode` and the grouping columns
+(default `sample_id`). Each observation must have exactly one metadata row.
+For composite keys, add `--sample-key --cell-ids ordered.tsv`, with sample ID
+and barcode in two tab-separated columns without a header in matrix order.
+The barcode column must match the labelled matrix. The design is written to
+standard output, with groups sorted by key.
 
 See [consumer verification](docs/CONSUMERS.md), [bounded HDF5 input](docs/SCIO_HDF5.md),
 [streaming and alignment](docs/OUT_OF_CORE.md), and [decompositions](docs/PCA_SVD_LSI.md).
