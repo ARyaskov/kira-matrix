@@ -582,6 +582,15 @@ pub struct BinaryProduct {
 
 #[derive(Clone, Args)]
 pub struct Input {
+    /// Maximum size in bytes of an input SciPy NPZ archive.
+    #[arg(long)]
+    pub max_npz_archive_bytes: Option<std::num::NonZeroU64>,
+    /// Maximum aggregate size in bytes of the uncompressed NPY members.
+    #[arg(long)]
+    pub max_npz_uncompressed_bytes: Option<std::num::NonZeroU64>,
+    /// Maximum uncompressed-to-compressed size ratio for any NPZ member.
+    #[arg(long)]
+    pub max_npz_expansion_ratio: Option<std::num::NonZeroU64>,
     /// Ordered feature IDs. Must match embedded metadata when available.
     #[arg(long)]
     pub feature_ids: Option<PathBuf>,

@@ -1,6 +1,6 @@
 # Out-of-core operations
 
-The read-only KIRA adapter borrows offsets, indexes and values directly from the upstream disk mapping. The OS faults pages as required. Layout conversion, annotated selection and sparse multiplication construct output buffers in memory. The mapped source file must remain immutable.
+The read-only KIRA adapter borrows offsets, indexes and values directly from the upstream disk mapping. The OS faults pages as required. Layout conversion and sparse multiplication can construct output buffers in memory. The mapped source file must remain immutable.
 
 `SparseView::blocks` groups complete compressed rows or columns into borrowed ranges. Both the number of complete segments and the number of stored entries in a block are capped. If a single segment exceeds the entry cap, the iterator returns an error. The block iterator neither prefetches nor manages the OS page cache.
 
@@ -12,26 +12,26 @@ The read-only KIRA adapter borrows offsets, indexes and values directly from the
 
 Use `--block-entries` with a canonical sparse AnnData input. The scanner reads offsets in windows and validates every visited index, including order across block boundaries. A compressed segment longer than the configured read window is split into successive reads. The HDF5 and Zarr readers share the scan logic.
 
-- `sum` supports total, row and column reductions. Integer totals and axis accumulators use checked i128 arithmetic.
+- `sum` supports total, row and column reductions. Integer totals and axis accumulators use checked i128 arithmetic. Reductions along the source compressed axis can use several workers.
 - `stats` calculates stable per-axis moments, accounting for implicit zeros.
 - `slice` reads only the compressed segments intersecting the contiguous slice and materializes the selected sparse output.
 - `select` filters or reindexes in the requested order, preserving duplicates and explicit zeros. It scans only the selected compressed ranges and materializes the selected sparse output.
 - `aggregate` scans in source order and keeps a sparse accumulator capped by `--max-entries` and the group labels capped by `--max-segments`. Empty groups are retained.
 - `vstack` and `hstack` stream two same-format inputs with matching dtypes to Matrix Market. The right slot inherits the left selection by default. Request ordered output only if both inputs are compressed along the axis being joined.
-- `spmm` scans either sparse layout and retains the dense input and result panels, each capped by `--max-entries`.
+- `spmm` scans either sparse layout and retains the dense input and result panels, each capped by `--max-entries`. CSR panels can use several workers on disjoint row ranges.
 - `matvec` streams the source and retains the dense input and output vectors. Integer matrices accept decimal integer vector entries and use checked i128 products and sums.
 - `convert` and `transpose` stream to Matrix Market in source traversal order. Transposition swaps emitted coordinates.
 - `normalize` streams normalization over the observation axis in two scans, retaining one total per observation.
 
 ```sh
 kira-matrix sum --input experiment.h5ad --layer counts --block-entries 65536
-kira-matrix slice --input experiment.zarr --rows 1000:2000 --block-entries 65536 --output selected.npz
+kira-matrix slice --input experiment.zarr --rows 2:5 --block-entries 65536 --output selected.npz
 kira-matrix transpose --input experiment.zarr --block-entries 65536 --output transposed.mtx
 ```
 
-The entry window controls application-level range reads. Codec chunks and backend caches have their own working memory. Axis outputs and dense vectors consume memory proportional to the requested axes. Raise `--max-entries` and `--max-segments` to admit larger declared inputs where appropriate. Synthetic tests cover a single segment split across multiple reads and exact output when malformed data arrives late.
+The entry window controls application-level range reads. Codec chunks and backend caches have their own working memory. Axis outputs and dense vectors consume memory proportional to the requested axes. Use `--max-input-entries` to control backed input size, `--max-entries` to control materialized data and `--max-segments` to control axis lengths. Synthetic tests cover a single segment split across multiple reads and exact output when malformed data arrives late.
 
-Whole-dataset AnnData `convert`, `slice` and `select` use rectangular blocks. Annotated sparse selection writes coordinate maps and merge runs to temporary files next to the result. The memory budget for payload reads is independent of matrix extent, subject to metadata, selection vectors, variable-length element sizes and native codec working sets. Spilling large group accumulators, custom sparse compression, prefetching and out-of-core decompositions remain open.
+Whole-dataset AnnData `convert`, `slice` and `select` use rectangular blocks. Annotated sparse selection writes coordinate maps and merge runs into the staging directory by default. The payload read window is independent of matrix extent. Metadata, selection vectors, variable-length elements and codec working sets require additional memory. Spilling large group accumulators, custom sparse compression, prefetching and out-of-core decompositions remain open.
 
 Changed AnnData axes are recorded in `uns/kira_axis_history`. Selections
 preserve unstructured metadata by default and flag known analysis entries
@@ -56,11 +56,10 @@ Plain `.mtx` writes the numerical matrix only. A `.mtxbundle` output
 directory is published with `matrix.mtx`, `obs.tsv`, `var.tsv`,
 `coverage.tsv`, and `join.tsv`. Select `.h5ad` or `.zarr` to write a
 standalone AnnData object with the joined matrix in `X`. The matrix payload
-is spooled in bounded blocks to files beside the staging destination. Aligned
+is spooled in bounded blocks to temporary files. Aligned
 ordered inputs use a single pass through the source records. Layout changes
 and reordered keys use external sort runs. Allow temporary disk space
-proportional to the stored coordinates. Axis labels and metadata still
-consume memory separately. The stacked axis
+proportional to the stored coordinates. Source annotation columns are read in blocks. Category dictionaries, ordered axis maps and encoded output columns occupy memory. The stacked axis
 gets `left:` and `right:` identifier prefixes and columns with the original
 identifiers and their input membership. Observation and variable metadata
 are merged using the same axis alignment as the matrix. The default
@@ -85,14 +84,17 @@ of 64 MiB. Both modes warn because readers still expose placeholders in
 statistics. The Python function in `scripts/anndata_coverage.py` and the R
 function in `scripts/anndata_coverage.R` reconstruct a bounded dense mask
 from the compact metadata. The R function returns observations by variables
-and needs a transpose for assays stored as variables by observations. Numerical CLI commands reject a joined
-AnnData input with a missing-fill policy unless the caller explicitly passes
-`--treat-unmeasured-as-zero`. Annotated axis selection rejects these inputs
-while reindexing of the coverage metadata is unsupported.
+and needs a transpose for assays stored as variables by observations.
+Numerical commands reject unknown measurements unless the caller passes
+`--treat-unmeasured-as-zero`. Annotated axis selection reindexes the coverage
+alongside the selected matrix. A repeated join along the same axis preserves
+compact coverage when the retained stacked elements in each operand share
+one missingness pattern on the shared axis. Other patterns require explicit
+zero imputation to proceed.
 
-The Matrix Market writers stream bounded blocks and the inner join counts
-retained records in a separate pass. Annotated output uses a materialized
-typed sparse result subject to `--max-entries`.
+The Matrix Market writers stream bounded blocks. The inner join counts
+retained records in a separate pass. Annotation-aware joins and selections
+with H5AD or Zarr output stream sparse records through temporary files.
 
 The right slot inherits `--layer`. To combine differently named slots, set
 `--right-layer` and declare identical `--left-state` and `--right-state`.
@@ -116,13 +118,22 @@ File content alone cannot verify these caller assertions.
 
 ### Independent limits
 
-`--max-input-entries` limits each numerical backed scan, ordered Matrix
-Market stream or external sort input. By default this is the platform index
-limit. `--max-entries` still caps eager reads and materialized backed selections,
-group accumulators and panels. Streamed output can exceed that size.
-`--block-entries` controls the read window. `--max-segments` limits axes.
-`--memory-bytes` controls managed decomposition workspace. These settings
-do not limit total process RSS or codec caches.
+| Option | Scope |
+| --- | --- |
+| `--max-input-entries` | Records per streamed numerical input. Applies to backed AnnData scans, ordered Matrix Market and external Matrix Market sort. |
+| `--max-entries` | Eager inputs and materialized sparse or dense results. |
+| `--max-output-entries` | Sparse records per result matrix in an annotated AnnData join or selection. Defaults to the original `--max-entries` value before memory-based caps. |
+| `--block-entries` | Records per application read window and sparse sort block. |
+| `--max-segments` | Axis length. |
+| `--max-temp-bytes` | Live temporary sparse payload, with a 64 GiB CLI default for annotated joins, selections and external Matrix Market sorting. Budget includes each simultaneously retained run and excludes the final dataset. |
+| `--temp-dir` | Existing directory for scratch files. Annotated output uses the staging directory by default. |
+| `--max-metadata-bytes` | Optional conservative quota for decoded and encoded dataframe payload during an annotated AnnData join. The budget also charges data discarded by alignment. Axis labels, codec internals and a backend's current variable-width read are separate. |
+| `--memory-bytes` | Managed decomposition workspace. |
+
+The effective backed worker count for sums and panel multiplication is recorded
+as `backed_workers` when provenance is requested. Total and non-compressed-axis
+sums and CSC panel multiplication execute serially. `--threads` caps the
+worker count and `--parallel-min-work` controls when parallel work starts.
 
 ## Reduction arithmetic
 
@@ -145,5 +156,5 @@ axis vectors (one quarter), read blocks and operator workspaces (one eighth
 each). The entry charge includes conversion, sorting, temporary operands and
 output. Group and sparse product plans also allow for hash accumulators.
 The effective caps are in the provenance plan. This can reject a workload
-whose actual peak would fit. It does not cap process RSS, variable-length
-labels, native libraries, page cache or compression workspace.
+whose actual peak would fit. Total process RSS also includes variable-length
+labels, native libraries, page cache and compression workspace.

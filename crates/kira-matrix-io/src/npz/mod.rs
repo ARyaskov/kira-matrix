@@ -142,11 +142,13 @@ pub fn read_npz_checked<R: Read + Seek>(
         total = total
             .checked_add(member.size())
             .ok_or(Error::Overflow("archive uncompressed length"))?;
-        if total > limits.uncompressed_bytes
-            || u128::from(member.size())
-                > u128::from(member.compressed_size()) * u128::from(limits.max_ratio)
+        if total > limits.uncompressed_bytes {
+            return Err(Error::LimitExceeded("NPZ uncompressed bytes").into());
+        }
+        if u128::from(member.size())
+            > u128::from(member.compressed_size()) * u128::from(limits.max_ratio)
         {
-            return Err(Error::LimitExceeded("archive expansion").into());
+            return Err(Error::LimitExceeded("NPZ member expansion ratio").into());
         }
     }
 
@@ -278,7 +280,7 @@ pub fn read_npz_checked<R: Read + Seek>(
 fn check_directory(input: &mut (impl Read + Seek), limit: u64) -> Result<usize, NpzError> {
     let size = input.seek(SeekFrom::End(0))?;
     if size > limit {
-        return Err(Error::LimitExceeded("compressed archive bytes").into());
+        return Err(Error::LimitExceeded("NPZ archive bytes").into());
     }
     // SciPy produces ordinary, single-disk ZIP archives without a comment.
     // Local ZIP64 size fields are fine. The central directory itself is tiny.

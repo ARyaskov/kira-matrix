@@ -281,6 +281,14 @@ impl ExecutionPlan {
             requested => requested,
         };
 
+        if (input.max_npz_archive_bytes.is_some()
+            || input.max_npz_uncompressed_bytes.is_some()
+            || input.max_npz_expansion_ratio.is_some())
+            && !matches!(format, InputFormat::ScipyNpz)
+        {
+            return Err("NPZ limits require a SciPy NPZ input".into());
+        }
+
         #[cfg(any(feature = "hdf5", feature = "zarr"))]
         {
             annotated::check_missing_coverage(cli, format)?;

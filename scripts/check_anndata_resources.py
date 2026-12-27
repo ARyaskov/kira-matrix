@@ -3,6 +3,7 @@
 import argparse
 import io
 import json
+import shlex
 import subprocess
 import tempfile
 from pathlib import Path
@@ -139,14 +140,43 @@ def check_backed_execution(binary, directory, suffix):
     )
 
 
+def check_documented_commands(binary, directory, suffix):
+    values = np.arange(1, 49, dtype=np.int32).reshape(8, 6)
+    data = ad.AnnData(sparse.csr_matrix(values))
+    data.layers["counts"] = data.X * 2
+    source = directory / ("experiment" + suffix)
+    (data.write_h5ad if suffix == ".h5ad" else data.write_zarr)(source)
+    documentation = Path(__file__).resolve().parents[1] / "docs" / "OUT_OF_CORE.md"
+    commands = documentation.read_text().split("```sh\n", 1)[1].split("```", 1)[0].splitlines()
+    checked = set()
+    for line in commands:
+        tool, operation, *args = shlex.split(line)
+        assert tool == "kira-matrix"
+        if Path(args[args.index("--input") + 1]).suffix != suffix:
+            continue
+        result = subprocess.run([binary, operation, *args], cwd=directory,
+                                capture_output=True, check=True)
+        checked.add(operation)
+        if operation == "sum":
+            assert int(result.stdout) == 2 * values.sum()
+        elif operation == "slice":
+            selected = sparse.load_npz(directory / "selected.npz")
+            np.testing.assert_array_equal(selected.toarray(), values[2:5])
+        elif operation == "transpose":
+            transposed = mmread(directory / "transposed.mtx", spmatrix=True)
+            np.testing.assert_array_equal(transposed.toarray(), values.T)
+    assert checked == ({"sum"} if suffix == ".h5ad" else {"slice", "transpose"})
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("binary")
+    parser.add_argument("binary", type=lambda value: Path(value).resolve())
     parser.add_argument("--format", choices=["h5ad", "zarr"], required=True)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as directory:
         check_resource_limits(args.binary, Path(directory), "." + args.format)
         check_backed_execution(args.binary, Path(directory), "." + args.format)
+        check_documented_commands(args.binary, Path(directory), "." + args.format)
 
 
 if __name__ == "__main__":

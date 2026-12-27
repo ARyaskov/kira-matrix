@@ -391,3 +391,69 @@ fn external_float_merge_retains_duplicate_traversal_order() {
     };
     assert_eq!(matrix.view().data(), [3.0, 9.0, 7.0]);
 }
+
+#[cfg(feature = "npz")]
+#[test]
+fn npz_byte_limits_are_independent_of_sparse_entry_limits() {
+    use kira_matrix::npz::{NpzStorage, write_npz};
+
+    let directory = tempfile::tempdir().unwrap();
+    let npz = directory.path().join("counts.npz");
+    let output = directory.path().join("out.mtx");
+    let matrix = CooMatrix::new(Shape::new(2, 3), vec![(0_u64, 2, 7_u64), (1, 1, 13)])
+        .unwrap()
+        .compress(Layout::Csr, DuplicatePolicy::Reject, ZeroPolicy::Keep)
+        .unwrap();
+    write_npz(
+        fs::File::create(&npz).unwrap(),
+        matrix.view(),
+        NpzStorage::Csr,
+    )
+    .unwrap();
+    let archive_bytes = fs::metadata(&npz).unwrap().len();
+    let run = |limit: &str, value: u64| {
+        Command::new(env!("CARGO_BIN_EXE_kira-matrix"))
+            .arg("convert")
+            .arg("--input")
+            .arg(&npz)
+            .arg("--output")
+            .arg(&output)
+            .args(["--max-entries", "2", limit, &value.to_string()])
+            .output()
+            .unwrap()
+    };
+    for (limit, value, expected_error) in [
+        (
+            "--max-npz-archive-bytes",
+            archive_bytes - 1,
+            "NPZ archive bytes",
+        ),
+        ("--max-npz-uncompressed-bytes", 1, "NPZ uncompressed bytes"),
+    ] {
+        let rejected = run(limit, value);
+        assert!(!rejected.status.success());
+        assert!(
+            String::from_utf8_lossy(&rejected.stderr).contains(expected_error),
+            "{rejected:?}"
+        );
+        assert!(!output.exists());
+    }
+    for (limit, value) in [
+        ("--max-npz-archive-bytes", archive_bytes),
+        ("--max-npz-uncompressed-bytes", archive_bytes),
+        ("--max-npz-expansion-ratio", 1),
+    ] {
+        let accepted = run(limit, value);
+        assert!(accepted.status.success(), "{accepted:?}");
+        let MarketMatrix::Unsigned(decoded) = read_matrix_market(
+            fs::read(&output).unwrap().as_slice(),
+            MarketOptions::default(),
+        )
+        .unwrap() else {
+            panic!("expected exact integer counts");
+        };
+        assert_eq!(decoded.view().shape(), matrix.view().shape());
+        assert_eq!(decoded.view().get(0, 2).unwrap(), 7);
+        assert_eq!(decoded.view().get(1, 1).unwrap(), 13);
+    }
+}

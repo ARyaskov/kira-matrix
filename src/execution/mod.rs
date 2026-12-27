@@ -457,10 +457,19 @@ fn dispatch(cli: &Cli, plan: &ExecutionPlan, stdout: &mut impl Write) -> CliResu
         #[cfg(feature = "npz")]
         InputFormat::ScipyNpz => {
             use kira_matrix::npz::{NpzLimits, read_npz_checked};
+            let defaults = NpzLimits::default();
             let limits = NpzLimits {
                 max_entries: plan.resources.eager,
                 max_segments: plan.resources.segments,
-                ..NpzLimits::default()
+                archive_bytes: input
+                    .max_npz_archive_bytes
+                    .map_or(defaults.archive_bytes, |bytes| bytes.get()),
+                uncompressed_bytes: input
+                    .max_npz_uncompressed_bytes
+                    .map_or(defaults.uncompressed_bytes, |bytes| bytes.get()),
+                max_ratio: input
+                    .max_npz_expansion_ratio
+                    .map_or(defaults.max_ratio, |ratio| ratio.get()),
             };
             let matrix = read_npz_checked(
                 File::open(&input.input)?,

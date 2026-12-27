@@ -30,6 +30,15 @@ def main():
             result = subprocess.run([binary, "sum", "--input", raw, "--input-state", "counts"],
                                     capture_output=True)
             assert result.returncode == 0 if pair[0] == 1 else result.returncode != 0, result
+
+        compressible = directory / "compressed.npz"
+        sparse.save_npz(compressible, sparse.csr_matrix(np.ones((1, 1000), dtype=np.uint32)))
+        rejected = subprocess.run(
+            [binary, "sum", "--input", compressible, "--max-npz-expansion-ratio", "1"],
+            capture_output=True,
+        )
+        assert rejected.returncode and b"NPZ member expansion ratio" in rejected.stderr
+        assert invoke("sum", "--input", compressible, "--max-npz-expansion-ratio", "4096").stdout == "1000\n"
         for source_format in ("csr", "csc", "coo"):
             for source_class in ("array", "matrix"):
                 source = getattr(sparse, f"{source_format}_{source_class}")(matrix)
