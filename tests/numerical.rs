@@ -207,7 +207,7 @@ fn annotated_selection_reindexes_independent_patterns_and_missing_mask() {
     let primary = MatrixLayer {
         matrix: matrix(2, 3, vec![(0, 1, 3_u64)]),
         state: MatrixState::Counts,
-        provenance: Some("sample-input".to_owned()),
+        provenance: None,
     };
     let mut dataset = AnnotatedMatrix::new(primary, obs, var, Some(missing)).unwrap();
     dataset

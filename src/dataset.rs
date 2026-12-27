@@ -2,6 +2,9 @@ use std::collections::{BTreeMap, HashSet};
 
 use crate::{Error, Index, SparseMatrix, Value};
 
+mod provenance;
+pub use provenance::{LayerProvenance, LayerSource, MeasurementUnit, ScaleEvidence};
+
 /// A typed metadata field. Missing annotations are represented by None.
 #[derive(Clone, Debug, PartialEq)]
 pub enum MetadataColumn {
@@ -114,7 +117,18 @@ pub enum MatrixState {
 pub struct MatrixLayer<T, I = u64, P = u64> {
     pub matrix: SparseMatrix<T, I, P>,
     pub state: MatrixState,
-    pub provenance: Option<String>,
+    pub provenance: Option<LayerProvenance>,
+}
+
+impl<T, I, P> MatrixLayer<T, I, P> {
+    /// Sets the layer state from the explicit source declaration.
+    pub fn from_source(matrix: SparseMatrix<T, I, P>, provenance: LayerProvenance) -> Self {
+        Self {
+            state: provenance.source_state(),
+            matrix,
+            provenance: Some(provenance),
+        }
+    }
 }
 
 /// A mathematical observations-by-variables matrix and independent layers.

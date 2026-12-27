@@ -14,7 +14,7 @@
 //! ```
 
 mod algebra;
-mod dataset;
+pub mod dataset;
 #[cfg(feature = "linalg")]
 mod decomposition;
 #[cfg(feature = "kira")]
