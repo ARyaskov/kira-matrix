@@ -11,5 +11,5 @@ description = "Command-line interface for the KIRA matrix toolkit"
 linalg = []
 
 [dependencies]
-kira-matrix-core = { path = "../kira-matrix-core", version = "0.1.0" }
+kira-matrix-core = "0.1.0"
 clap = { version = "4.6.10", features = ["derive"] }

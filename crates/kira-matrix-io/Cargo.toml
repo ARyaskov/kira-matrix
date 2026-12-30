@@ -15,7 +15,7 @@ npz = ["dep:zip"]
 zarr = ["market", "dep:zarrs", "dep:serde_json", "dep:rayon", "dep:base64"]
 
 [dependencies]
-kira-matrix-core = { path = "../kira-matrix-core", version = "0.1.0" }
+kira-matrix-core = "0.1.0"
 tempfile = { version = "3.27.0", optional = true }
 base64 = { version = "0.23.1", optional = true }
 hdf5-metno = { version = "0.15.4", default-features = false, features = ["static", "zlib"], optional = true }

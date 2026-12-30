@@ -18,6 +18,11 @@ and `cargo install --path . --locked` keep working.
 | `kira-matrix` | Public API, annotated datasets, algebra, decompositions, KIRA integration and command execution |
 | `kira-matrix-cli` | Command definitions, argument parsing and validation |
 
+The root package uses the published core, I/O and CLI crates from crates.io.
+The I/O and CLI crates also use the published core. Workspace tests exercise
+local members separately. Changes to a member reach its dependents after
+publication and a dependency update.
+
 Use `cargo test --locked --workspace --all-features` to test every member.
 For text-only integration run `cargo test --locked -p kira-matrix --no-default-features --features kira --test workspace --test interoperability`.
 The registry reader owns typed CSC storage. The adapter validates and borrows its arrays without copying.

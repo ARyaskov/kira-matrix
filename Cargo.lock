@@ -834,9 +834,9 @@ name = "kira-matrix"
 version = "0.1.0"
 dependencies = [
  "flate2",
- "kira-matrix-cli",
- "kira-matrix-core",
- "kira-matrix-io",
+ "kira-matrix-cli 0.1.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "kira-matrix-core 0.1.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "kira-matrix-io 0.1.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "kira-scio",
  "kira-shared-sc-cache",
  "nalgebra",
@@ -850,12 +850,28 @@ name = "kira-matrix-cli"
 version = "0.1.0"
 dependencies = [
  "clap",
- "kira-matrix-core",
+ "kira-matrix-core 0.1.0 (registry+https://github.com/rust-lang/crates.io-index)",
+]
+
+[[package]]
+name = "kira-matrix-cli"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "121cb4c808bed90f528709be27350e5e98109db8b080117bec49743dffad74b6"
+dependencies = [
+ "clap",
+ "kira-matrix-core 0.1.0 (registry+https://github.com/rust-lang/crates.io-index)",
 ]
 
 [[package]]
 name = "kira-matrix-core"
 version = "0.1.0"
+
+[[package]]
+name = "kira-matrix-core"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2da8afbabf0fff062f15be21c0fa3b839b0c35af966f3ff47d0eba9d8b23eba5"
 
 [[package]]
 name = "kira-matrix-io"
@@ -864,7 +880,25 @@ dependencies = [
  "base64 0.23.1",
  "hdf5-metno",
  "hdf5-metno-sys",
- "kira-matrix-core",
+ "kira-matrix-core 0.1.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "ndarray",
+ "rayon",
+ "serde_json",
+ "tempfile",
+ "zarrs",
+ "zip",
+]
+
+[[package]]
+name = "kira-matrix-io"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cbf9e6548d07ef49b6d74ff0bb111dcae185d7dadfaa013f0bdbaa65bec51689"
+dependencies = [
+ "base64 0.23.1",
+ "hdf5-metno",
+ "hdf5-metno-sys",
+ "kira-matrix-core 0.1.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "ndarray",
  "rayon",
  "serde_json",
