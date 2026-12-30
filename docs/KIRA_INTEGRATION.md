@@ -5,7 +5,7 @@ The revisions below were inspected from GitHub default branches or local trackin
 | Repository | Revision | Manifest version | Responsibility |
 | --- | --- | --- | --- |
 | kira-scio | [685992afe445](https://github.com/ARyaskov/kira-scio/tree/685992afe445a5a659cb4d3bbfaaa40597adfe5e) | 0.3.0 | Single-cell ingestion and format-specific metadata |
-| kira-shared-sc-cache | [e2ad2d043438](https://github.com/ARyaskov/kira-shared-sc-cache/tree/e2ad2d043438e695484c3626bd2311f9c7fc5230) | 0.3.0 | Cache storage and memory mapping |
+| kira-shared-sc-cache | [138b23ed4c2e](https://github.com/ARyaskov/kira-shared-sc-cache/tree/138b23ed4c2e2f14e9991b508237d6a94cb8f93d) | 0.3.0 | Cache storage and memory mapping |
 | kira-scg | [3b7c93459095](https://github.com/ARyaskov/kira-scg/tree/3b7c934590958acc74d05f096b292464267be9c5) | 0.2.0 | Single-cell workflow, statistics, HVG, marker tests, pseudobulk and PCA |
 | kira-simd | [abc71ac637f9](https://github.com/ARyaskov/kira-simd/tree/abc71ac637f9145eecba001db751d8dd6cf80e05) | 0.1.0 | Shared byte scanning, parsing, masks and numerical SIMD |
 | kira_kv_engine | [0b27a4cbcd71](https://github.com/ARyaskov/kira_kv_engine/tree/0b27a4cbcd716c4805af39e609f0a3f86c10267b) | 0.13.2 | MPH, PtrHash, PHastR, PGM, exact membership and hybrid indexing |
@@ -28,9 +28,19 @@ The revisions below were inspected from GitHub default branches or local trackin
 
 The external kira-scio 0.4 reader returns typed CSC arrays and ordered feature and barcode annotations. Use its typed reads for exact integers. The integration checks the shared structural invariants and borrows all buffers. The table above records historical snapshots.
 
-The latest published `kira-shared-sc-cache` is 0.2.1, revision [73250fa9fca3](https://github.com/ARyaskov/kira-shared-sc-cache/tree/73250fa9fca3d0b5fc383035f55dd342497ff676). It exposes `SharedCacheMmap`, `SharedCacheOwned`, `mmap_shared_cache` and the validated writer. The cache uses genes-by-cells CSC with u64 offsets, u32 indexes and exact u32 count values. The adapter borrows upstream-validated data, then verifies the canonical matrix contract. The CLI opens the existing upstream mapping and can reduce it without creating an owned copy. The file must stay immutable while mapped. `expr.bin` is dense row-major f32 with genes on rows and samples on columns, and is exposed as a separate borrowed view.
+The CLI reads KORG v1 and dense KIRAMTX v1 using the published
+[`kira-shared-sc-cache 0.3.0`](https://crates.io/crates/kira-shared-sc-cache/0.3.0).
+Rebuild caches from older writers even if the numeric version is v1.
+Both CLI paths take a validated private snapshot. The library adapters
+borrow the resulting slices. A caller using a file-backed mapping must
+prevent in-place changes until the view and its borrows are dropped.
 
-Cache default-branch 0.3.0 adds `SharedCacheOpenOptions`, `Layer`, `LayerDtype`, `LayerValues`, `MatrixState`, `Provenance`, `ExprTransform`, optional CRC and atomic writers. Layers reuse the primary matrix structure and accept u32 or f32 payloads. The published 0.2.1 adapter does not handle those new blocks or dense expression format v2. After publication, add versioned fixtures and expose layer, provenance and matrix-state semantics through the upstream API. Independent AnnData layer coordinates must remain independent when they cannot be represented on the cache structure. Validate stable feature IDs and layer dtype before any writes.
+KORG stores features by cells in CSC order. Stable IDs take priority over
+display names. Dense expression stores features by samples in row-major
+order with f32 expression values or exact u64 counts. Use `inspect` for the
+transform and mode, `var` for IDs, `var --symbols` for display names, and
+`obs` for column labels. Layer export and independent sparse layer alignment
+remain the responsibility of the cache producer.
 
 ## Numerical boundaries
 
@@ -40,4 +50,4 @@ Cache default-branch 0.3.0 adds `SharedCacheOpenOptions`, `Layer`, `LayerDtype`,
 
 `kira_kv_engine` exposes exact integer indexes, membership modes, PtrHash, PHastR, PGM and hybrid builders. Use membership-verified mappings when attaching these to persistent axis metadata. In-memory selection currently needs only temporary hash lookups. Benchmark repeated large-axis indexing before adding static index construction.
 
-`kira-spatial-io` exposes bins-by-features `BinsCsr` with u32 feature indexes and a choice of u32 or u64 offsets. Adopt a borrowed adapter after validating the payload semantics. Keep field materialization and panel scoring in `kira-spatial-field`. The QC consumers lock `kira-shared-sc-cache` 0.2.1 and `kira-scio` 0.2.1 at the inspected revisions. Preserve their file compatibility while moving only generic operations. Splicing PSI needs measurement masks. ATAC and junction producers should pass axis identities with their sparse values. `kira-pairs` keeps contact binning and pair processing, and can hand generic matrix code validated bin coordinates. FASTQ, UMI grouping and data acquisition remain producer responsibilities.
+`kira-spatial-io` exposes bins-by-features `BinsCsr` with u32 feature indexes and a choice of u32 or u64 offsets. Adopt a borrowed adapter after validating the payload semantics. Keep field materialization and panel scoring in `kira-spatial-field`. SpliceQC now requires explicit Gene Expression annotations in KORG v1 files written by `kira-shared-sc-cache` 0.3.0. Splicing PSI needs measurement masks. ATAC and junction producers should pass axis identities with their sparse values. `kira-pairs` keeps contact binning and pair processing, and can hand generic matrix code validated bin coordinates. FASTQ, UMI grouping and data acquisition remain producer responsibilities.

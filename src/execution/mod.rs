@@ -263,6 +263,7 @@ fn dispatch(cli: &Cli, plan: &ExecutionPlan, stdout: &mut impl Write) -> CliResu
                     | InputFormat::ScioU64
                     | InputFormat::KiraCount
                     | InputFormat::KiraCache
+                    | InputFormat::ExprBin
             ))
             && matches!(cli.command, Command::Obs(_) | Command::Var(_)))
     {
@@ -534,17 +535,24 @@ fn dispatch(cli: &Cli, plan: &ExecutionPlan, stdout: &mut impl Write) -> CliResu
         InputFormat::ScipyNpz => Err("SciPy NPZ input requires the npz build feature".into()),
         #[cfg(feature = "kira")]
         InputFormat::KiraCache => {
-            use kira_matrix::integration::{kira_shared_sc_cache::mmap_shared_cache, shared_cache};
-            let mapping = mmap_shared_cache(&input.input)?;
-            identity::bind(cli, &mapping.genes, &mapping.barcodes)?;
-            identity::resolve(cli, shared_cache(&mapping)?.shape(), Direction::Columns)?;
+            use kira_matrix::integration::{
+                kira_shared_sc_cache::read_shared_cache_snapshot, shared_cache,
+            };
+            let mapping = read_shared_cache_snapshot(&input.input)?;
+            let features = mapping.feature_ids().unwrap_or_else(|| mapping.genes());
+            let barcodes = mapping.barcodes();
+            identity::bind_cache(cli, Some(features), Some(barcodes))?;
+            let matrix = shared_cache(&mapping)?;
+            identity::resolve(cli, matrix.shape(), Direction::Columns)?;
             if matches!(cli.command, Command::Obs(_) | Command::Var(_)) {
                 let axis = if matches!(cli.command, Command::Obs(_)) {
-                    &mapping.barcodes
+                    barcodes
+                } else if input.symbols {
+                    mapping.genes()
                 } else {
-                    &mapping.genes
+                    features
                 };
-                for id in axis {
+                for id in axis.iter() {
                     writeln!(stdout, "{id:?}")?;
                 }
                 return Ok(());
@@ -554,15 +562,10 @@ fn dispatch(cli: &Cli, plan: &ExecutionPlan, stdout: &mut impl Write) -> CliResu
                     return Err("cache barcodes are on columns".into());
                 }
                 labels
-                    .set(mapping.barcodes.clone())
+                    .set(barcodes.to_vec())
                     .map_err(|_| "duplicate barcode assignment")?;
             }
-            execute(
-                cli,
-                shared_cache(&mapping)?,
-                Orientation::GenesByCells,
-                stdout,
-            )
+            execute(cli, matrix, Orientation::GenesByCells, stdout)
         }
         #[cfg(feature = "kira")]
         InputFormat::ScioF32 | InputFormat::ScioU64 | InputFormat::ScioF64 => {
@@ -679,9 +682,18 @@ fn dispatch(cli: &Cli, plan: &ExecutionPlan, stdout: &mut impl Write) -> CliResu
         }
         #[cfg(feature = "kira")]
         InputFormat::ExprBin => {
-            use kira_matrix::integration::{expression, kira_shared_sc_cache::mmap_expr_bin};
-            let mapping = mmap_expr_bin(&input.input)?;
-            execute_expression(cli, expression(&mapping), stdout)
+            use kira_matrix::integration::kira_shared_sc_cache::expr_bin::{
+                TypedExprMmap, read_typed_expr_snapshot,
+            };
+            use kira_matrix::integration::{expression, expression_counts};
+            match read_typed_expr_snapshot(&input.input)? {
+                TypedExprMmap::F32(mapping) => {
+                    execute_expression(cli, expression(&mapping), stdout)
+                }
+                TypedExprMmap::U64(mapping) => {
+                    execute_expression(cli, expression_counts(&mapping), stdout)
+                }
+            }
         }
         #[cfg(not(feature = "kira"))]
         InputFormat::KiraCache
@@ -865,51 +877,64 @@ fn read_lines<T: std::str::FromStr>(path: &Path, expected: u64) -> Result<Vec<T>
 }
 
 #[cfg(feature = "kira")]
-fn execute_expression(
+fn execute_expression<T>(
     cli: &Cli,
-    matrix: kira_matrix::integration::ExpressionView<'_>,
+    matrix: kira_matrix::integration::ExpressionView<'_, T>,
     stdout: &mut impl Write,
-) -> CliResult {
+) -> CliResult
+where
+    T: Value + ExactCast,
+    T::Sum: std::fmt::Display,
+{
     validate_values(cli, matrix.data)?;
     let shape = matrix.shape;
+    let input = cli.command.input();
+    let features = matrix.feature_ids.or(matrix.gene_names);
+    identity::bind_cache(cli, features, matrix.sample_names)?;
+    identity::resolve(cli, shape, Direction::Columns)?;
     match &cli.command {
+        Command::Obs(_) | Command::Var(_) => {
+            let ids = if matches!(cli.command, Command::Obs(_)) {
+                matrix.sample_names
+            } else if input.symbols {
+                matrix.gene_names
+            } else {
+                features
+            };
+            let ids = ids.ok_or("expression cache has no names for the requested axis")?;
+            for id in ids {
+                writeln!(stdout, "{id:?}")?;
+            }
+        }
         Command::Shape(_) => writeln!(stdout, "{}\t{}", shape.rows, shape.cols)?,
         Command::Inspect(_) => {
             writeln!(stdout, "rows\t{}", shape.rows)?;
             writeln!(stdout, "columns\t{}", shape.cols)?;
             writeln!(stdout, "orientation\t{}", Orientation::GenesBySamples)?;
             writeln!(stdout, "layout\tdense-row-major")?;
-            writeln!(stdout, "dtype\tF32")?;
+            writeln!(stdout, "dtype\t{:?}", T::DTYPE)?;
             writeln!(stdout, "mode\t{:?}", matrix.mode)?;
+            writeln!(stdout, "transform_kind\t{:?}", matrix.transform.kind)?;
+            writeln!(stdout, "log_base\t{:?}", matrix.transform.log_base)?;
+            writeln!(stdout, "scale_factor\t{}", matrix.transform.scale_factor)?;
+            writeln!(stdout, "pseudocount\t{}", matrix.transform.pseudocount)?;
         }
-        Command::Validate(_) => {
-            if matrix.data.iter().any(|value| !value.is_finite()) {
-                return Err("expression matrix contains nonfinite values".into());
-            }
-            writeln!(stdout, "valid")?;
-        }
+        Command::Validate(_) => writeln!(stdout, "valid")?,
         Command::Sum(query) => {
-            let zeros = f64::from(0.0_f32);
-            let sum = |sum: f64, &value: &f32| {
-                if !value.is_finite() {
-                    return Err(kira_matrix::Error::InvalidValue(
-                        "nonfinite expression value",
-                    ));
-                }
-                sum.add(f64::from(value))
-            };
+            let zero = T::Sum::default();
+            let sum = |total: T::Sum, value: &T| total.add(value.widen());
             match query.axis {
-                None => writeln!(stdout, "{}", matrix.data.iter().try_fold(zeros, sum)?)?,
+                None => writeln!(stdout, "{}", matrix.data.iter().try_fold(zero, sum)?)?,
                 Some(Direction::Rows) => {
                     check_axis_length(shape, Direction::Rows, cli.max_segments)?;
                     let cols = usize::try_from(shape.cols)?;
                     if cols == 0 {
                         for _ in 0..shape.rows {
-                            writeln!(stdout, "0")?;
+                            writeln!(stdout, "{zero}")?;
                         }
                     } else {
                         for row in matrix.data.chunks_exact(cols) {
-                            writeln!(stdout, "{}", row.iter().try_fold(zeros, sum)?)?;
+                            writeln!(stdout, "{}", row.iter().try_fold(zero, sum)?)?;
                         }
                     }
                 }
@@ -919,7 +944,7 @@ fn execute_expression(
                     if cols != 0 {
                         let mut sums = Vec::new();
                         sums.try_reserve_exact(cols)?;
-                        sums.resize(cols, zeros);
+                        sums.resize(cols, zero);
                         for row in matrix.data.chunks_exact(cols) {
                             for (total, value) in sums.iter_mut().zip(row) {
                                 *total = sum(*total, value)?;
@@ -932,7 +957,7 @@ fn execute_expression(
                 }
             }
         }
-        _ => return Err("expr.bin supports inspect, shape, validate and sum".into()),
+        _ => return Err("expr.bin supports inspect, shape, validate, sum, obs and var".into()),
     }
     Ok(())
 }

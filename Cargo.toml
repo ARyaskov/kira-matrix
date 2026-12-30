@@ -32,7 +32,7 @@ kira-matrix-core = "0.1.0"
 kira-matrix-io = "0.1.0"
 kira-matrix-cli = "0.1.0"
 kira-scio = { version = "0.4.1", optional = true }
-kira-shared-sc-cache = { version = "0.2.1", optional = true }
+kira-shared-sc-cache = { version = "0.3.0", optional = true }
 nalgebra = { version = "0.35.0", default-features = false, features = ["std"], optional = true }
 tempfile = "3.27.0"
 

@@ -18,13 +18,12 @@ pub fn scio<T: kira_scio::Scalar + crate::Value>(
     )
 }
 
-/// Borrows exact u32 counts from an existing genes-by-cells cache mapping.
-/// Keep the underlying file immutable for the lifetime of the mapping.
+/// Borrow exact u32 counts from a features-by-cells snapshot or mapping.
 pub fn shared_cache(
     cache: &kira_shared_sc_cache::SharedCacheMmap,
 ) -> Result<SparseView<'_, u32>, Error> {
     SparseView::new(
-        Shape::new(cache.n_genes as u64, cache.n_cells as u64),
+        Shape::new(cache.n_genes() as u64, cache.n_cells() as u64),
         Layout::Csc,
         cache.col_ptr(),
         cache.row_idx(),
@@ -46,17 +45,41 @@ pub fn shared_cache_owned(
 
 /// Borrows the dense expression format, where genes are rows and samples
 /// are columns. The values are in row-major order.
-pub struct ExpressionView<'a> {
+pub struct ExpressionView<'a, T = f32> {
     pub shape: Shape,
-    pub data: &'a [f32],
+    pub data: &'a [T],
     pub mode: kira_shared_sc_cache::ExprCacheMode,
+    pub transform: kira_shared_sc_cache::ExprTransform,
+    pub feature_ids: Option<kira_shared_sc_cache::StringTableView<'a>>,
+    pub gene_names: Option<kira_shared_sc_cache::StringTableView<'a>>,
+    pub sample_names: Option<kira_shared_sc_cache::StringTableView<'a>>,
 }
 
+/// Borrow floating-point expression together with the declared transformation.
 pub fn expression(cache: &kira_shared_sc_cache::ExprBinMmap) -> ExpressionView<'_> {
     ExpressionView {
-        shape: Shape::new(cache.genes as u64, cache.samples as u64),
+        shape: Shape::new(cache.genes() as u64, cache.samples() as u64),
         data: cache.values(),
-        mode: cache.mode,
+        mode: cache.mode(),
+        transform: cache.transform(),
+        feature_ids: cache.feature_ids(),
+        gene_names: cache.gene_names(),
+        sample_names: cache.sample_names(),
+    }
+}
+
+/// Borrow exact integer expression counts without a floating-point conversion.
+pub fn expression_counts(
+    cache: &kira_shared_sc_cache::expr_bin::counts::ExprCountsMmap,
+) -> ExpressionView<'_, u64> {
+    ExpressionView {
+        shape: Shape::new(cache.genes() as u64, cache.samples() as u64),
+        data: cache.values(),
+        mode: cache.mode(),
+        transform: kira_shared_sc_cache::ExprTransform::RAW_COUNTS,
+        feature_ids: cache.feature_ids(),
+        gene_names: cache.gene_names(),
+        sample_names: cache.sample_names(),
     }
 }
 

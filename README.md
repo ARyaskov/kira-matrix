@@ -72,7 +72,7 @@ assert_eq!(matrix.view().transpose().shape(), Shape::new(3, 2));
 # Ok::<(), kira_matrix::Error>(())
 ```
 
-KIRA cache summation uses borrowed disk mappings. Streaming Matrix Market summation uses one bounded text buffer and works on general files with strictly ordered unique coordinates. External merge sorting canonicalizes unordered general coordinates under a scratch-space limit. Other operations can materialize sparse inputs or dense output panels and have operation-specific limits.
+KIRA cache summation borrows values from a validated private snapshot. Allow memory for one cache-sized copy. Streaming Matrix Market summation uses one bounded text buffer and works on general files with strictly ordered unique coordinates. External merge sorting canonicalizes unordered general coordinates under a scratch-space limit. Other operations can materialize sparse inputs or dense output panels and have operation-specific limits.
 
 A single x86_64 reference run on an Intel Core i7-12700 reduced 800,000 stored entries into 100,000 row sums in 2.948 ms. See the [benchmark record](docs/BENCHMARKS.md) for the dataset and other measured operations.
 

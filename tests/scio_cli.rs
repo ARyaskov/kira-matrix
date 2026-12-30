@@ -537,20 +537,26 @@ fn shared_cache_uses_embedded_keys_for_metadata_and_pseudobulk() {
         SharedCacheWriteInput, write_shared_cache,
     };
     let d = tempfile::tempdir().unwrap();
-    let cache = d.path().join("kira-organelle.bin");
+    let cache = d.path().join("rna.kira-organelle.bin");
     write_shared_cache(
         &cache,
         &SharedCacheWriteInput {
-            genes: &["g2".into(), "g1".into()],
+            genes: &["shared".into(), "shared".into()],
+            feature_ids: Some(&["g2".into(), "g1".into()]),
             barcodes: &["B".into(), "A".into()],
             col_ptr: &[0, 1, 2],
             row_idx: &[1, 0],
             values_u32: &[7, 3],
+            ..Default::default()
         },
     )
     .unwrap();
     assert_eq!(run(&cache, &["obs"]).stdout, b"\"B\"\n\"A\"\n");
     assert_eq!(run(&cache, &["var"]).stdout, b"\"g2\"\n\"g1\"\n");
+    assert_eq!(
+        run(&cache, &["var", "--symbols"]).stdout,
+        b"\"shared\"\n\"shared\"\n"
+    );
     let wrong = d.path().join("wrong-ids");
     fs::write(&wrong, "A\nB\n").unwrap();
     assert!(

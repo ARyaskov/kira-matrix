@@ -43,6 +43,30 @@ pub(super) fn bind(cli: &Cli, features: &[String], obs: &[String]) -> CliResult 
     Ok(())
 }
 
+/// Copy optional cache axes once, only when identity checks need them.
+#[cfg(feature = "kira")]
+pub(super) fn bind_cache(
+    cli: &Cli,
+    features: Option<kira_matrix::integration::kira_shared_sc_cache::StringTableView<'_>>,
+    observations: Option<kira_matrix::integration::kira_shared_sc_cache::StringTableView<'_>>,
+) -> CliResult {
+    if !needed(cli) {
+        return Ok(());
+    }
+    let input = cli.command.input();
+    for (source, target, name) in [
+        (features, &input.resolved_features, "feature"),
+        (observations, &input.resolved_observations, "observation"),
+    ] {
+        if let Some(labels) = source {
+            target
+                .set(labels.to_vec())
+                .map_err(|_| format!("{name} axis already assigned"))?;
+        }
+    }
+    Ok(())
+}
+
 /// Preserve whitespace and leading zeros. The numeric vector parser trims
 /// fields and imposes a much smaller line limit than metadata allows.
 pub(super) fn read_ids(path: &Path, n: u64) -> Result<Vec<String>, Box<dyn Error>> {

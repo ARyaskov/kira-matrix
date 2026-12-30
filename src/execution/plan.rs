@@ -261,7 +261,13 @@ impl ExecutionPlan {
                 if input
                     .input
                     .file_name()
-                    .is_some_and(|name| name == "kira-organelle.bin") =>
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| {
+                        name == "kira-organelle.bin"
+                            || name
+                                .strip_suffix(".kira-organelle.bin")
+                                .is_some_and(|prefix| !prefix.is_empty())
+                    }) =>
             {
                 InputFormat::KiraCache
             }
@@ -414,7 +420,7 @@ impl ExecutionPlan {
                 && !matches!(format, InputFormat::H5ad | InputFormat::Zarr))
             || input.shared_labels
             || input.missing_as_zero
-            || input.symbols
+            || (input.symbols && !matches!(format, InputFormat::ExprBin | InputFormat::KiraCache))
             || (custom_columns && !matches!(format, InputFormat::H5ad | InputFormat::Zarr)))
             && !matches!(
                 format,

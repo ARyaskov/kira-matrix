@@ -4,7 +4,7 @@ use std::fs;
 
 use kira_matrix::integration::{
     kira_scio::{ExpressionScale, Reader},
-    kira_shared_sc_cache::{SharedCacheWriteInput, mmap_shared_cache, write_shared_cache},
+    kira_shared_sc_cache::{SharedCacheWriteInput, read_shared_cache_snapshot, write_shared_cache},
     masked_table, scio, shared_cache,
 };
 use kira_matrix::{Axis, Shape};
@@ -57,12 +57,13 @@ fn mex_and_shared_cache_agree_by_original_feature_and_barcode() {
             col_ptr: &[0, 2, 4],
             row_idx: &[0, 1, 1, 2],
             values_u32: &[u32::MAX, 3, 5, 11],
+            ..Default::default()
         },
     )
     .unwrap();
-    let cache = mmap_shared_cache(&cache).unwrap();
-    assert_eq!(cache.genes, features);
-    assert_eq!(cache.barcodes, cells);
+    let cache = read_shared_cache_snapshot(&cache).unwrap();
+    assert_eq!(cache.genes().to_vec(), features);
+    assert_eq!(cache.barcodes().to_vec(), cells);
     assert_eq!(dataset.metadata.gene_ids, features);
     assert_eq!(dataset.metadata.barcodes, cells);
     assert_eq!(
