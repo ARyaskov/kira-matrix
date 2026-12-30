@@ -212,6 +212,7 @@ pub(super) fn save_result<T: CliValue + ExactCast + Sync, I: kira_matrix::Index 
     output: &Output,
     matrix: SparseView<'_, T, I>,
     _axis: Direction,
+    _bundle: BundleContext<'_>,
 ) -> CliResult {
     if matrix.nnz() > cli.max_entries {
         return Err("grouped output exceeds --max-entries".into());
@@ -223,7 +224,7 @@ pub(super) fn save_result<T: CliValue + ExactCast + Sync, I: kira_matrix::Index 
     } = &cli.command
     {
         let matrix = kira_matrix::observations_as_rows(matrix, _axis.into()).transpose();
-        return pseudobulk::publish(cli, _design, *bundle, matrix, &output.output);
+        return pseudobulk::publish(cli, _design, *bundle, matrix, &output.output, _bundle);
     }
     save(output, matrix, cli.max_segments)
 }

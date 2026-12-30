@@ -100,6 +100,10 @@ mod single_cell;
 use plan::{ExecutionPlan, validate_values};
 mod operators;
 use operators::execute;
+#[cfg(feature = "kira")]
+type BundleContext<'a> = Option<&'a kira_matrix::integration::CountBundle>;
+#[cfg(not(feature = "kira"))]
+type BundleContext<'a> = Option<&'a ()>;
 mod output;
 mod provenance;
 use output::*;
@@ -396,7 +400,7 @@ fn dispatch(cli: &Cli, plan: &ExecutionPlan, stdout: &mut impl Write) -> CliResu
                     .set(unit.as_str().to_owned())
                     .map_err(|_| "counting unit already resolved")?;
             }
-            if let Some(ty) = data.feature_type.as_ref()
+            if let Some(ty) = data.row_feature_type()
                 && matches!(
                     cli.command,
                     Command::Pseudobulk {
@@ -411,7 +415,7 @@ fn dispatch(cli: &Cli, plan: &ExecutionPlan, stdout: &mut impl Write) -> CliResu
                         data.features
                             .ids()
                             .iter()
-                            .map(|id| (id.clone(), ty.clone()))
+                            .map(|id| (id.clone(), ty.to_owned()))
                             .collect(),
                     )
                     .map_err(|_| "feature annotations already resolved")?;
@@ -453,9 +457,13 @@ fn dispatch(cli: &Cli, plan: &ExecutionPlan, stdout: &mut impl Write) -> CliResu
             }
 
             let axis = data.orientation();
-            match data.matrix {
-                MarketMatrix::Unsigned(m) => execute(cli, m.view(), axis, stdout),
-                MarketMatrix::Real(m) => execute(cli, m.view(), axis, stdout),
+            match &data.matrix {
+                MarketMatrix::Unsigned(m) => {
+                    operators::execute_with_bundle(cli, m.view(), axis, stdout, Some(&data))
+                }
+                MarketMatrix::Real(m) => {
+                    operators::execute_with_bundle(cli, m.view(), axis, stdout, Some(&data))
+                }
                 _ => Err("unsupported assignment representation".into()),
             }
         }

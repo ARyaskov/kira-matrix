@@ -519,7 +519,7 @@ pub(super) fn read(
                 grouped!(group_backed)
             }
             .map_err(backed_error)?;
-            with_matrix!(result,m=>grouping::save_result(cli,&design,output,m.view(),observations))?;
+            with_matrix!(result,m=>grouping::save_result(cli,&design,output,m.view(),observations,None))?;
             return design.write(stdout);
         }
         if let Command::Spmm {

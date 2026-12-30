@@ -46,7 +46,16 @@ pub struct CountBundle {
     /// Unit before aggregation, independent of the assignment representation.
     pub source_unit: MeasurementUnit,
     pub counting_unit: Option<CountingUnit>,
+    /// Original feature_type field, retained for schema 1 compatibility.
     pub feature_type: Option<String>,
+    /// Source annotation record type selected by the producer.
+    pub annotation_feature_type: Option<String>,
+    /// Attribute whose values define row identifiers.
+    pub group_by: Option<String>,
+    /// Biological feature represented by each matrix row, if identified.
+    pub row_entity: Option<String>,
+    /// True only for an explicit complete coverage declaration.
+    pub coverage_confirmed: bool,
     pub producer_version: String,
 }
 impl CountBundle {
@@ -60,8 +69,36 @@ impl CountBundle {
         }
     }
 
-    /// Read schema 1. Check all three representations of each axis before use.
+    /// Row feature label, if the producer established its meaning.
+    pub fn row_feature_type(&self) -> Option<&str> {
+        if self.row_entity.is_some() {
+            self.row_entity.as_deref()
+        } else if self.group_by.is_none() && self.annotation_feature_type.is_none() {
+            // Older annotated matrix exports supply feature_type for the rows
+            // themselves. A grouping key instead suggests an upstream selection.
+            self.feature_type.as_deref()
+        } else {
+            None
+        }
+    }
+
+    /// Read schema 1, including legacy bundles without a coverage declaration.
+    /// Use [`Self::read_complete`] to require explicit coverage evidence.
     pub fn read(dir: &Path, limit: usize, max_entries: usize) -> ResultOf<Self> {
+        Self::read_with_legacy_coverage(dir, limit, max_entries, true)
+    }
+
+    /// Read schema 1 and require an explicit complete coverage declaration.
+    pub fn read_complete(dir: &Path, limit: usize, max_entries: usize) -> ResultOf<Self> {
+        Self::read_with_legacy_coverage(dir, limit, max_entries, false)
+    }
+
+    fn read_with_legacy_coverage(
+        dir: &Path,
+        limit: usize,
+        max_entries: usize,
+        allow_legacy_coverage: bool,
+    ) -> ResultOf<Self> {
         let metadata: serde_json::Value =
             serde_json::from_reader(File::open(dir.join("metadata.json"))?.take(1 << 20))?;
         if metadata["schema_version"] != 1
@@ -70,12 +107,11 @@ impl CountBundle {
         {
             return Err("unsupported count bundle schema or axes".into());
         }
-        if metadata
-            .get("coverage")
-            .is_some_and(|policy| policy != "complete")
-        {
-            return Err("count bundle requires complete coverage".into());
-        }
+        let coverage_confirmed = match metadata.get("coverage") {
+            Some(value) if value == "complete" => true,
+            None if allow_legacy_coverage => false,
+            _ => return Err("count bundle requires complete coverage".into()),
+        };
         let version = metadata["tool_version"]
             .as_str()
             .filter(|s| !s.is_empty())
@@ -174,19 +210,31 @@ impl CountBundle {
         ) {
             return Err("counting unit disagrees with source measurement unit".into());
         }
-        let feature_type = match metadata.get("feature_type") {
-            None | Some(serde_json::Value::Null) => None,
-            Some(v) => Some(
-                v.as_str()
-                    .filter(|s| !s.trim().is_empty() && !s.contains(['\t', '\r', '\n']))
-                    .ok_or("invalid count bundle feature type")?
-                    .to_owned(),
-            ),
+        let label = |name: &str| -> ResultOf<Option<String>> {
+            match metadata.get(name) {
+                None | Some(serde_json::Value::Null) => Ok(None),
+                Some(value) => Ok(Some(
+                    value
+                        .as_str()
+                        .filter(|s| !s.trim().is_empty() && !s.contains(['\t', '\r', '\n']))
+                        .ok_or_else(|| format!("invalid count bundle {name}"))?
+                        .to_owned(),
+                )),
+            }
         };
+        let feature_type = label("feature_type")?;
+        let group_by = label("group_by")?;
+        let annotation_feature_type = label("annotation_feature_type")?
+            .or_else(|| group_by.as_ref().and(feature_type.as_ref()).cloned());
+        let row_entity = label("row_entity")?;
         Ok(Self {
             source_unit,
             counting_unit,
             feature_type,
+            annotation_feature_type,
+            group_by,
+            row_entity,
+            coverage_confirmed,
             matrix,
             unit,
             features,

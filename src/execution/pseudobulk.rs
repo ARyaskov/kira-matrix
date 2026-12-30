@@ -23,6 +23,7 @@ pub(super) fn publish<T: ExactCast + CliValue + Sync, I: kira_matrix::Index + Sy
     kind: PseudobulkBundle,
     matrix: SparseView<'_, T, I>,
     dest: &Path,
+    source_bundle: BundleContext<'_>,
 ) -> CliResult {
     let Command::Pseudobulk {
         group_by,
@@ -55,6 +56,13 @@ pub(super) fn publish<T: ExactCast + CliValue + Sync, I: kira_matrix::Index + Sy
     } else {
         "n_cells"
     };
+    if scg
+        && source_bundle
+            .and_then(|bundle| bundle.row_entity.as_deref())
+            .is_some_and(|entity| entity != "gene")
+    {
+        return Err("kira-scg requires gene rows".into());
+    }
     if scg && *allow_mixed_donors {
         return Err("kira-scg requires one donor per group".into());
     }
@@ -151,7 +159,13 @@ pub(super) fn publish<T: ExactCast + CliValue + Sync, I: kira_matrix::Index + Sy
         samples_tsv.push_str(&format!(
             "{id}\t{n}\t{lib}\t{csv}\t{donor}\t{condition}\t{key}\n"
         ));
-        coverage.push_str(&format!("{id}\t{n}\t{n}\n"));
+        // Leave observations unknown for legacy input without coverage evidence.
+        let observed = if source_bundle.is_some_and(|b| !b.coverage_confirmed) {
+            ""
+        } else {
+            n
+        };
+        coverage.push_str(&format!("{id}\t{n}\t{observed}\n"));
         sample_ids.push(id);
     }
     fs::write(
@@ -227,7 +241,7 @@ pub(super) fn publish<T: ExactCast + CliValue + Sync, I: kira_matrix::Index + Sy
             Unit::WeightedCount => "weighted-count",
             Unit::Indicator => "indicator",
         });
-    let meta = json!({
+    let mut meta = json!({
         "schema_version":1,"producer":"kira-matrix","tool_version":env!("CARGO_PKG_VERSION"),
         "rows":"features","columns":"samples","shape":[features.len(),sample_ids.len()],
         "matrix_field":if weighted{"real"}else{"integer"},
@@ -235,6 +249,17 @@ pub(super) fn publish<T: ExactCast + CliValue + Sync, I: kira_matrix::Index + Sy
         "source_unit":source_unit,"counting_unit":input.counting_unit.get(),"feature_type":types.first().filter(|t|types.len()==1&&!t.is_empty()),
         "coverage":"complete","consumer":if scg{"kira-scg"}else{"kira-count"}
     });
+    if let Some(bundle) = source_bundle {
+        meta["annotation_feature_type"] = json!(bundle.annotation_feature_type);
+        meta["group_by"] = json!(bundle.group_by);
+        meta["row_entity"] = json!(bundle.row_entity);
+        if !bundle.coverage_confirmed {
+            // Preserve legacy coverage uncertainty across regrouping.
+            meta.as_object_mut()
+                .expect("bundle metadata object")
+                .remove("coverage");
+        }
+    }
     fs::write(path("metadata.json"), serde_json::to_vec_pretty(&meta)?)?;
     let mut record = json!({"stage":"pseudobulk","tool_version":env!("CARGO_PKG_VERSION"),"group_by":group_by,"input":input.input,"source_layer":input.layer,"input_state":cli.input_state.map(Scale::label),"metadata_sha256":provenance::source_hash(metadata)?,"input_observations":design.groups.len(),"observation_unit":if samples_as_input {"sample"}else{"cell"},"schema":meta});
     let _ = input.sample_axis_hash.set(provenance::ordered(&sample_ids));
