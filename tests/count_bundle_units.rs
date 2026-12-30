@@ -245,7 +245,11 @@ fn row_and_annotation_types_survive_sample_reordering_and_pseudobulk() {
         fs::write(&manifest, meta.to_string()).unwrap();
         assert!(!CountBundle::read(&dir, 10, 10).unwrap().coverage_confirmed);
         assert!(CountBundle::read_complete(&dir, 10, 10).is_err());
-        for coverage in ["partial", "unknown"] {
+        meta["coverage"] = "unknown".into();
+        fs::write(&manifest, meta.to_string()).unwrap();
+        assert!(!CountBundle::read(&dir, 10, 10).unwrap().coverage_confirmed);
+        assert!(CountBundle::read_complete(&dir, 10, 10).is_err());
+        for coverage in ["partial", "invalid"] {
             meta["coverage"] = coverage.into();
             fs::write(&manifest, meta.to_string()).unwrap();
             assert!(CountBundle::read(&dir, 10, 10).is_err());

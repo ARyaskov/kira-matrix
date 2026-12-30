@@ -82,7 +82,7 @@ impl CountBundle {
         }
     }
 
-    /// Read schema 1, including legacy bundles without a coverage declaration.
+    /// Read schema 1, including unknown coverage and legacy declarations.
     /// Use [`Self::read_complete`] to require explicit coverage evidence.
     pub fn read(dir: &Path, limit: usize, max_entries: usize) -> ResultOf<Self> {
         Self::read_with_legacy_coverage(dir, limit, max_entries, true)
@@ -109,6 +109,7 @@ impl CountBundle {
         }
         let coverage_confirmed = match metadata.get("coverage") {
             Some(value) if value == "complete" => true,
+            Some(value) if allow_legacy_coverage && value == "unknown" => false,
             None if allow_legacy_coverage => false,
             _ => return Err("count bundle requires complete coverage".into()),
         };
