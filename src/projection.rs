@@ -70,7 +70,12 @@ impl ProjectionContext {
                 State::Normalized | State::LogTransformed | State::Standardized => State::Counts,
                 state => state,
             },
-            Unit::Unknown | Unit::Umi | Unit::Read | Unit::Molecule => State::Counts,
+            Unit::Unknown
+            | Unit::Umi
+            | Unit::Read
+            | Unit::Fragment
+            | Unit::Alignment
+            | Unit::Molecule => State::Counts,
             Unit::WeightedCount => State::FractionalCounts,
             Unit::Indicator => State::Binary,
         };

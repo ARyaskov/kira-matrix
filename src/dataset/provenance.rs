@@ -9,6 +9,8 @@ pub enum MeasurementUnit {
     Unknown,
     Umi,
     Read,
+    Fragment,
+    Alignment,
     Molecule,
     WeightedCount,
     Indicator,
@@ -99,7 +101,9 @@ impl LayerProvenance {
 
         let unit_matches_state = match unit {
             Unit::Unknown => true,
-            Unit::Umi | Unit::Read | Unit::Molecule => state == State::Counts,
+            Unit::Umi | Unit::Read | Unit::Fragment | Unit::Alignment | Unit::Molecule => {
+                state == State::Counts
+            }
             Unit::WeightedCount => state == State::FractionalCounts,
             Unit::Indicator => state == State::Binary,
         };

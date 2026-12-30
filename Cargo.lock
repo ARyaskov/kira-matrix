@@ -834,7 +834,7 @@ name = "kira-matrix"
 version = "0.2.0"
 dependencies = [
  "flate2",
- "kira-matrix-cli 0.1.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "kira-matrix-cli",
  "kira-matrix-core 0.1.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "kira-matrix-io 0.1.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "kira-scio",
@@ -848,16 +848,6 @@ dependencies = [
 [[package]]
 name = "kira-matrix-cli"
 version = "0.1.0"
-dependencies = [
- "clap",
- "kira-matrix-core 0.1.0 (registry+https://github.com/rust-lang/crates.io-index)",
-]
-
-[[package]]
-name = "kira-matrix-cli"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "121cb4c808bed90f528709be27350e5e98109db8b080117bec49743dffad74b6"
 dependencies = [
  "clap",
  "kira-matrix-core 0.1.0 (registry+https://github.com/rust-lang/crates.io-index)",

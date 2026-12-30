@@ -579,6 +579,8 @@ fn projection_context(
         None => MeasurementUnit::Unknown,
         Some(Unit::Umi) => MeasurementUnit::Umi,
         Some(Unit::Read) => MeasurementUnit::Read,
+        Some(Unit::Fragment) => MeasurementUnit::Fragment,
+        Some(Unit::Alignment) => MeasurementUnit::Alignment,
         Some(Unit::Molecule) => MeasurementUnit::Molecule,
         Some(Unit::WeightedCount) => MeasurementUnit::WeightedCount,
         Some(Unit::Indicator) => MeasurementUnit::Indicator,

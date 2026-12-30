@@ -370,6 +370,8 @@ fn dispatch(cli: &Cli, plan: &ExecutionPlan, stdout: &mut impl Write) -> CliResu
             let source = match data.source_unit {
                 Origin::Umi => Some(Unit::Umi),
                 Origin::Read => Some(Unit::Read),
+                Origin::Fragment => Some(Unit::Fragment),
+                Origin::Alignment => Some(Unit::Alignment),
                 Origin::Molecule => Some(Unit::Molecule),
                 Origin::WeightedCount => Some(Unit::WeightedCount),
                 Origin::Unknown if state == Scale::FractionalCounts => Some(Unit::WeightedCount),
@@ -387,6 +389,12 @@ fn dispatch(cli: &Cli, plan: &ExecutionPlan, stdout: &mut impl Write) -> CliResu
                     .source_unit
                     .set(unit)
                     .map_err(|_| "source unit already resolved")?;
+            }
+            if let Some(unit) = data.counting_unit.as_ref() {
+                input
+                    .counting_unit
+                    .set(unit.as_str().to_owned())
+                    .map_err(|_| "counting unit already resolved")?;
             }
             if let Some(ty) = data.feature_type.as_ref()
                 && matches!(

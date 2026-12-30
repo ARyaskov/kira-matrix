@@ -221,6 +221,8 @@ pub(super) fn publish<T: ExactCast + CliValue + Sync, I: kira_matrix::Index + Sy
         .map(|unit| match unit {
             Unit::Umi => "umi",
             Unit::Read => "read",
+            Unit::Fragment => "fragment",
+            Unit::Alignment => "alignment",
             Unit::Molecule => "molecule",
             Unit::WeightedCount => "weighted-count",
             Unit::Indicator => "indicator",
@@ -230,7 +232,7 @@ pub(super) fn publish<T: ExactCast + CliValue + Sync, I: kira_matrix::Index + Sy
         "rows":"features","columns":"samples","shape":[features.len(),sample_ids.len()],
         "matrix_field":if weighted{"real"}else{"integer"},
         "value_units":if weighted{"weighted_assignments"}else{"integer_assignments"},
-        "source_unit":source_unit,"feature_type":types.first().filter(|t|types.len()==1&&!t.is_empty()),
+        "source_unit":source_unit,"counting_unit":input.counting_unit.get(),"feature_type":types.first().filter(|t|types.len()==1&&!t.is_empty()),
         "coverage":"complete","consumer":if scg{"kira-scg"}else{"kira-count"}
     });
     fs::write(path("metadata.json"), serde_json::to_vec_pretty(&meta)?)?;

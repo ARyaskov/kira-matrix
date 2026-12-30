@@ -89,6 +89,8 @@ pub(super) fn validate_measurement_metadata(
             let origin = match value {
                 "umi" => Unit::Umi,
                 "read" | "reads" => Unit::Read,
+                "fragment" => Unit::Fragment,
+                "alignment" => Unit::Alignment,
                 "molecule" => Unit::Molecule,
                 "weighted-count" => Unit::WeightedCount,
                 "indicator" => Unit::Indicator,

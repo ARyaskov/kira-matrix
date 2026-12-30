@@ -234,7 +234,7 @@ pub fn normalize_modalities<T: crate::ExactFloat>(
 }
 
 mod bundle;
-pub use bundle::{AssignmentUnit, CountBundle};
+pub use bundle::{AssignmentUnit, CountBundle, CountingUnit};
 
 /// Keep stable IDs as keys even when multiple features share the same symbol.
 pub fn scio_features(metadata: &kira_scio::InputMetadata) -> Result<crate::AxisMetadata, Error> {

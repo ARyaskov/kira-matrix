@@ -436,6 +436,8 @@ pub enum JoinMode {
 pub enum Unit {
     Umi,
     Read,
+    Fragment,
+    Alignment,
     Molecule,
     WeightedCount,
     Indicator,
@@ -601,6 +603,8 @@ pub struct Input {
     pub slot_state: std::sync::OnceLock<String>,
     #[arg(skip)]
     pub source_unit: std::sync::OnceLock<Unit>,
+    #[arg(skip)]
+    pub counting_unit: std::sync::OnceLock<String>,
     #[arg(skip)]
     pub sample_input: std::sync::OnceLock<bool>,
     #[arg(skip)]

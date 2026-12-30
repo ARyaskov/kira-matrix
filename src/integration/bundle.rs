@@ -20,6 +20,24 @@ pub enum AssignmentUnit {
     Integer,
     Weighted,
 }
+/// Alignment entity counted before assignment weights are applied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CountingUnit {
+    Read,
+    Fragment,
+    Alignment,
+}
+
+impl CountingUnit {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Fragment => "fragment",
+            Self::Alignment => "alignment",
+        }
+    }
+}
+
 pub struct CountBundle {
     pub samples: AxisMetadata,
     pub features: AxisMetadata,
@@ -27,6 +45,7 @@ pub struct CountBundle {
     pub unit: AssignmentUnit,
     /// Unit before aggregation, independent of the assignment representation.
     pub source_unit: MeasurementUnit,
+    pub counting_unit: Option<CountingUnit>,
     pub feature_type: Option<String>,
     pub producer_version: String,
 }
@@ -116,6 +135,12 @@ impl CountBundle {
             Some(v) => match (v.as_str(), &unit) {
                 (Some("umi" | "Umi"), AssignmentUnit::Integer) => MeasurementUnit::Umi,
                 (Some("read" | "Read"), AssignmentUnit::Integer) => MeasurementUnit::Read,
+                (Some("fragment" | "Fragment"), AssignmentUnit::Integer) => {
+                    MeasurementUnit::Fragment
+                }
+                (Some("alignment" | "Alignment"), AssignmentUnit::Integer) => {
+                    MeasurementUnit::Alignment
+                }
                 (Some("molecule" | "Molecule"), AssignmentUnit::Integer) => {
                     MeasurementUnit::Molecule
                 }
@@ -125,6 +150,30 @@ impl CountBundle {
                 _ => return Err("incompatible or unknown source measurement unit".into()),
             },
         };
+        let counting_unit = match metadata.get("counting_unit") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(value) => Some(match value.as_str() {
+                Some("read") => CountingUnit::Read,
+                Some("fragment") => CountingUnit::Fragment,
+                Some("alignment") => CountingUnit::Alignment,
+                _ => return Err("invalid count bundle counting unit".into()),
+            }),
+        };
+        if matches!(
+            (source_unit, counting_unit),
+            (
+                MeasurementUnit::Read,
+                Some(CountingUnit::Fragment | CountingUnit::Alignment)
+            ) | (
+                MeasurementUnit::Fragment,
+                Some(CountingUnit::Read | CountingUnit::Alignment)
+            ) | (
+                MeasurementUnit::Alignment,
+                Some(CountingUnit::Read | CountingUnit::Fragment)
+            )
+        ) {
+            return Err("counting unit disagrees with source measurement unit".into());
+        }
         let feature_type = match metadata.get("feature_type") {
             None | Some(serde_json::Value::Null) => None,
             Some(v) => Some(
@@ -136,6 +185,7 @@ impl CountBundle {
         };
         Ok(Self {
             source_unit,
+            counting_unit,
             feature_type,
             matrix,
             unit,

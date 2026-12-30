@@ -370,6 +370,8 @@ impl ExecutionPlan {
                 let expected = match unit {
                     "umi" => Unit::Umi,
                     "read" | "reads" => Unit::Read,
+                    "fragment" => Unit::Fragment,
+                    "alignment" => Unit::Alignment,
                     "molecule" => Unit::Molecule,
                     "weighted-count" => Unit::WeightedCount,
                     "indicator" => Unit::Indicator,
@@ -656,6 +658,8 @@ pub(super) fn unit_name(unit: Unit) -> &'static str {
     match unit {
         Unit::Umi => "umi",
         Unit::Read => "read",
+        Unit::Fragment => "fragment",
+        Unit::Alignment => "alignment",
         Unit::Molecule => "molecule",
         Unit::WeightedCount => "weighted-count",
         Unit::Indicator => "indicator",
