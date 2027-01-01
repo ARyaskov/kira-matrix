@@ -1,6 +1,6 @@
 # KIRA integration
 
-The revisions below were inspected from GitHub default branches or local tracking checkouts. HTTP access did not expose the remote default branch for the marked local checkouts. Availability for `kira-count` remains unverified.
+The table records GitHub default branches, local tracking checkouts and the published kira-umi release. HTTP access did not expose the remote default branch for the marked local checkouts. Availability for `kira-count` remains unverified.
 
 | Repository | Revision | Manifest version | Responsibility |
 | --- | --- | --- | --- |
@@ -19,10 +19,22 @@ The revisions below were inspected from GitHub default branches or local trackin
 | kira-fastq | [4d1ed9b6ea7f](https://github.com/ARyaskov/kira-fastq/tree/4d1ed9b6ea7ff55185b4a81be5a1402227a1373a) | 0.5.0 | FASTQ parsing, validation and streaming |
 | kira-atac | [c737f45816e6](https://github.com/ARyaskov/kira-atac/tree/c737f45816e643f7a056daf212045b8afa865afa9e192d92cdf2348ff648d98f) (local tracking checkout) | 0.1.0 | ATAC workflow |
 | kira-count | GitHub did not expose HEAD | Unverified | Unverified |
-| kira-umi | [0b7ccdf849be](https://github.com/ARyaskov/kira-umi/tree/0b7ccdf849bef46bc00434a2e04a1c9e3ee661122b2a0096c10f29e482f67393) (local tracking checkout) | 0.1.0 | UMI processing and counting |
+| kira-umi | [v0.1.0](https://github.com/ARyaskov/kira-umi/releases/tag/v0.1.0) | [0.1.0](https://crates.io/crates/kira-umi/0.1.0) | UMI processing and molecule counts in MEX format |
 | kira-junctions | [83821757045b](https://github.com/ARyaskov/kira-junctions/tree/83821757045b975e6951508cd9fcdc3ffd33aef6b5a7394c9a2343c0d52e22df) (local tracking checkout) | 0.1.0 | Splice-junction workflow |
 | kira-pairs | [7d7b1fa3d13a](https://github.com/ARyaskov/kira-pairs/tree/7d7b1fa3d13a7b049103254c5d12450c3feb6302) | 0.2.0 | Paired-contact parsing, sorting, binning and deduplication |
 | kira-biodata-manager | [47c66da226d6](https://github.com/ARyaskov/kira-biodata-manager/tree/47c66da226d6c81c33ad04315f6e6ab753b65c9d) | 0.4.0 | Dataset discovery, transport and provenance |
+
+## Published kira-umi matrices
+
+The [PBMC fixture](../tests/fixtures/pbmc_umi/README.md) checks integer
+molecule counts, labeled feature rows and namespaced cell columns. The
+standard test reads a saved MEX. Rebuild plain and compressed MEX with the
+published CLI and check both through the same reader and column sums with
+
+```sh
+cargo install kira-umi --version '=0.1.0' --locked
+cargo test --locked -p kira-matrix --test umi_release -- --include-ignored
+```
 
 ## Ingestion and storage
 
