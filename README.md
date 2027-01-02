@@ -1,14 +1,30 @@
 # kira-matrix
 
-Sparse numerical computing in Rust for count matrices, scientific data, and the KIRA ecosystem.
+`kira-matrix` is a CLI and Rust library for working with sparse matrices in
+single-cell analysis and scientific computing. Inspect or convert count matrices,
+aggregate observations, normalize values and run PCA without first converting the
+input to a dense table.
+
+## Installation
+
+Install from [crates.io](https://crates.io/crates/kira-matrix) with Rust 1.100.1 or newer.
+
+```sh
+cargo install kira-matrix --locked
+kira-matrix --help
+```
+
+For H5AD and Zarr support, use this command instead.
+
+```sh
+cargo install kira-matrix --locked --features hdf5,zarr
+```
 
 The library provides typed COO, CSR and CSC storage, borrowed views, exact integer reductions, sparse algebra, transforms, and matrix-free decompositions. The CLI works directly with Matrix Market, SciPy NPZ and existing KIRA cache files. Optional H5AD and Zarr features support exact sparse reads, whole-dataset conversion for supported AnnData encodings, and metadata-aware axis selection.
 
 ## Workspace
 
-The root package continues to provide the `kira_matrix` library and the
-`kira-matrix` executable. Existing path dependencies on the repository root
-and `cargo install --path . --locked` keep working.
+The root package provides the `kira_matrix` library and the `kira-matrix` executable.
 
 | Package | Responsibility |
 | --- | --- |
@@ -33,11 +49,6 @@ for local dependency overrides and axis conventions.
 ## Build and use
 
 The toolchain is pinned to Rust 1.100.1 and uses Edition 2024. Run on 64-bit x86 with AVX2 and operating-system AVX support, or on AArch64 with Advanced SIMD, including Apple M1. The target machine should have at least 4 GiB of RAM. Inputs and workspace still need to fit the selected operation and resource limits.
-
-```sh
-cargo install --path . --locked
-cargo install --path . --locked --features hdf5,zarr
-```
 
 ```sh
 kira-matrix inspect --input counts.mtx
