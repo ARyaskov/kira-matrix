@@ -143,29 +143,35 @@ fn narrow_sketch_recovers_a_repeated_leading_subspace_across_seeds() {
         tolerance: 1e-7,
         ..SvdOptions::default()
     };
-    for seed in [0, 13, 97] {
+    for seed in [0, 3, 9, 13, 42, 97, 134] {
         let options = SvdOptions { seed, ..sketch };
         for view in [input.view(), csc.view()] {
-            let pca = pca(view, options).unwrap();
-            let result = pca.decomposition;
-            assert!(result.converged, "{:?}", result.residual_norms);
-            assert!(result.orthogonality_error < 1e-10);
+            let pca = pca(view, options)
+                .unwrap_or_else(|error| panic!("PCA seed {seed}, {:?}: {error}", view.layout()));
+            let svd = truncated_svd(&view, options)
+                .unwrap_or_else(|error| panic!("SVD seed {seed}, {:?}: {error}", view.layout()));
             for (index, singular) in expected.into_iter().enumerate() {
-                assert!((result.singular_values[index] - singular).abs() < 1e-8);
                 assert!(
                     (pca.explained_variance[index] - singular.powi(2) / f64::from(rows - 1)).abs()
                         < 1e-8
                 );
             }
+            for result in [&pca.decomposition, &svd] {
+                assert!(result.converged, "{:?}", result.residual_norms);
+                assert!(result.orthogonality_error < 1e-10);
+                for (observed, singular) in result.singular_values.iter().zip(expected) {
+                    assert!((observed - singular).abs() < 1e-8);
+                }
 
-            // The projector onto the leading three feature axes is unique even
-            // when the basis of the repeated leading singular value can rotate.
-            let rank = options.rank;
-            for (i, left) in result.right.chunks_exact(rank).enumerate() {
-                for (j, right) in result.right.chunks_exact(rank).enumerate() {
-                    let observed = left.iter().zip(right).map(|(a, b)| a * b).sum::<f64>();
-                    let expected = f64::from(i == j && i < rank);
-                    assert!((observed - expected).abs() < 1e-7, "projector ({i}, {j})");
+                // The leading projector is unique even when the basis of
+                // the repeated leading singular value can rotate.
+                let rank = options.rank;
+                for (i, left) in result.right.chunks_exact(rank).enumerate() {
+                    for (j, right) in result.right.chunks_exact(rank).enumerate() {
+                        let observed = left.iter().zip(right).map(|(a, b)| a * b).sum::<f64>();
+                        let expected = f64::from(i == j && i < rank);
+                        assert!((observed - expected).abs() < 1e-7, "projector ({i}, {j})");
+                    }
                 }
             }
         }

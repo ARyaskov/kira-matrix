@@ -1,4 +1,7 @@
-use nalgebra::{DMatrix, linalg::SVD};
+use nalgebra::{
+    DMatrix, DVector,
+    linalg::{SVD, SymmetricEigen},
+};
 
 use crate::{
     Error, ExactFloat, FeatureCenter, Index, MatrixOperator, SparseView, centering, filled,
@@ -44,6 +47,7 @@ pub struct SvdOptions {
     pub max_power_iterations: Option<usize>,
     /// Return the final approximation if it misses the tolerance.
     pub allow_unconverged: bool,
+    /// Iteration limit for each solve of the projected problem.
     pub projected_iterations: usize,
     pub seed: u64,
     pub tolerance: f64,
@@ -184,8 +188,8 @@ pub fn truncated_svd(
             Error::InvalidValue("projected SVD requires a positive iteration limit").into(),
         );
     }
-    // Budget the retained panels and a conservative upper bound for
-    // nalgebra's projected input, bidiagonal factors and ordering scratch.
+    // Budget the retained panels and temporary projected solver arrays,
+    // including bidiagonal or symmetric tridiagonal factors and sorting.
     let panel_elements = [
         row_panel, col_panel, col_panel, col_panel, col_panel, square, square, cols, cols, width,
         width, width, width, rank, rank, rank, left_size, right_size, left_size, right_size,
@@ -252,9 +256,6 @@ fn projected_factor(
     options: SvdOptions,
 ) -> Result<TruncatedSvd, PcaError> {
     let cols = probe.len() / width;
-    let rank = options.rank;
-    let left_size = q.len() / width * rank;
-    let right_size = cols * rank;
     // Decompose A^T Q. Its left vectors are right vectors of A.
     let projected = DMatrix::from_fn(cols, width, |row, col| probe[row * width + col]);
     let result = SVD::try_new(
@@ -265,14 +266,124 @@ fn projected_factor(
         options.projected_iterations,
     )
     .ok_or(PcaError::Decomposition)?;
-    let feature_basis = result.u.expect("requested left projected vectors");
-    let rotation = result.v_t.expect("requested right projected vectors");
-    let values = result.singular_values;
+    let factors = ProjectedFactors {
+        feature_basis: result.u.expect("requested left projected vectors"),
+        rotation: result.v_t.expect("requested right projected vectors"),
+        values: result.singular_values,
+    };
+    let factor = lift_factor(operator, q, width, options, &factors)?;
+    if factor.converged || factors.fits_projection(probe, width, options) {
+        return Ok(factor);
+    }
+
+    // A bidiagonal solve can lose accuracy in a nearly deflated 2x2 block.
+    // Only refine when the triplets miss the tolerance within the sketch.
+    // More power iterations address errors from the sketch itself.
+    drop(factors);
+    if let Some(refined) = refine_projection(probe, width, options)
+        && refined.fits_projection(probe, width, options)
+    {
+        drop(factor);
+        return lift_factor(operator, q, width, options, &refined);
+    }
+    Ok(factor)
+}
+
+struct ProjectedFactors {
+    feature_basis: DMatrix<f64>,
+    rotation: DMatrix<f64>,
+    values: DVector<f64>,
+}
+
+impl ProjectedFactors {
+    fn fits_projection(&self, probe: &[f64], width: usize, options: SvdOptions) -> bool {
+        let scale = self.values[0].max(f64::MIN_POSITIVE);
+        (0..options.rank).all(|i| {
+            let expected = self.values[i] / scale;
+            let mut residual = 0.0_f64;
+            for (row, panel) in probe.chunks_exact(width).enumerate() {
+                let product: f64 = panel
+                    .iter()
+                    .zip(self.rotation.row(i).iter())
+                    .map(|(value, weight)| (value / scale) * weight)
+                    .sum();
+                residual = residual.hypot(product - expected * self.feature_basis[(row, i)]);
+            }
+            for col in 0..width {
+                let product: f64 = probe
+                    .chunks_exact(width)
+                    .zip(self.feature_basis.column(i).iter())
+                    .map(|(panel, weight)| (panel[col] / scale) * weight)
+                    .sum();
+                residual = residual.hypot(product - expected * self.rotation[(i, col)]);
+            }
+            residual <= options.tolerance * expected + 32.0 * f64::EPSILON
+        })
+    }
+}
+
+fn refine_projection(probe: &[f64], width: usize, options: SvdOptions) -> Option<ProjectedFactors> {
+    let scale = probe
+        .iter()
+        .fold(0.0_f64, |max, value| max.max(value.abs()));
+    if scale == 0.0 || !scale.is_finite() {
+        return None;
+    }
+    let projected = DMatrix::from_fn(probe.len() / width, width, |row, col| {
+        probe[row * width + col] / scale
+    });
+    let eigen = SymmetricEigen::try_new(
+        projected.tr_mul(&projected),
+        f64::EPSILON,
+        options.projected_iterations,
+    )?;
+    let mut order = crate::capacity(width).ok()?;
+    order.extend(0..width);
+    order.sort_unstable_by(|&a, &b| eigen.eigenvalues[b].total_cmp(&eigen.eigenvalues[a]));
+    let largest = eigen.eigenvalues[order[0]];
+    let smallest = eigen.eigenvalues[order[options.rank - 1]];
+    // Squaring the spectrum can erase small singular values. Keep the direct
+    // factor when any requested component is within the Gram roundoff floor.
+    if !largest.is_finite() || !smallest.is_finite() || smallest <= largest * (64.0 * f64::EPSILON)
+    {
+        return None;
+    }
+    let mut values = DVector::from_fn(options.rank, |i, _| eigen.eigenvalues[order[i]].sqrt());
+    let rotation = DMatrix::from_fn(options.rank, width, |i, j| {
+        eigen.eigenvectors[(j, order[i])]
+    });
+    drop(eigen);
+    let mut feature_basis = projected * rotation.transpose();
+    for (i, mut component) in feature_basis.column_iter_mut().enumerate() {
+        component.unscale_mut(values[i]);
+        values[i] *= scale;
+    }
+    if values.iter().any(|value| !value.is_finite()) {
+        return None;
+    }
+    Some(ProjectedFactors {
+        feature_basis,
+        rotation,
+        values,
+    })
+}
+
+fn lift_factor(
+    operator: &impl MatrixOperator,
+    q: &[f64],
+    width: usize,
+    options: SvdOptions,
+    factors: &ProjectedFactors,
+) -> Result<TruncatedSvd, PcaError> {
+    let cols = factors.feature_basis.nrows();
+    let rank = options.rank;
+    let left_size = q.len() / width * rank;
+    let right_size = cols * rank;
 
     let mut left = filled(left_size, 0.0)?;
     let mut right = filled(right_size, 0.0)?;
     for component in 0..rank {
-        let feature_vector = feature_basis.column(component);
+        let feature_vector = factors.feature_basis.column(component);
         let pivot = feature_vector
             .iter()
             .max_by(|x, y| x.abs().total_cmp(&y.abs()))
@@ -281,7 +392,7 @@ fn projected_factor(
         for (column, &value) in feature_vector.iter().enumerate() {
             right[column * rank + component] = sign * value;
         }
-        let rotate = rotation.row(component);
+        let rotate = factors.rotation.row(component);
         for (row, basis) in q.chunks_exact(width).enumerate() {
             left[row * rank + component] = sign
                 * basis
@@ -293,7 +404,7 @@ fn projected_factor(
     }
 
     let mut singular_values = crate::capacity(rank)?;
-    singular_values.extend_from_slice(&values.as_slice()[..rank]);
+    singular_values.extend_from_slice(&factors.values.as_slice()[..rank]);
     let mut residual_norms = filled(rank, 0.0_f64)?;
     let mut forward = filled(left_size, 0.0)?;
     let mut adjoint = filled(right_size, 0.0)?;
