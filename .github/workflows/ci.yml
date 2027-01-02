@@ -20,11 +20,15 @@ jobs:
           - macos-26
           - macos-26-intel
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    # Cold debug and optimized builds share this budget on every runner.
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Check the full workspace CI budget
+        if: matrix.os == 'ubuntu-26.04'
+        run: python3 -B scripts/test_ci.py
       - run: rustup show
       - run: cargo fmt --all --check
       - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
